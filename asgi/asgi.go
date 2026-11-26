@@ -121,6 +121,13 @@ type Server struct {
 	// onCall, when set (tests only: export_test.go, before the server serves), runs in
 	// every _pythago_asgi call that found its request, once it holds the reference.
 	onCall func(*request)
+	// onServe, when set (tests only: export_test.go), runs in ServeHTTP at three points:
+	// right past the shutdown check (stage 0, q nil), right before it passes q to its
+	// worker (1: submit, or the post), and once it has (2; not reached when refused).
+	onServe func(stage int, q *request)
+	// onDetach, when set (tests only: export_test.go), runs in detach on the worker's loop
+	// thread, after its loop closed and before the worker detaches (detachWorker).
+	onDetach func()
 }
 
 type worker struct {
@@ -136,7 +143,10 @@ type worker struct {
 	pending  []*request             // inline requests to run, each holding a reference
 	loopWait chan struct{}          // the loop thread waits to hold the worker again
 	done     []interface{ Close() } // released by goroutines; closed by the holder
-	detached bool                   // the loop has closed: nobody holds the worker to close done
+	// detached: the loop has closed (closeDone). Nobody holds the worker to close done or
+	// to run pending, and a request passed to it from then on is refused (submit,
+	// ServeHTTP). Set under mu; read under mu, or (ServeHTTP's posts) without it.
+	detached atomic.Bool
 
 	// The holder's own (no lock: one holder at a time).
 	spare []*request                // pending's other array, swapped in by Serve
@@ -151,7 +161,7 @@ type worker struct {
 func (w *worker) release(c interface{ Close() }) {
 	if w.serve != nil {
 		w.mu.Lock()
-		if !w.detached {
+		if !w.detached.Load() {
 			w.done = append(w.done, c)
 			w.mu.Unlock()
 			return
@@ -169,18 +179,70 @@ func (w *worker) release(c interface{ Close() }) {
 // call it any more: the loop thread, which calls detach, holds the worker (it holds it
 // whenever it runs Python, from attach on: Lock takes it back before every return from a
 // wait), and it lets go only in Unlock before it waits for events, which a closed loop
-// never does again. So busy stays set, and a request submitted from now on only queues.
-// The pointer stays: release and ServeHTTP read it, without the lock, as the mode.
-func (w *worker) closeDone() {
+// never does again. So busy stays set, and nobody would run what is queued: closeDone
+// returns pending (it holds what submit queued until then, each with the queue's
+// reference), and submit refuses what comes later (detached). spare holds none: Serve
+// clears a batch's entries before it keeps the array. The pointer stays: release and
+// ServeHTTP read it, without the lock, as the mode.
+func (w *worker) closeDone() (late []*request) {
 	w.mu.Lock()
-	w.detached = true
+	w.detached.Store(true)
 	done := w.done
 	w.done = nil
+	late = w.pending
+	w.pending = nil
 	w.mu.Unlock()
 	for _, c := range done {
 		c.Close()
 	}
 	w.serve.Close() // nil (LoopThread) does nothing
+	return late
+}
+
+// detachWorker is detach's, on w's loop thread once its loop has closed: every request
+// passed to w that its loop never took is answered as one that arrives during shutdown
+// (unavailable), as is every request passed to it from now on (detached: submit, and
+// ServeHTTP before it posts).
+//
+// Inline, those queued (closeDone's late) are refused, which drops the queue's
+// reference. Posted ones (LoopThread, WebSockets) were discarded by aio, which dropped
+// their leases: nothing tells which, so each request of w that is still registered is
+// told (actUnavailable). That reaches only those Python never saw: the loop's tasks have
+// all ended (asyncio.run cancels what is left), so a request Python started has had its
+// last action queued before this one (a response, respond_error, or abort), and
+// ServeHTTP returns at it. A request registered after the walk finds w detached:
+// closeDone set it before the walk took s.mu, which newRequest takes after.
+func (s *Server) detachWorker(w *worker) {
+	late := w.closeDone()
+	for i, q := range late {
+		w.refuse(q)
+		late[i] = nil
+	}
+	late = late[:0]
+	s.mu.Lock()
+	for _, q := range s.reqs {
+		if q.wk == w {
+			q.sc.Retain()
+			late = append(late, q)
+		}
+	}
+	s.mu.Unlock()
+	for _, q := range late {
+		q.push(action{kind: actUnavailable})
+		q.unref()
+	}
+}
+
+// refuse answers q, an inline request its worker will never run (detached), as one that
+// arrives during shutdown, and drops what the queue held: its fused body slot, if any,
+// and the queue's reference (submit).
+func (w *worker) refuse(q *request) {
+	if fb := q.in.fused; fb != nil {
+		fb.Release()
+		q.in.fused = nil
+	}
+	q.push(action{kind: actUnavailable})
+	q.unref()
 }
 
 // submit queues an inline request (q.in) and, unless someone holds the worker, holds it
@@ -190,6 +252,11 @@ func (w *worker) closeDone() {
 func (w *worker) submit(q *request) {
 	q.sc.Retain()
 	w.mu.Lock()
+	if w.detached.Load() { // nobody will run it (closeDone)
+		w.mu.Unlock()
+		w.refuse(q)
+		return
+	}
 	w.pending = append(w.pending, q)
 	if w.busy {
 		w.mu.Unlock() // the holder runs it
@@ -634,7 +701,8 @@ func (s *Server) unregister() {
 // workers, and returns once their threads have exited (CPython's teardown of their
 // thread states included), so py.Finalize may follow at once. Requests still running are
 // left to finish or fail on their own; stop the http.Server first (Shutdown) to drain
-// them.
+// them. Requests that arrive once Close has begun, or that reach a worker after its loop
+// closed (still reading their first body chunk, or queued behind it), are answered 503.
 func (s *Server) Close(ctx context.Context) error {
 	if s.closing.Swap(true) {
 		return nil
@@ -708,6 +776,7 @@ const (
 	actWSSend
 	actWSClose
 	actPathSend
+	actUnavailable // the worker's loop closed before it took the request (detachWorker)
 )
 
 type action struct {
@@ -961,8 +1030,11 @@ func (q *request) push(a action) {
 // ServeHTTP passes the request to a worker and performs the response it sends.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if s.closing.Load() {
-		http.Error(w, "server is shutting down", http.StatusServiceUnavailable)
+		unavailable(w)
 		return
+	}
+	if s.onServe != nil {
+		s.onServe(0, nil)
 	}
 	if r.Method == http.MethodConnect && !isWebSocketH2(r) {
 		// Proxy tunnels (and other extended CONNECT protocols) are not for ASGI
@@ -1002,7 +1074,17 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		} else {
 			sc[4] = "ws"
 		}
+		if s.onServe != nil {
+			s.onServe(1, q)
+		}
+		if wk.detached.Load() { // its loop closed: the post would be discarded
+			unavailable(w)
+			return
+		}
 		wk.loop.Post(wk.token, append(sc, q.subprotocols))
+		if s.onServe != nil {
+			s.onServe(2, q)
+		}
 		s.serveWebSocket(w, r, q, wk)
 		return
 	}
@@ -1033,10 +1115,17 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if s.onServe != nil {
+		s.onServe(1, q)
+	}
 	if wk.serve != nil {
 		q.prepare(r, hlen, body, more)
 		q.in.fused = fused // released after serve_inline unless converted
-		wk.submit(q)
+		wk.submit(q)       // refused (an actUnavailable) once the worker detached
+	} else if wk.detached.Load() { // its loop closed: the post would be discarded
+		fused.Release() // nil does nothing
+		unavailable(w)
+		return
 	} else {
 		p := new(requestPost)
 		sc := scope(p.vals[:0], r, hlen)
@@ -1049,11 +1138,15 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		wk.loop.Post(wk.token, append(sc, b, more, q.offered))
 	}
+	if s.onServe != nil {
+		s.onServe(2, q)
+	}
 
 	// Request trailers (r.Trailer) are never passed on: ASGI has no place for them, and
 	// merging them into the headers is a known smuggling vector.
 	ctx := r.Context()
 	status := 0
+	started := false  // the application started the response
 	trailers := false // the final body is followed by trailers
 	for {
 		select {
@@ -1082,6 +1175,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				}
 				status = a.status
 				trailers = a.trailers
+				started = true
 			case actBody:
 				if status != 0 {
 					w.WriteHeader(status)
@@ -1176,6 +1270,15 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			case actAbort:
 				releaseRest(wk, acts[i+1:])
 				panic(http.ErrAbortHandler)
+			case actUnavailable:
+				// The loop never took the request. Only a response Python started and
+				// never ended (it could not queue its end) precedes this: cut it off.
+				releaseRest(wk, acts[i+1:])
+				if started {
+					panic(http.ErrAbortHandler)
+				}
+				unavailable(w)
+				return
 			}
 		}
 		// All done: the next actions can go into this array again.
@@ -1186,6 +1289,11 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		q.mu.Unlock()
 	}
+}
+
+// unavailable answers a request the server does not serve because it is shutting down.
+func unavailable(w http.ResponseWriter) {
+	http.Error(w, "server is shutting down", http.StatusServiceUnavailable)
 }
 
 func releaseRest(wk *worker, acts []action) {
@@ -1587,7 +1695,10 @@ func module() map[string]any {
 		"detach": py.Func(func(a []*py.Object, _ py.Kwargs) (any, error) {
 			if s := srvOf(a[0]); s != nil {
 				i, _ := a[1].Int64()
-				s.workers[i].closeDone() // its loop has closed
+				if s.onDetach != nil {
+					s.onDetach()
+				}
+				s.detachWorker(s.workers[i]) // its loop has closed
 				s.detach <- int(i)
 			}
 			return nil, nil

@@ -5050,3 +5050,94 @@ instead of turning the analyzer off, each conversion goes through one helper.
 - **Gate:** on the whole round 3 tree with `cptr`, `ci/unit.sh gil` and `ft` (arm64 native,
   amd64 under qemu) and `ci/windows-wine.sh ft` and `gil` passed. Logs:
   `.agents-workspace/tmp/r3/tiers2/`.
+
+## 2026-11-26 — tackle-todos round 4: aborts never wait for the network; late requests get 503
+
+- **Scope** (user's choice of N and M; I, py allocations, and the darwin check were not
+  chosen):
+  - N, aio: the TLS abort at `close_loop`;
+  - M, asgi: requests that reach a worker after its loop closed.
+- **N, aio. Audit**, with the loop thread attached (`py.Func`; on 3.13 the GIL held):
+  - `abortConn` never waits on the writer, the reader or `stop`.
+  - A plain TCP `Close` doesn't block: no SO_LINGER, and `FD.Close` waits only for the
+    goroutines in the fd's I/O, which depends on scheduling, not the network.
+  - `tls.Conn.Close` sends close_notify unless a Write is in flight. Under a 5 s
+    deadline, that write blocked the loop thread with the send buffer full and the peer
+    not reading. This was the only network wait.
+  - goaio `close` only flags and kicks the writer, which sends close_notify itself.
+- **N's fix:** `closeNow` closes the socket under the `tls.Conn`, `tc.NetConn()`, with no
+  close_notify. `abortConn` uses it, and so does the writer's final close of an aborted
+  connection. No goroutine is started.
+  - Stock 3.13 `sslproto` does the same: `_SSLProtocolTransport.abort` is `_force_close`,
+    with no `unwrap()`, and only `close()` sends close_notify.
+- **N's tests:**
+  - `TestAbortFullSendBuffer` runs {tcp, tls} × {abort, close_loop} with the send buffer
+    filled under the TLS layer and no Write in flight. Each call must return in under
+    500 ms with the socket already closed, the writer and reader must exit, and the peer
+    must see EOF or a reset.
+  - `TestCloseFullSendBufferTLS`: `close()` returns at once, and the writer still waits
+    to send close_notify.
+- **M, asgi. Audit:**
+  - After the loop thread's last `Lock`, `busy` stays set. Any request submitted from
+    then on stayed in `pending` forever, holding the queue's scope reference, and its
+    client hung.
+  - A request reaches that point when it passed the `closing` check before `Close` and
+    was still reading its first body chunk, or was queued behind the holder.
+  - In LoopThread mode, and for WebSocket handshakes in both modes, a post queued at the
+    close or posted after it is discarded. aio drops its Droppers, but nothing answered
+    the request.
+- **M's fix:**
+  - `worker.detached` is now an `atomic.Bool`, set under `w.mu`.
+  - `closeDone` returns `pending`, and `submit` refuses once the worker has detached.
+    Both happen under `w.mu`, so each request is released exactly once.
+  - `detachWorker` refuses the queued requests, then pushes `actUnavailable` to each
+    request of the worker still in `s.reqs`. By then the loop's tasks have ended, so a
+    request Python saw already has its last action queued ahead of this one.
+  - The LoopThread and WebSocket posts check `detached` before posting.
+  - `ServeHTTP` answers `actUnavailable` with 503, or aborts if the response had started.
+- **M's tests:** `TestLateRequest` forces each race through test hooks (`onServe`,
+  `onDetach`), with no timing. Its subtests are unregistered, registered, queued,
+  websocket-unregistered and websocket-registered, in both modes. Each asserts a 503,
+  that `ServeHTTP` returned, and that nothing references the scope any more.
+- **Controls** (scratch copies `.agents-workspace/tmp/tlsabort/scratch` and
+  `.agents-workspace/tmp/asgilate/scratch`), each failing at run time with its intended
+  message:
+
+  | Control | Message |
+  |---|---|
+  | `closeNow` back to `ac.c.Close()` | "abort took 5.005141592s on the loop thread with the send buffer full, want under 500ms: it waited for the network", and the same for close_loop |
+  | `tls.Conn.Close` in a goroutine | "the socket is still open when abort returns (SetDeadline: <nil>)" and "the connection's reader goroutine did not exit after abort" |
+  | the writer's graceful close as `closeNow` | "the writer closed without waiting to send close_notify: close is not graceful" |
+  | no detached check in `submit` | "no response within 5s: the request waits forever, passed to a worker whose loop had closed", and "the request is still referenced after 5s" |
+  | `closeDone` not returning `pending` | queued: "the request is still referenced after 5s" |
+  | no post-time checks | the websocket and LoopThread unregistered subtests: "no response within 5s" |
+  | no `s.reqs` walk | LoopThread queued: "no response within 5s" |
+- **A/B** (`.agents-workspace/tmp/bench-ab/ab.sh`, results `late-ab.jsonl`), because M
+  adds per-request checks on the hot path:
+  - Setup: base `git archive` 2d7b285 against the working tree. CPython 3.13 image,
+    go1.26.11, server core 7, load 15-18, 6 interleaved rounds of 5 s. All 72 pairs were
+    valid, none excluded for `foreign_cpu_pct` over 5.
+  - New/base medians:
+
+    | Mode | hello c64 | 16 KiB c64 | 256 KiB c16 |
+    |---|---|---|---|
+    | inline | 1.003 | 1.001 | 0.998 |
+    | inline fused | 1.000 | 1.002 | 0.999 |
+    | LoopThread | 0.999 | 0.993 (0.949-1.006) | 1.001 |
+    | LoopThread fused | 1.001 | 1.008 | 0.999 |
+  - p99 is unchanged within 0.1 ms. No cost to see.
+- **Gate:**
+  - The agents ran focused tests on 3.14t: aio ×3, the new tests `-count=5` (also at
+    `GOMAXPROCS=1`), and asgi in both modes plus `PYTHAGO_TEST_FUSION=1`.
+  - `ci/unit.sh ft` and `gil`, and `ci/windows-wine.sh ft` and `gil`, passed. Logs:
+    `.agents-workspace/tmp/r4/tiers/`.
+- **Left** (TODO.md):
+  - An accepted WebSocket that Python's task never closed is left open at loop close.
+  - A LoopThread request whose post a failed poll dropped waits until its client leaves
+    (outside shutdown).
+  - A closed connection whose peer never reads keeps its writer blocked.
+- **Carry:**
+  - An abort is not a close: it must not say goodbye on the wire, and on the loop thread
+    nothing may wait for the peer.
+  - Shutdown races are best tested by holding each side at a hook. A hang becomes a
+    bounded failure with a message.

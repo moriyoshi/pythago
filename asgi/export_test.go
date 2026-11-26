@@ -106,3 +106,81 @@ func ServingRequest(s *Server) (held func() bool, ok bool) {
 	}
 	return held, true
 }
+
+// PassHold holds the first request s's ServeHTTP serves (HoldPass).
+type PassHold struct {
+	// Held is closed once the request stops; Release lets it go on.
+	Held    <-chan struct{}
+	Release func()
+	// Passed is closed once ServeHTTP has passed the request to its worker (submit
+	// returned, or it posted). It is not when the worker refused it.
+	Passed <-chan struct{}
+	// Referenced reports whether anything still holds a reference to the request: true
+	// until ServeHTTP has registered it.
+	Referenced func() bool
+}
+
+// HoldPass makes the first request s's ServeHTTP serves stop: right past the shutdown
+// check, before it is registered (early), or right before ServeHTTP passes it to its
+// worker. Call it before s serves.
+func HoldPass(s *Server, early bool) *PassHold {
+	stopped, done, gate := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	var first, passed atomic.Bool
+	var firstQ atomic.Pointer[request]
+	var referenced atomic.Pointer[func() bool]
+	s.onServe = func(stage int, q *request) {
+		switch stage {
+		case 0: // the first request to get here is the one held
+			if first.CompareAndSwap(false, true) && early {
+				close(stopped)
+				<-gate
+			}
+		case 1:
+			if !firstQ.CompareAndSwap(nil, q) {
+				return
+			}
+			sc := q.sc
+			id := sc.ID()
+			held := func() bool {
+				if !sc.TryRetain(id) {
+					return false
+				}
+				sc.Release()
+				return true
+			}
+			referenced.Store(&held)
+			if !early {
+				close(stopped)
+				<-gate
+			}
+		case 2:
+			if q == firstQ.Load() && passed.CompareAndSwap(false, true) {
+				close(done)
+			}
+		}
+	}
+	var once sync.Once
+	return &PassHold{Held: stopped, Passed: done, Release: func() { once.Do(func() { close(gate) }) },
+		Referenced: func() bool {
+			p := referenced.Load()
+			return p == nil || (*p)()
+		}}
+}
+
+// HoldDetach makes s's first worker to detach stop in detach, on its loop thread once
+// its loop has closed, before the worker detaches: held is closed once it stops, and
+// release lets it go on. Call it before s closes.
+func HoldDetach(s *Server) (held <-chan struct{}, release func()) {
+	stopped, gate := make(chan struct{}), make(chan struct{})
+	var armed atomic.Bool
+	armed.Store(true)
+	s.onDetach = func() {
+		if !armed.CompareAndSwap(true, false) {
+			return
+		}
+		close(stopped)
+		<-gate
+	}
+	var once sync.Once
+	return stopped, func() { once.Do(func() { close(gate) }) }
+}

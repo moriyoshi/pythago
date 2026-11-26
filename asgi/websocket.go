@@ -150,7 +150,8 @@ func (s *Server) serveWebSocket(w http.ResponseWriter, r *http.Request, q *reque
 	var (
 		conn       *websocket.Conn
 		readerDone chan struct{}
-		status     int // a denial response (websocket.http.response.start)
+		status     int  // a denial response (websocket.http.response.start)
+		denied     bool // the application started a denial response
 	)
 	connCtx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -236,6 +237,7 @@ func (s *Server) serveWebSocket(w http.ResponseWriter, r *http.Request, q *reque
 					w.Header()[http.CanonicalHeaderKey(kv[0])] = append(w.Header()[http.CanonicalHeaderKey(kv[0])], kv[1])
 				}
 				status = a.status
+				denied = true
 			case actBody:
 				if status != 0 {
 					w.WriteHeader(status)
@@ -259,6 +261,13 @@ func (s *Server) serveWebSocket(w http.ResponseWriter, r *http.Request, q *reque
 					return
 				}
 				panic(http.ErrAbortHandler)
+			case actUnavailable: // the loop never took the handshake (detachWorker)
+				if conn != nil || denied { // Python did: its own end follows, or came
+					continue
+				}
+				releaseRest(wk, acts[i+1:])
+				unavailable(w)
+				return
 			}
 		}
 	}

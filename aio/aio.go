@@ -27,6 +27,7 @@ package aio
 
 import (
 	"context"
+	"crypto/tls"
 	_ "embed"
 	"errors"
 	"io"
@@ -698,7 +699,11 @@ func (ac *aioConn) writer() {
 		ac.mu.Unlock()
 		break
 	}
-	ac.c.Close()
+	if ac.aborted.Load() {
+		ac.closeNow() // closed by abortConn already: no close_notify after it
+	} else {
+		ac.c.Close() // TLS: close_notify, here on the writer, waiting at most 5 s for room
+	}
 	ac.loop.untrack(ac.h)
 	close(ac.stop) // a paused reader, or one waiting for a buffer or a credit, stops too
 	if ac.readerOn.Load() {
@@ -747,17 +752,33 @@ func closeListener(h int64) {
 	}
 }
 
-// abortConn closes connection h at once and unregisters it (goaio abort).
+// abortConn closes connection h at once and unregisters it (goaio abort, close_loop, a
+// failed poll, a discarded completion). On the loop thread it runs attached, so it never
+// waits for the network: closeNow.
 func abortConn(h int64) {
 	ac := lookup[*aioConn](h)
 	if ac == nil {
 		return
 	}
 	ac.aborted.Store(true)
-	ac.c.Close()
+	ac.closeNow()
 	kick(ac.wake)
 	kick(ac.resume)
 	unregister(h)
+}
+
+// closeNow closes ac's socket without a word to the peer. For TLS that is the socket
+// under the tls.Conn: tls.Conn.Close sends close_notify first unless a Write is in flight,
+// and with the send buffer full (a peer that does not read) that write waits up to 5 s,
+// on the loop thread with its thread state attached (the GIL held on 3.13). asyncio's SSL
+// transport aborts the same way: abort is _force_close of the socket, no close_notify.
+// The writer and the reader then fail on the closed socket and exit; close() still sends
+// close_notify, from the writer.
+func (ac *aioConn) closeNow() error {
+	if tc, ok := ac.c.(*tls.Conn); ok {
+		return tc.NetConn().Close()
+	}
+	return ac.c.Close()
 }
 
 func releaseObjects(l *aioLoop, objs []*py.Object) {

@@ -213,11 +213,16 @@ Added by good-sleep on 2026-11-17 (journal Work summary, 2026-11-14 to 11-17):
     `closeAttached` attaches to the main interpreter (wrong for a loop in a
     subinterpreter, which nothing runs today); a connection Python closed before
     `loop.close()` is left to flush, so one whose peer never reads keeps its writer
-    blocked (as on an open loop); an open TLS transport's abort at `close_loop` sends
-    close_notify holding the thread state, up to 5 s with a full send buffer (as `abort`
-    always did); an inline request submitted after its worker's loop closed waits in
-    `pending` forever, holding its scope, until the client goes away (`closeDone` could
-    fail them).
+    blocked (as on an open loop; after the flush its close_notify waits up to 5 s, on the
+    writer); an accepted WebSocket whose task Python did not close is left open at loop
+    close (the reader's posts are discarded); a LoopThread request whose "r" post a
+    failed poll conversion dropped waits until its client leaves (detach's walk answers
+    such requests only at shutdown). Done 2026-11-26 (round 4): an abort (goaio `abort`,
+    `close_loop`) closes a TLS connection's socket under the `tls.Conn`, without
+    close_notify, as asyncio's SSL transport aborts, so it never waits for the network on
+    the loop thread (`TestAbortFullSendBuffer`, `TestCloseFullSendBufferTLS`); requests
+    that reach a worker after its loop closed (inline queued or submitted later,
+    LoopThread and WebSocket posts) are answered 503 and released (`TestLateRequest`).
   - [x] **Who releases a value `Loop.Post` never converts (user question 2026-11-26):**
     done 2026-11-26, `aio.Dropper` (aio/drop.go): aio calls `Drop` once on each Dropper
     of a value never delivered; asgi's tracking list is gone. Journal 2026-11-26, "aio
