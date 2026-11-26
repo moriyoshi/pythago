@@ -164,6 +164,13 @@ func (w *worker) release(c interface{ Close() }) {
 // closeDone closes what release queued for the worker's holder, for the last time: the
 // loop has closed (detach, attached on the loop thread), and nobody holds the worker to
 // close more. Later releases go to aio's Release, which closes them at once.
+//
+// Inline, it also closes serve, which keeps the worker's Python state alive. Nobody can
+// call it any more: the loop thread, which calls detach, holds the worker (it holds it
+// whenever it runs Python, from attach on: Lock takes it back before every return from a
+// wait), and it lets go only in Unlock before it waits for events, which a closed loop
+// never does again. So busy stays set, and a request submitted from now on only queues.
+// The pointer stays: release and ServeHTTP read it, without the lock, as the mode.
 func (w *worker) closeDone() {
 	w.mu.Lock()
 	w.detached = true
@@ -173,6 +180,7 @@ func (w *worker) closeDone() {
 	for _, c := range done {
 		c.Close()
 	}
+	w.serve.Close() // nil (LoopThread) does nothing
 }
 
 // submit queues an inline request (q.in) and, unless someone holds the worker, holds it

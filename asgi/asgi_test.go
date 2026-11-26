@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -577,5 +578,78 @@ _close_join = list(pythago_asgi._threads[_close_new[0]]) if len(_close_new) == 1
 		if alive != 0 {
 			t.Errorf("LoopThread %v: %d worker threads still running when Close returned", loopThread, alive)
 		}
+	}
+}
+
+// TestCloseReleasesWorkers: once Close returns, nothing in Go keeps a worker's Python
+// state alive. Inline, attach hands Go the worker's serve_inline (a bound method, which
+// holds the _Worker and through it the application, the loop and the requests' map);
+// detach must close it. The Server stays reachable throughout, as a caller's would: the
+// garbage collector's cleanup of the reference must not stand in for Close.
+func TestCloseReleasesWorkers(t *testing.T) {
+	for _, loopThread := range []bool{false, true} {
+		if err := py.Do(func() error {
+			return py.Exec("import pythago_asgi\n_rel_before = set(pythago_asgi._threads)")
+		}); err != nil {
+			t.Fatal(err)
+		}
+		const workers = 2
+		s, err := asgi.New("testapp:app", asgi.Options{Workers: workers, LoopThread: loopThread})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Weak references to the new server's _Worker objects (the one id New added).
+		var n int64
+		if err := py.Do(func() error {
+			if err := py.Exec(`import gc, weakref, pythago_asgi
+_rel_new = [k for k in pythago_asgi._threads if k not in _rel_before]
+_rel_workers = [weakref.ref(o) for o in gc.get_objects()
+                if len(_rel_new) == 1 and isinstance(o, pythago_asgi._Worker) and o.server == _rel_new[0]]`); err != nil {
+				return err
+			}
+			r, err := py.Eval("len(_rel_workers)")
+			if err != nil {
+				return err
+			}
+			defer r.Close()
+			n, err = r.Int64()
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if n != workers {
+			t.Fatalf("LoopThread %v: the new server's _Worker objects: %d, want %d", loopThread, n, workers)
+		}
+		ts := httptest.NewServer(s)
+		for range 8 {
+			resp, err := http.Post(ts.URL+"/echo", "application/octet-stream", strings.NewReader("x"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			io.Copy(io.Discard, resp.Body)
+			resp.Body.Close()
+		}
+		ts.Close()
+		if err := s.Close(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		var alive string
+		if err := py.Do(func() error {
+			r, err := py.Eval(`(gc.collect(), "; ".join(
+    "_Worker %d held by %s" % (w.index, sorted({type(o).__name__ for o in gc.get_referrers(w)}))
+    for w in (r() for r in _rel_workers) if w is not None))[1]`)
+			if err != nil {
+				return err
+			}
+			defer r.Close()
+			alive, err = r.GoString()
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if alive != "" {
+			t.Errorf("LoopThread %v: after Close, %s", loopThread, alive)
+		}
+		runtime.KeepAlive(s)
 	}
 }

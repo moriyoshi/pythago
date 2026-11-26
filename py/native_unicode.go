@@ -65,7 +65,7 @@ func (u *nativeUnicode) Runes() ([]rune, error) {
 // They need no thread state; o is kept alive across each read.
 
 func unicodeLength(o *Object) int {
-	n := *(*int)(unsafe.Add(unsafe.Pointer(o.p), nativeUnicodeDefinition.Length))
+	n := *(*int)(unsafe.Add(cptr(o.p), nativeUnicodeDefinition.Length))
 	runtime.KeepAlive(o)
 	return n
 }
@@ -73,7 +73,7 @@ func unicodeLength(o *Object) int {
 // unicodeData reads each representation flag from the native header on every call.
 func unicodeData(o *Object) (unsafe.Pointer, uintptr) {
 	d := nativeUnicodeDefinition
-	p := unsafe.Pointer(o.p)
+	p := cptr(o.p)
 	kind := uintptr(*(*byte)(unsafe.Add(p, d.KindByte))) & d.KindMask
 	kind >>= d.KindShift
 	if uintptr(*(*byte)(unsafe.Add(p, d.CompactByte)))&d.CompactMask != 0 {
@@ -193,7 +193,7 @@ func initializeNativeUnicode() {
 	if addr == 0 {
 		return
 	}
-	version := *(*uint32)(unsafe.Pointer(addr))
+	version := *(*uint32)(cptr(addr))
 	d, ok := layout.Lookup(version, freeThread)
 	if !ok {
 		nativeUnicodeUnavailable = fmt.Errorf("py: no native Unicode layout for Python %#x, free-threaded=%t on %s", version, freeThread, runtime.GOARCH)

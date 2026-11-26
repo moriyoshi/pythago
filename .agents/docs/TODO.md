@@ -6,6 +6,12 @@ Open items, moved from the "Open items" section of `JOURNAL.md` on 2026-11-17. R
 
 - [ ] **Default `-static-tls`:** waiting for the user's go-ahead. It falls back on its own when
   glibc lacks room.
+- [ ] **bao: generated `baoAddresses` trips go vet's unsafeptr rule (2026-11-26, for the bao
+  agent, not sent: no bao session was running):** each image's `symbols_<os>_<arch>.go` has
+  `unsafe.Slice((*uintptr)(unsafe.Pointer(table)), n)` with `table uintptr`, so `go vet` of
+  any program with a pythago-dist image reports "possible misuse of unsafe.Pointer"
+  (`examples/hello/pydist`, which `ci/unit.sh` vets with `-unsafeptr=false` meanwhile).
+  py now converts C addresses through a helper vet accepts (`cptr`, `py/capi.go`: `*(*unsafe.Pointer)(unsafe.Pointer(&u))`); bao could emit the same.
 - [ ] **LTO mode on glibc < 2.30:** bao cannot bind weak *code* references from archive input
   (Go's linker cannot import weakly). Shared mode is unaffected.
 - [ ] **asgi:**
@@ -186,8 +192,10 @@ Added by good-sleep on 2026-11-17 (journal Work summary, 2026-11-14 to 11-17):
   - [x] **Free-threaded, up to `idleKeep` (2) empty chunks stay held** until some
     collection gives them a grace: fixed 2026-11-26 (a stop-the-world pause,
     `fusion.Pause`, works under `gc.disable()`; `TestFusedBytesGCDisabled`,
-    `TestSweeperTouched`). Unverified: that the two symbols resolve on Windows and darwin
-    (else `Collect`, and gc-disabled chunks stay held there).
+    `TestSweeperTouched`). They resolve on Windows (2026-11-26, windows/arm64 3.14t under
+    Wine: `TestFusedBytesGCDisabled` passes with one pause). Unverified on darwin (the
+    session had no ssh access to the macOS hosts); else `Collect`, and gc-disabled chunks
+    stay held there.
   - [x] **A LoopThread post never converted (the loop closed) keeps its slot,** as a lease
     keeps its request: fixed 2026-11-25 (`TestDroppedBodyPost`); since 2026-11-26 the
     lease and the fused body are `aio.Dropper`s that aio drops.
@@ -198,19 +206,27 @@ Added by good-sleep on 2026-11-17 (journal Work summary, 2026-11-14 to 11-17):
     (`TestDroppedReceivePost`); aio discards completions after close and closes dropped
     dialed/accepted connections, `release` after close closes at once, asgi inline
     `worker.done` after detach (`TestReleaseAfterLoopClose`, `TestPostAfterLoopClose`,
-    `TestDroppedConnClosed`, `TestReleaseAfterClose`). Left: a transport Python never
-    closed before `loop.close()` keeps its socket and goroutines; the inline
-    `worker.serve` reference is not closed at detach; `closeAttached` attaches to the main
-    interpreter (wrong for a loop in a subinterpreter, which nothing runs today).
+    `TestDroppedConnClosed`, `TestReleaseAfterClose`). Done 2026-11-26 (round 3):
+    `close_loop` aborts the connections and closes the listeners Python left open
+    (`TestLoopCloseAbortsOpen`, `TestLoopCloseOpenTransportsPython`), and detach closes
+    the inline `worker.serve` reference (`TestCloseReleasesWorkers`). Left:
+    `closeAttached` attaches to the main interpreter (wrong for a loop in a
+    subinterpreter, which nothing runs today); a connection Python closed before
+    `loop.close()` is left to flush, so one whose peer never reads keeps its writer
+    blocked (as on an open loop); an open TLS transport's abort at `close_loop` sends
+    close_notify holding the thread state, up to 5 s with a full send buffer (as `abort`
+    always did); an inline request submitted after its worker's loop closed waits in
+    `pending` forever, holding its scope, until the client goes away (`closeDone` could
+    fail them).
   - [x] **Who releases a value `Loop.Post` never converts (user question 2026-11-26):**
     done 2026-11-26, `aio.Dropper` (aio/drop.go): aio calls `Drop` once on each Dropper
     of a value never delivered; asgi's tracking list is gone. Journal 2026-11-26, "aio
     drops what it never delivers".
   - [ ] **`aio.Dropper` follow-ups (2026-11-26):** a failed poll's conversion drops
     every Dropper of the batch, because py does not report how far `From` got, which is
-    why a Dropper must be new with each post (exact drops would need py to report it);
-    a failed poll also loses that batch's `evConnected`/`evAccepted` completions, whose
-    connections are never aborted.
+    why a Dropper must be new with each post (exact drops would need py to report it).
+    (Done 2026-11-26: a failed poll aborts its batch's dialed and accepted connections,
+    `TestFailedPollAbortsConns`.)
   - [x] **`py.Main` honors `-X tracemalloc[=N]` (2026-11-20).** It sets
     `config->tracemalloc` back to -1 after the command line, so CPython reads the option.
     `PYTHONTRACEMALLOC` stays ignored, as in `python -I`. Tests:
@@ -252,7 +268,8 @@ Added by good-sleep on 2026-11-17 (journal Work summary, 2026-11-14 to 11-17):
   Windows a subinterpreter's sys.path entries become absolute (`Z:\pythago-fs\...`), imports
   still work; files of 2 GiB or more and non-UTF-8 paths are left out of the
   subinterpreter index (done 2026-11-25: the arena path for deflated zip entries and
-  `Config.Stdlib` mounts, `py/subinterp_stdlib_test.go`). If subinterpreters ever reach Go, `Do` needs an interpreter check.
+  `Config.Stdlib` mounts, `py/subinterp_stdlib_test.go`; its checks match the
+  Windows absolute paths since 2026-11-26, through `pathlib.PurePath`). If subinterpreters ever reach Go, `Do` needs an interpreter check.
   — *source: journal 2026-11-19, subinterpreters*
 - [x] **`GoEventLoop` has `add_reader`/`add_writer` (2026-11-21).** It keeps a GoSelector
   whose watchers post `EV_READY` into the loop's completion queue; `zmq.asyncio` runs on

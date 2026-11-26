@@ -3,7 +3,6 @@ package py
 import (
 	"testing"
 	"time"
-	"unsafe"
 )
 
 func BenchmarkBufferExportNative(b *testing.B) {
@@ -102,7 +101,7 @@ func TestBufferMetadataComesFromNativeExport(t *testing.T) {
 			return err
 		}
 		defer b.Close()
-		record := (*pyBuffer)(unsafe.Pointer(b.anchor.st.view))
+		record := (*pyBuffer)(cptr(b.anchor.st.view))
 		length, readonly := record.len, record.readonly
 		record.len, record.readonly = 2, 0
 		defer func() { record.len, record.readonly = length, readonly }()

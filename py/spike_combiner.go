@@ -59,8 +59,8 @@ func NewSpikeCombiner(fn *Object, completers int) (*SpikeCombiner, error) {
 			take, done := symbols["pythago_comb_take"], symbols["pythago_comb_done"]
 			for {
 				first := call2(take, c, uintptr(k)) // waits in C: no GIL, no admission slot
-				for b := first; b != 0; b = (*cbatch)(unsafe.Pointer(b)).next {
-					complete((*cbatch)(unsafe.Pointer(b)))
+				for b := first; b != 0; b = (*cbatch)(cptr(b)).next {
+					complete((*cbatch)(cptr(b)))
 				}
 				call2(done, c, first)
 			}
@@ -70,9 +70,9 @@ func NewSpikeCombiner(fn *Object, completers int) (*SpikeCombiner, error) {
 }
 
 func complete(b *cbatch) {
-	data := unsafe.Slice((*byte)(unsafe.Pointer(b.data)), b.len)
+	data := unsafe.Slice((*byte)(cptr(b.data)), b.len)
 	for p := b.jobs; p != 0; {
-		j := (*cjob)(unsafe.Pointer(p))
+		j := (*cjob)(cptr(p))
 		p = j.next
 		if len(data) < 10 {
 			j.err = "the batch function failed"

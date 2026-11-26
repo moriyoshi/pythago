@@ -208,10 +208,20 @@ func mountedStdlibFS(base []byte, fx stdlibFixture) (fstest.MapFS, error) {
 // place in the zip; in mount mode, with no zip among the blobs at all.
 const stdlibCheckSrc = `
 import hashlib, importlib, importlib.resources, pkgutil, sys
+from pathlib import PurePath
 import _pythago_fs as fs
 
 where = "%s subinterpreter" % MODE if SUB else "%s main interpreter" % MODE
-lib = [p for p in sys.path if p.startswith("/pythago-fs/lib/")]  # (os is frozen: no __file__)
+
+
+# p in _pythago_fs's form: from its anchor, which a Windows subinterpreter's paths have as
+# a drive (Z:\pythago-fs\...), with forward slashes.
+def norm(p):
+    p = PurePath(p)
+    return "/" + p.relative_to(p.anchor).as_posix()
+
+
+lib = [norm(p) for p in sys.path if norm(p).startswith("/pythago-fs/lib/")]  # (os is frozen: no __file__)
 assert len(lib) == 1, (where, sys.path)
 lib = lib[0]
 
@@ -224,7 +234,7 @@ for name, digest in WANT["sha256"].items():
     got = fs.read(lib + "/" + name)
     assert got is not None and sha(got) == digest, (where, name, got if got is None else (len(got), got[:16]))
 pkg = importlib.import_module(PKG)
-assert pkg.__file__ == lib + "/" + PKG + "/__init__.py", (where, pkg.__file__)
+assert norm(pkg.__file__) == lib + "/" + PKG + "/__init__.py", (where, pkg.__file__)
 assert type(pkg.__loader__).__name__ == "GoFSLoader", (where, pkg.__loader__)
 assert sha(pkg.__loader__.get_source(PKG).encode()) == WANT["sha256"][PKG + "/__init__.py"], where
 assert len(pkg.VALUES) == WANT["n"] and pkg.total() == WANT["total"], (where, len(pkg.VALUES), pkg.total())
@@ -235,7 +245,7 @@ assert pkgutil.get_data(PKG, "empty.txt") == b"", where
 helper = importlib.import_module(PKG + ".helper")
 assert helper.X == "helper of " + PKG, (where, helper.X)
 json = importlib.import_module("json")  # (after the fixture: json is deflated too)
-assert json.__file__ == lib + "/json/__init__.py", (where, json.__file__)
+assert norm(json.__file__) == lib + "/json/__init__.py", (where, json.__file__)
 assert json.loads(json.dumps({"a": [1, 2.5, None]})) == {"a": [1, 2.5, None]}, where
 if SUB:
     assert type(fs.stat).__name__ == "function", (where, fs)  # the Python _pythago_fs

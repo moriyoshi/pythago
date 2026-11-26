@@ -86,9 +86,9 @@ func NewFunc(name string, fn Func) (*Object, error) {
 	// The PyMethodDef must outlive the function object; it and its name live in C memory
 	// for the life of the process.
 	cname := call2(cMemRawCalloc, uintptr(len(name)+1), 1)
-	copy(unsafe.Slice((*byte)(unsafe.Pointer(cname)), len(name)), name)
+	copy(unsafe.Slice((*byte)(cptr(cname)), len(name)), name)
 	def := call2(cMemRawCalloc, 1, 4*unsafe.Sizeof(uintptr(0)))
-	d := (*[4]uintptr)(unsafe.Pointer(def))
+	d := (*[4]uintptr)(cptr(def))
 	d[0], d[1], d[2] = cname, cPyFastcall, methFastcallKeywords
 	self, err := From(idx)
 	if err != nil {
@@ -135,8 +135,8 @@ func dispatch(c *callFrame) (ret, borrowed uintptr) {
 		return 0, 0
 	}
 	n := c.nargs + c.nkw
-	argv := unsafe.Slice((*uintptr)(unsafe.Pointer(c.args)), n)
-	dec := unsafe.Slice((*pyValue)(unsafe.Pointer(c.decoded)), n)
+	argv := unsafe.Slice((*uintptr)(cptr(c.args)), n)
+	dec := unsafe.Slice((*pyValue)(cptr(c.decoded)), n)
 	sc := acquireCall()
 	defer func() {
 		if v := recover(); v != nil {

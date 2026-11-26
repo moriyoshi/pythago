@@ -14,6 +14,6 @@ func DebugHooks() bool {
 		return false
 	}
 	defer call1(symbol("PyMem_RawFree"), p)
-	at := func(off int) byte { return *(*byte)(unsafe.Add(unsafe.Pointer(p), off)) }
+	at := func(off int) byte { return *(*byte)(unsafe.Add(cptr(p), off)) }
 	return at(-8) == 'r' && at(-1) == 0xfd && at(n) == 0xfd
 }

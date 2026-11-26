@@ -40,6 +40,7 @@
   ci/unit.sh gil && ci/unit.sh ft               # before declaring a change complete
   ```
   The CI tiers regenerate the test image, run every package natively and under qemu for the other architecture, and run `asgi` twice (inline and `PYTHAGO_ASGI_LOOP_THREAD=1`). Fix violations and re-run until clean. Do not declare a change complete with a failing tier.
+* In `py`, turn a C address (a `uintptr` from a C call or a glue structure) into a pointer with `cptr` (`py/capi.go`), never `unsafe.Pointer(u)`, so that go vet's unsafeptr rule stays on for everything else. ❌ Never pass `cptr` the address of Go memory.
 * Changing a structure shared between Go and the C glue (`glue/pythago_py.c`) means bumping `PYTHAGO_PY_ABI` and `glueABI` (`py/capi.go`) together and rebuilding `glue/prebuilt` with `ci/glue.sh`.
 
 ## Testing

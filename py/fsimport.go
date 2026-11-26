@@ -81,7 +81,7 @@ func fsSearchPaths(cfg Config, stdlib *stdlibTree) []string {
 // pythonLibDir is "python3.13", or "python3.14t" for a free-threaded build, read from the
 // image's Py_Version before initialization.
 func pythonLibDir() string {
-	v := *(*uint32)(unsafe.Pointer(symbol("Py_Version")))
+	v := *(*uint32)(cptr(symbol("Py_Version")))
 	dir := fmt.Sprintf("python%d.%d", v>>24, v>>16&0xff)
 	if freeThread {
 		dir += "t"
@@ -474,9 +474,9 @@ codes = {n: marshal.dumps(compile(s, "<frozen %s>" % n, "exec", dont_inherit=Tru
 	if addr == 0 {
 		return errors.New("py: PyImport_FrozenModules is missing from the native image")
 	}
-	cell := (*uintptr)(unsafe.Pointer(addr))
+	cell := (*uintptr)(cptr(addr))
 	if prev := *cell; prev != 0 { // keep an embedder's own table, after ours
-		for e := (*frozenEntry)(unsafe.Pointer(prev)); e.name != nil; e = (*frozenEntry)(unsafe.Add(unsafe.Pointer(e), unsafe.Sizeof(*e))) {
+		for e := (*frozenEntry)(cptr(prev)); e.name != nil; e = (*frozenEntry)(unsafe.Add(unsafe.Pointer(e), unsafe.Sizeof(*e))) {
 			frozenTable = append(frozenTable, *e)
 		}
 	}

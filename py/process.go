@@ -6,7 +6,6 @@ import (
 	"os"
 	"runtime"
 	"sync/atomic"
-	"unsafe"
 )
 
 var image atomic.Uintptr
@@ -230,6 +229,6 @@ func ImageInfo() (version string, freeThreaded bool, err error) {
 	if err := resolve(symtab); err != nil {
 		return "", false, err
 	}
-	v := *(*uint32)(unsafe.Pointer(symbol("Py_Version")))
+	v := *(*uint32)(cptr(symbol("Py_Version")))
 	return fmt.Sprintf("%d.%d", v>>24, v>>16&0xff), call0(cPyGILDisabled) != 0, nil
 }

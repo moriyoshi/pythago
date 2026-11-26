@@ -28,16 +28,20 @@ gen_image "$variant" "${arches[@]}"
 cd "$ROOT"
 
 pkgs=(./py/... ./aio ./asgi ./wsgi ./workers ./internal/httpfield ./internal/h2raw ./internal/testwatch ./internal/arena ./internal/lease ./internal/fusion ./internal/testwheels ./env ./cmd/... ./internal/pbs ./internal/ghrelease ./internal/tools/... ./glue)
+baovet=() # vetted without unsafeptr: bao's generated code
 if [ "$variant" = gil ]; then # examples/hello go-generates its own CPython 3.13 image
   log "examples/hello: go generate, linux/$HOST_ARCH"
   go generate ./examples/hello
-  pkgs+=(./examples/...)
+  pkgs+=(./examples/hello)
+  baovet=(./examples/hello/pydist)
 fi
 log "vet, gofmt"
 # go reports module downloads ("go: downloading ...") on stderr, which vet's output is read
 # from: fetch the modules first (a cold module cache on CI), and never count those lines.
 go mod download
-vet=$(go vet "${pkgs[@]}" 2>&1 | grep -v "possible misuse of unsafe.Pointer\|^#\|^go: downloading" || true)
+# The image bao generates (examples/hello/pydist) turns a C address into an unsafe.Pointer
+# directly (baoAddresses), which vet's unsafeptr rule flags; py's own go through cptr.
+vet=$({ go vet "${pkgs[@]}"; [ ${#baovet[@]} -eq 0 ] || go vet -unsafeptr=false "${baovet[@]}"; } 2>&1 | grep -v "^#\|^go: downloading" || true)
 [ -z "$vet" ] || { echo "$vet"; exit 1; }
 fmt=$(gofmt -l py aio asgi wsgi workers internal/httpfield internal/h2raw internal/testwatch internal/arena internal/lease internal/fusion internal/testwheels env cmd internal/pbs internal/ghrelease internal/tools glue examples)
 [ -z "$fmt" ] || { echo "gofmt: $fmt"; exit 1; }

@@ -197,7 +197,7 @@ type pyValue struct {
 
 // payload is a decoded str or bytes value's contents, which the object owns.
 func (v *pyValue) payload() []byte {
-	return unsafe.Slice((*byte)(unsafe.Pointer(uintptr(v.a))), v.b)
+	return unsafe.Slice((*byte)(cptr(uintptr(v.a))), v.b)
 }
 
 const (
@@ -511,7 +511,7 @@ func (o *Object) GoString() (string, error) {
 	if p == 0 {
 		return "", fetchError()
 	}
-	return string(unsafe.Slice((*byte)(unsafe.Pointer(p)), n)), nil
+	return string(unsafe.Slice((*byte)(cptr(p)), n)), nil
 }
 
 // Bytes returns a copy of the contents of a bytes or bytearray object.
@@ -523,14 +523,14 @@ func (o *Object) Bytes() ([]byte, error) {
 	if int32(call1(cPyKind, o.p)) == kindByteArray {
 		n := int(int64(call1(cByteArraySize, o.p)))
 		p := call1(cByteArrayAsString, o.p)
-		return append([]byte(nil), unsafe.Slice((*byte)(unsafe.Pointer(p)), n)...), nil
+		return append([]byte(nil), unsafe.Slice((*byte)(cptr(p)), n)...), nil
 	}
 	var buf uintptr
 	var n int64
 	if int32(call3(cBytesAsStringAndSize, o.p, uintptr(unsafe.Pointer(&buf)), uintptr(unsafe.Pointer(&n)))) < 0 {
 		return nil, fetchError()
 	}
-	return append([]byte(nil), unsafe.Slice((*byte)(unsafe.Pointer(buf)), n)...), nil
+	return append([]byte(nil), unsafe.Slice((*byte)(cptr(buf)), n)...), nil
 }
 
 // UnsafeBytes returns the contents of a bytes object without copying. The slice aliases
@@ -551,5 +551,5 @@ func (o *Object) UnsafeBytes() ([]byte, error) {
 	if int32(call3(cBytesAsStringAndSize, o.p, uintptr(unsafe.Pointer(&buf)), uintptr(unsafe.Pointer(&n)))) < 0 {
 		return nil, fetchError()
 	}
-	return unsafe.Slice((*byte)(unsafe.Pointer(buf)), n), nil
+	return unsafe.Slice((*byte)(cptr(buf)), n), nil
 }

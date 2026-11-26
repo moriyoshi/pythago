@@ -45,7 +45,7 @@ Helpers:
 ### `ci/unit.sh gil|ft`
 1. `gen_image` for the host arch plus the other arch if qemu can run it.
 2. `gil` only: `go generate ./examples/hello` and add `./examples/...` to the package list.
-3. `go vet` over `./py/... ./aio ./asgi ./env ./cmd/... ./internal/pbs ./internal/ghrelease ./internal/tools/... ./glue` (ignoring "possible misuse of unsafe.Pointer"), and `gofmt -l` over the same trees; any output fails.
+3. `go vet` over `./py/... ./aio ./asgi ./env ./cmd/... ./internal/pbs ./internal/ghrelease ./internal/tools/... ./glue` (unsafeptr on: py converts C addresses through `cptr` in `py/capi.go`; only bao's generated `examples/hello/pydist` is vetted with `-unsafeptr=false`, for `baoAddresses`), and `gofmt -l` over the same trees; any output fails.
 4. `PYTHAGO_TEST_FETCH=1 go test -count=1 ./env` (fetches a stock interpreter).
 5. Per arch: `go test -c` for `py`, `aio`, `asgi` with `GOARCH=$arch`, then run each through `run_arch` in its package dir with `PYTHONHOME` unset (timeouts 2400 s for `py`, 600 s otherwise). `asgi` runs twice: inline, then `PYTHAGO_ASGI_LOOP_THREAD=1` (`Options.LoopThread`).
 6. `gil` only, per arch: generate `examples/hello` for the cross arch (`GOARCH=$arch PYTHAGO_SYSROOT=…`), build, copy into an empty temp dir and run it with `run_clean`. Output must contain `"greeting": ["GOPHER!", "PYTHON 3.`.

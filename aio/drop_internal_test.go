@@ -50,11 +50,10 @@ func newTestLoop() (*aioLoop, *Loop) {
 	return l, &Loop{l}
 }
 
-// closeLoop is close_loop's, on the loop thread.
+// closeLoop is close_loop, on the loop thread.
 func closeLoop(l *aioLoop) {
 	py.Do(func() error {
-		l.closeChannelQueue()
-		l.closeDone(true)
+		l.shutdown()
 		return nil
 	})
 }

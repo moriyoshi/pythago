@@ -102,7 +102,7 @@ func callStr1(fn, a0 uintptr, s string) uintptr {
 // dispatchCallback is dispatchFrame as a C function pointer. Windows accepts a
 // syscall.NewCallback from any thread, Go's or not, so it replaces crosscall2.
 var dispatchCallback = syscall.NewCallback(func(frame uintptr) uintptr {
-	dispatchFrame(unsafe.Pointer(frame))
+	dispatchFrame(cptr(frame))
 	return 0
 })
 

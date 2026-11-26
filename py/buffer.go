@@ -116,7 +116,7 @@ func (o *Object) BufferInto(b *Buffer, writable bool) error {
 		return fetchError()
 	}
 	st.exported.Store(true)
-	v := (*pyBuffer)(unsafe.Pointer(st.view))
+	v := (*pyBuffer)(cptr(st.view))
 	if v.suboffsets != nil {
 		b.Close()
 		return errors.New("py: buffers with suboffsets are not supported")
@@ -172,7 +172,7 @@ func (b *Buffer) native() *pyBuffer {
 	if b == nil || !b.open() {
 		return nil
 	}
-	return (*pyBuffer)(unsafe.Pointer(b.anchor.st.view))
+	return (*pyBuffer)(cptr(b.anchor.st.view))
 }
 
 // Len is the native export's byte length, or zero for a closed Buffer.

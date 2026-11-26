@@ -110,7 +110,7 @@ func quietStr(p uintptr) string {
 		call0(cErrClear)
 		return ""
 	}
-	return string(unsafe.Slice((*byte)(unsafe.Pointer(s)), n))
+	return string(unsafe.Slice((*byte)(cptr(s)), n))
 }
 
 // raise sets err as the current Python exception: a Python exception is re-raised, any

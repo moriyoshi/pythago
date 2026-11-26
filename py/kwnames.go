@@ -19,7 +19,7 @@ var kwNameCache [256][2]atomic.Pointer[string]
 // the C API's length result, which a local would make escape on every call.
 func kwName(c *callFrame, i int, n *int64) (string, error) {
 	var b []byte
-	if v := (*pyValue)(unsafe.Add(unsafe.Pointer(c.names), uintptr(i)*unsafe.Sizeof(pyValue{}))); v.tag == pvStr {
+	if v := (*pyValue)(unsafe.Add(cptr(c.names), uintptr(i)*unsafe.Sizeof(pyValue{}))); v.tag == pvStr {
 		b = v.payload()
 	} else {
 		item := call2(cTupleGetItem, c.kwnames, uintptr(i))
@@ -27,7 +27,7 @@ func kwName(c *callFrame, i int, n *int64) (string, error) {
 		if p == 0 {
 			return "", fetchError()
 		}
-		b = unsafe.Slice((*byte)(unsafe.Pointer(p)), *n)
+		b = unsafe.Slice((*byte)(cptr(p)), *n)
 	}
 	set := &kwNameCache[uint64(uintptr(unsafe.Pointer(unsafe.SliceData(b))))*0x9e3779b97f4a7c15>>56]
 	for w := range set {

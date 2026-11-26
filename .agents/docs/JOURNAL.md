@@ -4911,3 +4911,142 @@ Follows "The TestMixedThreads SIGSEGV was the glue's TLS key".
     pooled lease reused across posts cannot tell its posts apart;
   - exactly-once across conversion and drop comes from deciding both under one lock,
     and from an atomic state in the value for the failure path.
+
+## 2026-11-26 — tackle-todos round 3: aio closes what Python left open, asgi drops `serve` at detach, the fusion pause resolves on Windows
+
+- **Scope** (user's choice of J, K and L; I, py allocations, not chosen):
+  - J, aio: the close leftovers;
+  - K, asgi: the inline `worker.serve` reference;
+  - L: whether `_PyEval_StopTheWorld`/`_PyEval_StartTheWorld` resolve on Windows and darwin.
+- **J, aio** (`aio/aio.go`, `aio/tls.go`). The code before the change, as audited:
+  - A failed poll dropped the Droppers of its `evGo` values and panicked. The connection of
+    an `evConnected`/`evAccepted` completion in the same batch was known only to that
+    completion, so its socket, writer goroutine and handle leaked.
+  - `close_loop` closed the batch and the done list only. Nothing knew a loop's
+    connections (dialed, accepted, TLS, pipes). Listeners had no owning loop.
+  - GoSelector watchers don't leak: `GoEventLoop.close` closes its selector before
+    `close_loop`.
+- **What J changed:**
+  - A failed poll now aborts its batch's dialed and accepted connections.
+    - Read buffers, credits and `channelResult` values are left alone. The poll loop has
+      already released them: `python()` consumes the lease even when the later
+      `py.From` fails.
+  - Each loop tracks its connections and listeners (`track`/`untrack`): one lock and one
+    map operation at open and at close, nothing per I/O.
+    - `close_loop` (`shutdown`) aborts the connections Python neither closed nor aborted,
+      and closes its listeners (`closeOwned`).
+    - Handles are never reused (`nextH` only grows), so a tracked handle can't name
+      another loop's object.
+    - A connection Python already `close()`d is left to flush, so data written before
+      `close()` still reaches the peer. A variant that aborted those too cut a 16 MiB
+      flush at 2.6 MiB.
+  - `listen`, `listen_tls` and `close_listener` go through `newListener`/`closeListener`
+    (`aioListener`), which removes a duplicated accept loop.
+  - A writer no longer posts `evClosed` for token 0. A connection aborted before it had a
+    transport (a failed poll's) would otherwise reach `_on_ready(EV_CLOSED, fd=0)` and raise
+    `TypeError` with fd 0 registered by `add_reader`.
+  - `read_into` on an unregistered handle returns None instead of raising, so
+    `resume_reading()` after `loop.close()` is a no-op, as the other transport calls
+    already were.
+- **J's tests:**
+  - `TestFailedPollAbortsConns`: both peers see the close; the handles are unregistered
+    and untracked; the writers exit; no completion follows.
+  - `TestLoopCloseAbortsOpen`: covers reading, buffered and idle connections, plus a
+    closed connection with 16 MiB queued, which is fully delivered. A listener left open
+    afterwards refuses connections and its accept goroutine exits.
+  - `TestLoopCloseOpenTransportsPython`: on a real GoEventLoop, the peer of an open
+    transport sees EOF and the server port refuses connections; every transport call
+    afterwards is a no-op.
+- **K, asgi** (`asgi/asgi.go` `closeDone`): detach now closes `w.serve`, the bound
+  `serve_inline` that keeps the `_Worker`, the application and the loop alive.
+  - The audit: the loop thread holds the worker whenever it runs Python, and lets go only
+    in `Unlock` before a wait. A closed loop never waits again, so after detach (on the
+    loop thread) no holder can call `serve`.
+  - The pointer stays set, because `release` and `ServeHTTP` read it without the lock as
+    the mode. Close only zeroes the object.
+  - Test: `TestCloseReleasesWorkers`, which takes weakrefs to the new server's
+    `_Worker`s, keeps the Server reachable, and checks that nothing holds the workers
+    after Close.
+- **L, Windows:** a py-only windows/arm64 3.14t build under Wine 11.21, with
+  `PYTHAGO_TEST_FUSION=1` (`.agents-workspace/tmp/l-wine/run.sh`).
+  - `TestFusedBytesGCDisabled` passed with `Pauses:1`. The test fails if the pause isn't
+    there, so the symbols resolve on Windows.
+  - darwin is unverified: ssh to both macOS hosts was refused from the session (no
+    agent), and getting around that was not attempted.
+- **Found by L:** round 1's `TestSubinterpreterDeflatedStdlib` and
+  `TestSubinterpreterStdlibMount` failed under Wine. They had never run on Windows.
+  - Their check matched `p.startswith("/pythago-fs/lib/")`, while a Windows
+    subinterpreter's sys.path holds `Z:\pythago-fs\lib\...` (a known difference, TODO
+    "Subinterpreters, leftovers").
+  - Fixed in the test: `norm` puts a path in `_pythago_fs`'s form through
+    `pathlib.PurePath` (relative to its anchor, `as_posix`), on the user's request
+    instead of string surgery. All three subinterpreter stdlib tests pass under Wine and
+    on Linux.
+- **Vet gate** (user request): `go vet -unsafeptr=false` replaces `ci/unit.sh`'s grep of
+  "possible misuse of unsafe.Pointer". CLAUDE.md's gate and LTM `ci-and-test-image.md`
+  are updated.
+  - Why it's safe: py converts C addresses, which purego returns as `uintptr`, and that
+    rule guards Go pointers the GC moves.
+  - Control: in a scratch module, a `Printf("%d", "x")` still fails vet with the flag, so
+    only that one analyzer is off. The tier's whole package list vets clean with it.
+- **Controls** (scratch copies `.agents-workspace/tmp/aioclose/scratch`,
+  `.agents-workspace/tmp/asgiserve/scratch`), each failing at run time with its intended
+  message:
+
+  | Control | Message |
+  |---|---|
+  | no failed-poll `abortConn` | "the dialed connection of a failed poll was left open", and the unregistered, writer and tracking checks, for both kinds |
+  | no token-0 guard | "a poll after the failed one: 2 completions, <nil>; want none" |
+  | no `closeOwned` | "close_loop left the reading connection open" (and the buffered and idle ones), "close_loop left the listener open: a dial succeeded", "1 accept goroutines after close_loop", and the Python test's "the peer of a transport left open saw no close", "the server left open still accepts" |
+  | `read_into` raising again | "RuntimeError: goaio: read_into on a closed connection" |
+  | no `w.serve.Close()` | "LoopThread false: after Close, _Worker 0 held by ['method']; _Worker 1 held by ['method']"; LoopThread mode passes, as it never held `serve` |
+- **No A/B:** J's cost is per aio connection open and close, not per request. asgi and
+  wsgi serve through net/http, not aio connections.
+- **Gate:**
+  - `gofmt -l` is clean; `go vet -unsafeptr=false` is clean.
+  - The agents ran aio (×3, plus the new tests `-count=5`) and asgi in both modes on 3.13.
+  - `ci/unit.sh gil` and `ft` passed (arm64 native, amd64 under qemu). `ci/windows-wine.sh
+    ft` and `gil` passed. Logs: `.agents-workspace/tmp/r3/tiers/`.
+- **Left** (TODO.md):
+  - `closeAttached` attaches to the main interpreter only.
+  - A closed connection whose peer never reads keeps its writer blocked after `loop.close()`.
+  - A TLS abort at `close_loop` sends close_notify while holding the thread state, up to 5 s.
+  - An inline request submitted after its worker's loop closed waits in `pending` forever.
+  - The pause symbols on darwin.
+- **Carry:**
+  - A test only one OS has run is unverified for the others: round 1's stdlib tests were
+    Linux-path-bound until Wine ran them.
+  - A writer's "closed" notice needs a receiver: token 0 is the loop's own `EV_READY`.
+
+## 2026-11-26 — go vet's unsafeptr rule back on: py converts C addresses through `cptr`
+
+This supersedes the "Vet gate" item of the round 3 entry above. On the user's request,
+instead of turning the analyzer off, each conversion goes through one helper.
+- **Why a helper:** go vet has no per-line suppression (`//nolint` and `//lint:ignore`
+  belong to golangci-lint and staticcheck).
+  - `cptr(u uintptr) unsafe.Pointer` (`py/capi.go`) returns
+    `*(*unsafe.Pointer)(unsafe.Pointer(&u))`, which vet does not flag.
+  - Its doc states the contract: only C or Python memory, which the GC neither moves nor
+    frees; never Go memory. AGENTS.md has the rule.
+- **The sites:** py's 27 Linux sites (25 + 2 in tests), 1 Windows-only (`ccall_windows.go`
+  `dispatchFrame`) and 4 in the `pythago_spike` combiner. Each was audited as an address
+  from C:
+  - C API results (`PyUnicode_AsUTF8AndSize`, `PyBytes_AsStringAndSize`,
+    `PyByteArray_AsString`, `PyMem_RawMalloc`/`Calloc`);
+  - symbols (`Py_Version`, the symbol and frozen tables);
+  - glue structures (call frames' args, decoded values and names, Py_buffer views,
+    decoded payloads, the combiner's batches and jobs).
+- **Cost:** none. `-gcflags=-m` shows `cptr` inlined at every call, and `u` never moved to
+  the heap.
+- **Vet:** with unsafeptr on, the tier's package list is clean, as are `GOOS=windows
+  GOARCH=arm64` (through the Wine image's go.work) and `-tags pythago_spike`.
+  - The one remaining report is bao's generated `baoAddresses` in
+    `examples/hello/pydist`. `ci/unit.sh` vets that package alone with
+    `-unsafeptr=false`.
+  - The request for bao is in TODO.md, not sent: no bao session was running.
+  - The darwin-only files have no uintptr conversion (`ccall.go` is shared with Linux).
+- **Control:** the tier's vet line, run on a scratch package with one direct
+  `unsafe.Pointer(u)`, fails with "a.go:9:42: possible misuse of unsafe.Pointer".
+- **Gate:** on the whole round 3 tree with `cptr`, `ci/unit.sh gil` and `ft` (arm64 native,
+  amd64 under qemu) and `ci/windows-wine.sh ft` and `gil` passed. Logs:
+  `.agents-workspace/tmp/r3/tiers2/`.

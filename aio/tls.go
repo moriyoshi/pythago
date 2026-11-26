@@ -454,26 +454,16 @@ func tlsModule(def func(string, fn), loopOf func(*py.Object) *aioLoop, connOf fu
 		if err != nil {
 			return oserror(err)
 		}
-		h := register(ln)
-		go func() {
-			for {
-				c, err := ln.Accept()
-				if err != nil {
-					if errors.Is(err, net.ErrClosed) {
-						return
-					}
-					continue
+		h := newListener(l, ln, func(c net.Conn) {
+			go func() {
+				tc := tls.Server(newNBConn(c), cfg)
+				if err := handshake(tc, spec.handshakeLimit); err != nil {
+					c.Close()
+					return
 				}
-				go func() {
-					tc := tls.Server(newNBConn(c), cfg)
-					if err := handshake(tc, spec.handshakeLimit); err != nil {
-						c.Close()
-						return
-					}
-					l.post(completion{token: token, kind: evAccepted, n: newConn(l, tc)})
-				}()
-			}
-		}()
+				l.post(completion{token: token, kind: evAccepted, n: newConn(l, tc)})
+			}()
+		})
 		return py.Tuple{h, ln.Addr().(*net.TCPAddr).Port}
 	})
 	// tls_state(conn) -> (version, cipher, secret bits, alpn, [peer DER...]) or None.

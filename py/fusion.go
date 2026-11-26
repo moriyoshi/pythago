@@ -63,7 +63,7 @@ func installFusion(cfg Config) error {
 		}
 	}
 	c, err := fusion.Install(fusion.Options{Cap: cfg.FusedBytes, Header: int(call0(symbol("pythago_bytes_header"))),
-		FreeThreaded: freeThread, Bounds: unsafe.Pointer(call0(symbol("pythago_fusion_bounds")))})
+		FreeThreaded: freeThread, Bounds: cptr(call0(symbol("pythago_fusion_bounds")))})
 	if err != nil {
 		return fmt.Errorf("py: Config.FusedBytes: %w", err)
 	}

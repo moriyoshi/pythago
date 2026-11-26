@@ -396,6 +396,59 @@ type aioLoop struct {
 	done       []interface{ Close() } // written bytes objects and filled buffers, closed on the loop thread
 	doneClosed bool                   // close_loop closed done: release closes at once
 	handed     []selEvent             // readiness the last poll returned (evReady), re-armed by the next
+	ownMu      sync.Mutex
+	owned      map[int64]struct{} // handles of the loop's connections and listeners (track)
+	ownClosed  bool               // close_loop closed them: track tracks nothing more
+}
+
+// shutdown is close_loop, on the loop thread, after its pending operations have been
+// cancelled: it discards the completions nobody polled, aborts the connections and
+// closes the listeners Python left open (closeOwned), and closes what release handed
+// over.
+func (l *aioLoop) shutdown() {
+	l.closeChannelQueue()
+	l.closeOwned()
+	l.closeDone(true)
+}
+
+// track records handle h, a connection or a listener of l, for close_loop to close if
+// Python leaves it open; untrack forgets it once it is closed. They run once per
+// connection, at its open and at its close.
+func (l *aioLoop) track(h int64) {
+	l.ownMu.Lock()
+	if !l.ownClosed { // else a completion close_loop discards (and aborts) carries h
+		if l.owned == nil {
+			l.owned = map[int64]struct{}{}
+		}
+		l.owned[h] = struct{}{}
+	}
+	l.ownMu.Unlock()
+}
+
+func (l *aioLoop) untrack(h int64) {
+	l.ownMu.Lock()
+	delete(l.owned, h)
+	l.ownMu.Unlock()
+}
+
+// closeOwned aborts the connections and closes the listeners of l that are still
+// registered: those Python neither closed nor aborted. A connection Python closed
+// (close) is unregistered but still tracked while its writer flushes what Python wrote
+// before; it is left to finish. Their handles are unregistered, so later calls on them
+// from Python are no-ops, and what their goroutines post the closed batch discards.
+func (l *aioLoop) closeOwned() {
+	l.ownMu.Lock()
+	hs := l.owned
+	l.owned, l.ownClosed = nil, true
+	l.ownMu.Unlock()
+	for h := range hs {
+		switch lookup[any](h).(type) {
+		case *aioConn:
+			abortConn(h)
+		case *aioListener:
+			closeListener(h)
+		}
+	}
 }
 
 // post queues c for the loop thread; once the loop has closed, it discards c instead.
@@ -518,10 +571,17 @@ func (l *aioLoop) poll(timeout time.Duration) *py.Object {
 		<-h
 	}
 	if err != nil {
-		// Nothing this poll took reaches its callback: drop the Droppers of every posted
-		// value, including those the conversion reached before it failed (Dropper).
+		// Nothing this poll took reaches its callback. Release what the completions hold,
+		// as discard does, except what the loop above released already: the read buffers
+		// and credits, and the channel results, whose python() consumed their leases.
+		// That leaves the dialed and accepted connections, which nobody else knows of,
+		// and the Droppers of every posted value, including those the conversion reached
+		// before it failed (Dropper).
 		for _, c := range evs {
-			if c.kind == evGo {
+			switch c.kind {
+			case evConnected, evAccepted:
+				abortConn(c.n)
+			case evGo:
 				if _, ok := c.val.(channelResult); !ok {
 					drop(c.val)
 				}
@@ -551,6 +611,7 @@ var dataInFlight = 1
 
 type aioConn struct {
 	loop       *aioLoop
+	h          int64 // its handle, tracked by loop until the writer is done
 	c          net.Conn
 	token      atomic.Int64
 	mu         sync.Mutex
@@ -580,6 +641,8 @@ func newConn(l *aioLoop, c net.Conn) int64 {
 		credits: make(chan struct{}, dataInFlight)}
 	ac.coalescing()
 	h := register(ac)
+	ac.h = h
+	l.track(h)
 	go ac.writer()
 	return h
 }
@@ -636,11 +699,52 @@ func (ac *aioConn) writer() {
 		break
 	}
 	ac.c.Close()
+	ac.loop.untrack(ac.h)
 	close(ac.stop) // a paused reader, or one waiting for a buffer or a credit, stops too
 	if ac.readerOn.Load() {
 		<-ac.readerDone
 	}
-	ac.loop.post(completion{token: ac.token.Load(), kind: evClosed})
+	// Token 0 is no transport's (it is the loop's EV_READY): a connection aborted before
+	// Python made a transport for it (a failed poll's) has nobody to tell.
+	if token := ac.token.Load(); token != 0 {
+		ac.loop.post(completion{token: token, kind: evClosed})
+	}
+}
+
+// aioListener is a listener of loop (listen, listen_tls), closed by close_listener or,
+// if Python leaves it open, by close_loop.
+type aioListener struct {
+	net.Listener
+	loop *aioLoop
+}
+
+// newListener registers ln as a listener of l and accepts on it until it is closed,
+// handing each connection to serve.
+func newListener(l *aioLoop, ln net.Listener, serve func(net.Conn)) int64 {
+	h := register(&aioListener{ln, l})
+	l.track(h)
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				if errors.Is(err, net.ErrClosed) {
+					return
+				}
+				continue
+			}
+			serve(c)
+		}
+	}()
+	return h
+}
+
+// closeListener closes listener h and unregisters it (goaio close_listener).
+func closeListener(h int64) {
+	if ln := lookup[*aioListener](h); ln != nil {
+		ln.Close()
+		unregister(h)
+		ln.loop.untrack(h)
+	}
 }
 
 // abortConn closes connection h at once and unregisters it (goaio abort).
@@ -771,8 +875,7 @@ func module() map[string]any {
 	})
 	def("close_loop", func(a []*py.Object) any {
 		if l := loopOf(a[0]); l != nil {
-			l.closeChannelQueue()
-			l.closeDone(true)
+			l.shutdown()
 		}
 		unregister(intArg(a, 0))
 		return nil
@@ -837,26 +940,13 @@ func module() map[string]any {
 		if err != nil {
 			return oserror(err)
 		}
-		h := register(ln)
-		go func() {
-			for {
-				c, err := ln.Accept()
-				if err != nil {
-					if errors.Is(err, net.ErrClosed) {
-						return
-					}
-					continue
-				}
-				l.post(completion{token: token, kind: evAccepted, n: newConn(l, c)})
-			}
-		}()
+		h := newListener(l, ln, func(c net.Conn) {
+			l.post(completion{token: token, kind: evAccepted, n: newConn(l, c)})
+		})
 		return py.Tuple{h, ln.Addr().(*net.TCPAddr).Port}
 	})
 	def("close_listener", func(a []*py.Object) any {
-		if ln := lookup[net.Listener](intArg(a, 0)); ln != nil {
-			ln.Close()
-			unregister(intArg(a, 0))
-		}
+		closeListener(intArg(a, 0))
 		return nil
 	})
 	// A closed connection's handle is unregistered, and a transport may still be called
@@ -904,8 +994,8 @@ func module() map[string]any {
 	// read_into(conn, buffer) exports a writable buffer and queues one read into it.
 	attrs["read_into"] = py.Func(func(a []*py.Object, _ py.Kwargs) (any, error) {
 		ac := connOf(a[0])
-		if ac == nil {
-			return nil, errors.New("goaio: read_into on a closed connection")
+		if ac == nil { // closed by close_loop under the transport: no read ever completes
+			return nil, nil
 		}
 		// The loop thread closed the previous read's export before buffer_updated, so the
 		// connection's one Buffer is free to export into again.

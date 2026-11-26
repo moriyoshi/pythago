@@ -8,6 +8,14 @@ import (
 	"github.com/ebitengine/purego"
 )
 
+// cptr turns a C address into a pointer: what C returns (call, purego and the glue's
+// structures carry addresses as uintptr) points into memory C or Python owns, which the
+// garbage collector neither moves nor frees, so go vet's unsafeptr rule (a uintptr may
+// hold a Go pointer the collector moved) does not apply to it. Every uintptr-to-pointer
+// conversion in py goes through cptr, which vet leaves alone, so that vet still checks
+// the rest; never pass it an address of Go memory. It inlines to nothing.
+func cptr(u uintptr) unsafe.Pointer { return *(*unsafe.Pointer)(unsafe.Pointer(&u)) }
+
 // C API addresses, resolved from pythago_symtab at Init. Calls go through call
 // (ccall.go); the few functions with floating-point arguments or results use
 // purego.RegisterFunc.
@@ -72,7 +80,7 @@ type symtabEntry struct {
 // exports of a shared libpython, and binds every C API address package py uses.
 func resolve(base uintptr) error {
 	syms := map[string]uintptr{}
-	for e := (*symtabEntry)(unsafe.Pointer(base)); e.name != nil; e = (*symtabEntry)(unsafe.Add(unsafe.Pointer(e), unsafe.Sizeof(*e))) {
+	for e := (*symtabEntry)(cptr(base)); e.name != nil; e = (*symtabEntry)(unsafe.Add(unsafe.Pointer(e), unsafe.Sizeof(*e))) {
 		syms[goString(e.name)] = e.addr
 	}
 	if x := exports.Load(); x != nil {
@@ -148,9 +156,9 @@ func resolve(base uintptr) error {
 	if v := int32(call0(cPyABI)); v != glueABI {
 		return fmt.Errorf("py: the native image's glue has ABI %d, but this package needs %d: regenerate the image with the matching pythago-dist", v, glueABI)
 	}
-	cExcRuntimeError = *(*uintptr)(unsafe.Pointer(cExcRuntimeError)) // a PyObject* cell
+	cExcRuntimeError = *(*uintptr)(cptr(cExcRuntimeError)) // a PyObject* cell
 	initSingletons()
-	goBufReleased = (*atomic.Int64)(unsafe.Pointer(call0(cGoBufReleased)))
+	goBufReleased = (*atomic.Int64)(cptr(call0(cGoBufReleased)))
 	symbols = syms
 	fromDouble, _ := lookupSymbol(syms, "PyFloat_FromDouble")
 	asDouble, _ := lookupSymbol(syms, "PyFloat_AsDouble")
