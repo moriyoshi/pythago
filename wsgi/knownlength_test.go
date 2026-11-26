@@ -145,6 +145,16 @@ func TestKnownLengthBodyAfterReturn(t *testing.T) {
 		t.Errorf("/held?sizes=16000,1000,2000: %d bytes, not the chunks", len(b))
 	}
 	small := count()
+	// Held, copied, a small chunk past maxPending (the detached write of what waited,
+	// after which the held segments' array is reused), held, held.
+	count = wsgi.CountDetachedWrites()
+	_, b = get(t, plain.URL+"/held?sizes=20000,16000,1000,20000,30000")
+	if !bytes.Equal(b, heldBody(0, "20000,16000,1000,20000,30000")) {
+		t.Errorf("/held?sizes=20000,16000,1000,20000,30000: %d bytes, not the chunks", len(b))
+	}
+	if n := count(); n != 1 {
+		t.Errorf("detached writes: %d for /held?sizes=20000,16000,1000,20000,30000, want 1", n)
+	}
 	if streamed < 2 || small != 1 {
 		t.Errorf("detached writes: %d for 2 streamed chunks (want 2 or more), %d for a small chunk past %d copied bytes (want 1)",
 			streamed, small, 16<<10)

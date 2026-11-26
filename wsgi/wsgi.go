@@ -85,6 +85,7 @@ type Server struct {
 	// them (closeWritten), or Close does.
 	writtenMu   sync.Mutex
 	written     []*py.Object
+	spare       []*py.Object // an emptied written array, for the next releaseWritten
 	writtenN    atomic.Int32
 	writtenShut bool // Close closed them; later ones are left to py's cleanup
 }
@@ -92,7 +93,46 @@ type Server struct {
 // Python's view of a request is its handle: its scope's ID, which no other lifetime gets.
 // A stale handle (a write() kept past the response, on another thread) finds nothing,
 // or a scope that serves another request by now, which acquire tells apart.
-var reqs sync.Map // int64 -> *arena.Scope[request]
+var reqs [reqShards]reqShard
+
+// reqShards spreads the registry's locks over the requests in flight (consecutive
+// handles take consecutive shards). A Go map reuses its slots, where a sync.Map makes an
+// entry per Store and needs the handle boxed.
+const reqShards = 32
+
+type reqShard struct {
+	mu sync.RWMutex
+	m  map[int64]*arena.Scope[request]
+	_  [64]byte // apart from the next shard's lock
+}
+
+func shardOf(h int64) *reqShard { return &reqs[uint64(h)%reqShards] }
+
+// register makes request scope sc findable by its handle h until unregister.
+func register(h int64, sc *arena.Scope[request]) {
+	rs := shardOf(h)
+	rs.mu.Lock()
+	if rs.m == nil {
+		rs.m = make(map[int64]*arena.Scope[request])
+	}
+	rs.m[h] = sc
+	rs.mu.Unlock()
+}
+
+func unregister(h int64) {
+	rs := shardOf(h)
+	rs.mu.Lock()
+	delete(rs.m, h)
+	rs.mu.Unlock()
+}
+
+func lookup(h int64) *arena.Scope[request] {
+	rs := shardOf(h)
+	rs.mu.RLock()
+	sc := rs.m[h]
+	rs.mu.RUnlock()
+	return sc
+}
 
 // requests are the scopes of requests, with their request as root. A request's scope
 // is held by ServeHTTP until it returns and by every _pythago_wsgi call made for it
@@ -101,17 +141,23 @@ var requests = arena.NewPool(func(q *request) {
 	q.mem.env.Reset()
 	q.mem.pending.Reset()
 	q.mem.pairs.Reset()
+	q.mem.held.Reset() // zeroed: drops the closed Objects
 	*q = request{sc: q.sc, mem: q.mem}
 })
 
 // requestMem is what a request borrows for its lifetime, from lanes kept across
-// recycling: the packed environ (built by ServeHTTP alone), the first buffer of small
-// response chunks (under the request's lock) and the response's header pairs.
+// recycling: the packed environ (built by ServeHTTP alone), the first buffers of small
+// response chunks and of held segments (under the request's lock) and the response's
+// header pairs.
 type requestMem struct {
 	env     arena.Lane[byte]
 	pending arena.Lane[byte]
+	held    arena.Lane[segment]
 	pairs   arena.SharedLane[[2]string]
 	buf     py.Buffer // wsgi.input's reads
+	// writeOut is the request's writeOut, bound once: a closure per detached write would
+	// be an allocation per chunk of a streamed body.
+	writeOut func()
 }
 
 func newRequestMem() *requestMem {
@@ -130,12 +176,8 @@ func acquire(a *py.Object, fn string) *request {
 	if err != nil {
 		return nil
 	}
-	v, ok := reqs.Load(h)
-	if !ok {
-		return nil
-	}
-	sc := v.(*arena.Scope[request])
-	if !sc.TryRetain(h) {
+	sc := lookup(h)
+	if sc == nil || !sc.TryRetain(h) {
 		return nil
 	}
 	if onAcquire != nil {
@@ -169,6 +211,15 @@ type request struct {
 	// pendingTaken: the first pending buffer was taken from mem (later ones are not,
 	// so that a long body's copies are not all kept until the request ends).
 	pendingTaken bool
+	out          outWrite // the detached write in progress (write's, for writeOut)
+}
+
+// outWrite is a write made detached: what waited, then b; err is its result.
+type outWrite struct {
+	held    []segment
+	pending []byte
+	b       []byte
+	err     error
 }
 
 // segment is a part of a known-length body that waits for Python to return: bytes copied
@@ -190,6 +241,10 @@ const maxPending = 16 << 10
 // would pass maxPending; a smaller one is written detached with what waits before it, as
 // for a streamed body (a reference costs more than copying a small chunk).
 const minHeld = 4 << 10
+
+// firstHeld is how many held segments a request takes from its memory; more come from
+// the heap.
+const firstHeld = 8
 
 // writeDetached runs a body write with the thread state detached: py.Release, which a
 // test replaces to count them.
@@ -357,6 +412,9 @@ func (s *Server) releaseWritten(held []segment) {
 	if s.writtenShut {
 		return
 	}
+	if s.written == nil {
+		s.written, s.spare = s.spare, nil
+	}
 	for _, sg := range held {
 		if sg.obj != nil {
 			s.written = append(s.written, sg.obj)
@@ -364,6 +422,9 @@ func (s *Server) releaseWritten(held []segment) {
 	}
 	s.writtenN.Store(int32(len(s.written)))
 }
+
+// maxSpare is the largest written array closeWritten keeps for reuse.
+const maxSpare = 256
 
 // closeWritten closes the references releaseWritten queued. Attached.
 func (s *Server) closeWritten() {
@@ -378,14 +439,27 @@ func (s *Server) closeWritten() {
 	for _, o := range objs {
 		o.Close()
 	}
+	if cap(objs) > maxSpare {
+		return
+	}
+	clear(objs)
+	s.writtenMu.Lock()
+	if s.spare == nil {
+		s.spare = objs[:0]
+	}
+	s.writtenMu.Unlock()
 }
 
-// serve's results (pythago_wsgi.DONE, FAILED, ABORT).
+// serve's results: pythago_wsgi.DONE (None), FAILED (False) and ABORT (True), whose
+// Objects py shares and presets (an int result cost an Object and a C call).
 const (
-	resultDone   = 0
-	resultFailed = 1
-	resultAbort  = 2
+	resultDone = iota
+	resultFailed
+	resultAbort
 )
+
+// emptyBody is the request body of a request without one, boxed once.
+var emptyBody any = []byte{}
 
 // ServeHTTP runs the application for the request.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -407,6 +481,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	q := &sc.Root
 	if q.sc == nil { // a new one
 		q.sc, q.mem = sc, newRequestMem()
+		q.mem.writeOut = q.writeOut
 	}
 	packed, ok := environ(q.mem.env.Rest(), r, pathInfo)
 	q.mem.env.Adopt(packed)
@@ -420,7 +495,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var body any // nil (None): streamed
 	switch n := r.ContentLength; {
 	case n == 0 || r.Body == nil || r.Body == http.NoBody:
-		body = []byte{}
+		body = emptyBody
 	case n > 0 && n <= int64(s.opts.Prefetch) && r.Header.Get("Expect") == "":
 		b, err := prefetch(r.Body, n)
 		if err != nil {
@@ -432,8 +507,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	q.w, q.r, q.head, q.declared = w, r, r.Method == http.MethodHead, -1
 	h := sc.ID()
-	reqs.Store(h, sc)
-	defer reqs.Delete(h)
+	register(h, sc)
+	defer unregister(h)
 
 	result := resultFailed
 	s.mu.RLock()
@@ -446,8 +521,14 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				return err
 			}
 			defer res.Close()
-			v, err := res.Int64()
-			result = int(v)
+			if res.IsNone() {
+				result = resultDone
+				return nil
+			}
+			abort, err := res.Truth()
+			if abort {
+				result = resultAbort
+			}
 			return err
 		})
 	}
@@ -668,13 +749,25 @@ func (hd head) bodyless() bool {
 func (q *request) start(hd head, length int64) {
 	q.noBody = hd.bodyless()
 	hdr := q.w.Header()
-	for _, kv := range hd.pairs {
-		k := http.CanonicalHeaderKey(kv[0])
-		hdr[k] = append(hdr[k], kv[1])
-	}
 	declared := hd.declared
-	if declared < 0 && length >= 0 && !q.noBody {
-		hdr["Content-Length"] = []string{strconv.FormatInt(length, 10)}
+	addLength := declared < 0 && length >= 0 && !q.noBody
+	// The values share one array, as http.Header.Clone's do: each name's slice is capped,
+	// so that an append (a duplicate name, or the handler's caller) copies. Not from the
+	// request's memory: the header map outlives the request.
+	vals := make([]string, len(hd.pairs)+b2i(addLength))
+	for i, kv := range hd.pairs {
+		k := http.CanonicalHeaderKey(kv[0])
+		if old, ok := hdr[k]; ok {
+			hdr[k] = append(old, kv[1])
+			continue
+		}
+		vals[i] = kv[1]
+		hdr[k] = vals[i : i+1 : i+1]
+	}
+	if addLength {
+		i := len(vals) - 1
+		vals[i] = strconv.FormatInt(length, 10)
+		hdr["Content-Length"] = vals[i : i+1 : i+1]
 		declared = length
 	}
 	if q.noBody {
@@ -683,6 +776,13 @@ func (q *request) start(hd head, length int64) {
 	q.declared, q.flush = declared, length < 0
 	q.started = true
 	q.w.WriteHeader(hd.code)
+}
+
+func b2i(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
 }
 
 var errTooLong = errors.New("the response body is longer than its Content-Length")
@@ -720,6 +820,10 @@ func (q *request) write(data *py.Object) (bool, error) {
 			if q.declared >= 0 && q.body+int64(len(b)) > q.declared {
 				return false, errTooLong
 			}
+			if q.held == nil {
+				// Once per request: after a detached write, held is reused.
+				q.held = q.mem.held.Take(firstHeld)[:0]
+			}
 			if len(q.pending) > 0 {
 				q.held = append(q.held, segment{b: q.pending})
 				q.pending = nil
@@ -736,33 +840,46 @@ func (q *request) write(data *py.Object) (bool, error) {
 	held, pending := q.held, q.pending
 	q.held, q.pending, q.copied, q.lastObj = nil, nil, 0, 0
 	q.body += int64(len(b))
-	writeDetached(func() {
-		for _, sg := range held {
-			if _, err = q.w.Write(sg.b); err != nil {
-				return
-			}
-		}
-		if len(pending) > 0 {
-			if _, err = q.w.Write(pending); err != nil {
-				return
-			}
-		}
-		if len(b) > 0 {
-			if _, err = q.w.Write(b); err != nil {
-				return
-			}
-		}
-		if q.flush {
-			err = http.NewResponseController(q.w).Flush()
-		}
-	})
+	// Through q.out, not a closure: one that assigned err would also move err to the heap,
+	// on the path of every chunk.
+	q.out = outWrite{held: held, pending: pending, b: b}
+	writeDetached(q.mem.writeOut)
+	werr := q.out.err
+	q.out = outWrite{}
 	for _, sg := range held {
 		sg.obj.Close() // attached again
 	}
-	if errors.Is(err, http.ErrContentLength) {
+	if held != nil {
+		clear(held)
+		q.held = held[:0]
+	}
+	if errors.Is(werr, http.ErrContentLength) {
 		return false, errTooLong
 	}
-	return err != nil, nil
+	return werr != nil, nil
+}
+
+// writeOut writes q.out, detached (write's writeDetached), and sets its err. Locked.
+func (q *request) writeOut() {
+	o := &q.out
+	for _, sg := range o.held {
+		if _, o.err = q.w.Write(sg.b); o.err != nil {
+			return
+		}
+	}
+	if len(o.pending) > 0 {
+		if _, o.err = q.w.Write(o.pending); o.err != nil {
+			return
+		}
+	}
+	if len(o.b) > 0 {
+		if _, o.err = q.w.Write(o.b); o.err != nil {
+			return
+		}
+	}
+	if q.flush {
+		o.err = http.NewResponseController(q.w).Flush()
+	}
 }
 
 // sendFile writes the head and the regular file fd from offset: Content-Length bytes if

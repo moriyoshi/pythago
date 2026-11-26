@@ -64,8 +64,8 @@ func (b *Bytes) Addr() uintptr { return uintptr(unsafe.Pointer(&b.slot[0])) }
 // Cell is the slot's chunk cell.
 func (b *Bytes) Cell() int { return int(b.id) }
 
-// SetNoCollect stops the allocator from running Collect for a grace (true) or lets it
-// again; it returns the previous setting.
+// SetNoCollect stops the allocator from giving a grace of its own (Pause, Collect) (true)
+// or lets it again; it returns the previous setting.
 func SetNoCollect(v bool) bool {
 	if a := cur.Load(); a != nil {
 		return a.noCollect.Swap(v)
@@ -91,9 +91,24 @@ func Sweep() {
 	}
 }
 
+// Step runs a sweeper's tick (pause the sweeper first: PauseSweeper) and waits for the
+// grace it may give; it reports whether it gave one.
+func Step() bool {
+	a := cur.Load()
+	if a == nil {
+		return false
+	}
+	done := a.tick()
+	if done != nil {
+		<-done
+	}
+	return done != nil
+}
+
 // DemoteSweeps and IdleSweeps are the decay's sweep counts, for tests that wait them out.
 const (
 	DemoteSweeps = demoteSweeps
 	IdleSweeps   = idleSweeps
 	IdleKeep     = idleKeep
+	CollectAfter = collectAfter
 )

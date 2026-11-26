@@ -252,13 +252,14 @@ func unregister(h int64) {
 
 // batch is a mutex-protected queue that one loop thread drains. Producers wake the loop
 // only when the batch goes from empty to non-empty, and block (backpressure) above
-// maxBatch until the loop drains.
+// maxBatch until the loop drains. Once closed (close), it queues nothing more.
 type batch[T any] struct {
-	wake  chan struct{}
-	mu    sync.Mutex
-	cond  *sync.Cond
-	items []T
-	hooks Hooks // set once, on the loop thread (Loop.SetHooks)
+	wake   chan struct{}
+	mu     sync.Mutex
+	cond   *sync.Cond
+	items  []T
+	closed bool  // close was called: nobody takes items any more
+	hooks  Hooks // set once, on the loop thread (Loop.SetHooks)
 }
 
 const maxBatch = 1 << 16
@@ -276,10 +277,16 @@ func kick(ch chan struct{}) {
 	}
 }
 
-func (b *batch[T]) post(v T) {
+// post queues v. Once the batch is closed it queues nothing, and never blocks: it returns
+// false, and v is the caller's to discard.
+func (b *batch[T]) post(v T) bool {
 	b.mu.Lock()
-	for len(b.items) >= maxBatch {
+	for len(b.items) >= maxBatch && !b.closed {
 		b.cond.Wait()
+	}
+	if b.closed {
+		b.mu.Unlock()
+		return false
 	}
 	wasEmpty := len(b.items) == 0
 	b.items = append(b.items, v)
@@ -287,6 +294,19 @@ func (b *batch[T]) post(v T) {
 	if wasEmpty {
 		kick(b.wake)
 	}
+	return true
+}
+
+// close closes the batch and returns the items nobody took, for the caller to discard.
+// Producers blocked on backpressure return (post, false).
+func (b *batch[T]) close() []T {
+	b.mu.Lock()
+	b.closed = true
+	items := b.items
+	b.items = nil
+	b.cond.Broadcast()
+	b.mu.Unlock()
+	return items
 }
 
 func (b *batch[T]) take() []T {
@@ -368,31 +388,80 @@ type completion struct {
 	addrs []string
 }
 
+// An aioLoop's batch is closed by close_loop (closeChannelQueue): completions posted from
+// then on are discarded at once (post).
 type aioLoop struct {
-	channelClosed bool // protected by batch.mu
 	*batch[completion]
-	doneMu sync.Mutex
-	done   []interface{ Close() } // written bytes objects and filled buffers, closed on the loop thread
-	handed []selEvent             // readiness the last poll returned (evReady), re-armed by the next
+	doneMu     sync.Mutex
+	done       []interface{ Close() } // written bytes objects and filled buffers, closed on the loop thread
+	doneClosed bool                   // close_loop closed done: release closes at once
+	handed     []selEvent             // readiness the last poll returned (evReady), re-armed by the next
+}
+
+// post queues c for the loop thread; once the loop has closed, it discards c instead.
+func (l *aioLoop) post(c completion) {
+	if !l.batch.post(c) {
+		discard(c)
+	}
+}
+
+// discard releases what a completion the loop thread never polls holds: its read buffer,
+// a channel operation's leased value, and a dialed or accepted connection, which nothing
+// else knows of and which is closed. A value from Loop.Post is its poster's (Post).
+func discard(c completion) {
+	if c.pool != nil {
+		readBufs.Put(c.pool)
+	}
+	switch c.kind {
+	case evConnected, evAccepted:
+		abortConn(c.n)
+	case evGo:
+		if r, ok := c.val.(channelResult); ok {
+			discardChannelValue(r.value)
+		}
+	}
 }
 
 // release hands objects and buffers that goroutines are done with to the loop thread,
 // which closes them (that needs a thread state) at its next poll, before the completions
-// it then returns.
+// it then returns. Once the loop has closed (no poll comes), release closes them at once,
+// attached on the calling goroutine (closeAttached).
 func (l *aioLoop) release(objs ...interface{ Close() }) {
 	l.doneMu.Lock()
-	l.done = append(l.done, objs...)
+	if !l.doneClosed {
+		l.done = append(l.done, objs...)
+		l.doneMu.Unlock()
+		return
+	}
 	l.doneMu.Unlock()
+	closeAttached(objs)
 }
 
-func (l *aioLoop) closeDone() {
+// closeDone closes what release handed over, on the loop thread; final (close_loop): for
+// the last time.
+func (l *aioLoop) closeDone(final bool) {
 	l.doneMu.Lock()
 	objs := l.done
 	l.done = nil
+	if final {
+		l.doneClosed = true
+	}
 	l.doneMu.Unlock()
 	for _, o := range objs {
 		o.Close()
 	}
+}
+
+// closeAttached closes objs with a thread state attached to the calling goroutine (py.Do;
+// it nests inside Python). Once Python has finalized, nothing may be released any more:
+// objs are dropped.
+func closeAttached(objs []interface{ Close() }) {
+	_ = py.Do(func() error {
+		for _, o := range objs {
+			o.Close()
+		}
+		return nil
+	})
 }
 
 // readReq is a BufferedProtocol read: the protocol's buffer, exported, and its memory.
@@ -457,9 +526,10 @@ func (ac *aioConn) writer() {
 			ac.mu.Lock()
 		}
 		if ac.aborted.Load() {
-			releaseObjects(ac.loop, ac.objs)
+			objs := ac.objs
 			ac.queue, ac.objs = nil, nil
 			ac.mu.Unlock()
+			releaseObjects(ac.loop, objs) // unlocked: once the loop has closed, it attaches
 			break
 		}
 		if len(ac.queue) > 0 {
@@ -503,6 +573,19 @@ func (ac *aioConn) writer() {
 		<-ac.readerDone
 	}
 	ac.loop.post(completion{token: ac.token.Load(), kind: evClosed})
+}
+
+// abortConn closes connection h at once and unregisters it (goaio abort).
+func abortConn(h int64) {
+	ac := lookup[*aioConn](h)
+	if ac == nil {
+		return
+	}
+	ac.aborted.Store(true)
+	ac.c.Close()
+	kick(ac.wake)
+	kick(ac.resume)
+	unregister(h)
 }
 
 func releaseObjects(l *aioLoop, objs []*py.Object) {
@@ -621,7 +704,7 @@ func module() map[string]any {
 	def("close_loop", func(a []*py.Object) any {
 		if l := loopOf(a[0]); l != nil {
 			l.closeChannelQueue()
-			l.closeDone()
+			l.closeDone(true)
 		}
 		unregister(intArg(a, 0))
 		return nil
@@ -639,7 +722,7 @@ func module() map[string]any {
 		}
 		l.handed = l.handed[:0]
 		evs := l.wait(timeoutArg(a[1]))
-		l.closeDone()
+		l.closeDone(false)
 		out := make([]any, 0, len(evs))
 		var pools []*[]byte
 		var helds []chan struct{}
@@ -898,15 +981,7 @@ func module() map[string]any {
 		return nil
 	})
 	def("abort", func(a []*py.Object) any {
-		ac := connOf(a[0])
-		if ac == nil {
-			return nil
-		}
-		ac.aborted.Store(true)
-		ac.c.Close()
-		kick(ac.wake)
-		kick(ac.resume)
-		unregister(intArg(a, 0))
+		abortConn(intArg(a, 0))
 		return nil
 	})
 
@@ -928,12 +1003,21 @@ func LookupLoop(id int64) *Loop {
 
 // Post delivers v, converted with py.From on the loop thread, to the callback the loop
 // registered for token: handler(goaio.EV_GO, v, None). Goroutines may call it at any time.
+//
+// The loop never releases v. A value it does not convert is dropped unconverted: one
+// still queued when the loop closes (close_loop, after its thread's last poll), or one
+// posted after that, which Post neither queues nor blocks on. So whatever v holds that
+// the garbage collector does not reclaim stays the poster's to release until the
+// conversion: a lease.Bytes's lease (the conversion calls its ReleaseLease, which is how
+// the poster learns that it took place), a *fusion.Bytes's slot. The *py.Object values in
+// v are converted to new references, so they stay the poster's too.
 func (l *Loop) Post(token int64, v any) {
 	l.l.post(completion{token: token, kind: evGo, val: v})
 }
 
 // Release closes c (a *py.Object or *py.Buffer, which need a thread state) on the loop
-// thread, at its next poll.
+// thread, at its next poll. Once the loop has closed, it closes c at once, attached on the
+// calling goroutine (py.Do), or, once Python has finalized, drops it.
 func (l *Loop) Release(c interface{ Close() }) { l.l.release(c) }
 
 // Wake makes the loop thread poll again soon, as call_soon_threadsafe does.

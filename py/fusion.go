@@ -75,7 +75,7 @@ func installFusion(cfg Config) error {
 
 // startFusion runs after the main phase: it registers the gc callback that publishes the
 // collections' epochs (until then no chunk can leave its class, the safe direction; code
-// that clears gc.callbacks has the same effect), lets the allocator run collections, runs
+// that clears gc.callbacks has the same effect), lets the allocator give graces, runs
 // the startup check, and starts the sweeper (which gives idle chunks back to Go).
 func startFusion() error {
 	if !fusion.On() {
@@ -87,6 +87,7 @@ func startFusion() error {
 			return nil
 		})
 	}
+	fusion.Pause = fusionPause()
 	cb, err := NewFunc("pythago_fusion_gc", func(a []*Object, _ Kwargs) (any, error) {
 		switch phase, _ := a[0].GoString(); phase {
 		case "start": // before the collection's stop-the-world
@@ -116,6 +117,31 @@ func startFusion() error {
 	}
 	fusion.Sweeper()
 	return nil
+}
+
+// fusionPause is the allocator's grace without a collection (fusion.Pause): a
+// stop-the-world of the main interpreter, from a thread attached to it, and the world
+// started again. CPython's own (Python/pystate.c, 3.14) returns once every other thread
+// state is parked, which a lock-free reader reaches only after its read; PyGC_Collect's
+// grace is the same stop-the-world, but it does nothing while gc is disabled. Nil with the
+// GIL (no grace needed), or when the image does not export the two functions (PyAPI_FUNC in
+// internal/pycore_pystate.h): the allocator then runs Collect.
+func fusionPause() func() bool {
+	if !freeThread {
+		return nil
+	}
+	stop, start, mainInterp := symbol("_PyEval_StopTheWorld"), symbol("_PyEval_StartTheWorld"), symbol("PyInterpreterState_Main")
+	if stop == 0 || start == 0 || mainInterp == 0 {
+		return nil
+	}
+	return func() bool {
+		return Do(func() error {
+			interp := call0(mainInterp)
+			call1(stop, interp)
+			call1(start, interp)
+			return nil
+		}) == nil
+	}
 }
 
 // fusionGCSrc registers the gc callback cb. A forked child (os.fork, multiprocessing's

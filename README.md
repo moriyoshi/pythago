@@ -497,11 +497,14 @@ asgi.Configure(&cfg)
   sizes falls off a cliff on free-threaded builds (memory changes size class only after a
   Python garbage collection, which the allocator then has to run every few milliseconds).
 - **Free-threaded builds** give memory a new size class, or back to Go, only after a
-  Python garbage collection has run since its last use. When none runs (a server's
-  allocations and frees balance, so collections are rare) the allocator runs one itself,
-  at most every 10 seconds and only while more than two empty chunks wait. With
-  `gc.disable()` it cannot (`PyGC_Collect` does nothing then): once the cap is reached,
-  bodies of other sizes are copied until the application calls `gc.collect()`.
+  Python garbage collection, or a brief stop-the-world, has run since its last use. When
+  no collection runs (a server's allocations and frees balance, so collections are rare)
+  the allocator pauses Python's threads itself (CPython's `_PyEval_StopTheWorld`, no heap
+  walk), at most every 10 seconds while an empty chunk waits untouched, and at once when
+  the cap is reached. This works under `gc.disable()` too. Where those functions are not
+  exported, it runs a collection instead, which does nothing under `gc.disable()`: once
+  the cap is reached, bodies of other sizes are then copied until the application calls
+  `gc.collect()`.
 - **Incompatible with tools that replace Python's object allocator** without wrapping the
   one installed (`PyMem_GetAllocator`, then chaining to it, as `tracemalloc` does).
 - Only the main interpreter adopts the memory: in a subinterpreter the body is copied.

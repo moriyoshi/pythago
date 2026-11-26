@@ -158,9 +158,8 @@ Added by good-sleep on 2026-11-17 (journal Work summary, 2026-11-14 to 11-17):
 - [ ] **Borrow arena leftovers (steps 1-4 landed 2026-11-19/20; design
   `.agents/docs/arena-design.md`):** the unexplained LoopThread hello cost on 3.13 after
   step 3 (ratio 0.989); (done 2026-11-25: `TestSharedLanePublishesCountedChunk` catches
-  S2, through the `published` hook in `grow`'s `publish`); wsgi's stray allocation in `write`'s `UnsafeBytes`
-  (C should have decoded the argument), `held []segment` per use, and the rest of its 12
-  allocations per request. — *source: journal 2026-11-20, asgi requests on arena scopes;
+  S2, through the `published` hook in `grow`'s `publish`); (done 2026-11-26: wsgi /hello 13 → 4 allocations,
+  `held` from a lane, the sharded registry; journal 2026-11-26). — *source: journal 2026-11-20, asgi requests on arena scopes;
   journal 2026-11-20, wsgi requests on arena scopes*
 - [ ] **OwnedBuffer and body-path leftovers (lease costs cut and the inline first chunk
   moved to the request's lane, 2026-11-20; design `.agents/docs/arena-design.md`
@@ -184,19 +183,32 @@ Added by good-sleep on 2026-11-17 (journal Work summary, 2026-11-14 to 11-17):
     without it). GIL `FreePath/inst` +3% against proto18, of which about 2 points appear
     with no hook installed (binary placement); no `perf` access on the host to count
     instructions.
-  - [ ] **Free-threaded, up to `idleKeep` (2) empty chunks stay held** until some
-    collection gives them a grace: the sweeper runs one only when more wait. With
-    `gc.disable()` `PyGC_Collect` does nothing, so chunks change class or go back only
-    after an explicit `gc.collect()`.
+  - [x] **Free-threaded, up to `idleKeep` (2) empty chunks stay held** until some
+    collection gives them a grace: fixed 2026-11-26 (a stop-the-world pause,
+    `fusion.Pause`, works under `gc.disable()`; `TestFusedBytesGCDisabled`,
+    `TestSweeperTouched`). Unverified: that the two symbols resolve on Windows and darwin
+    (else `Collect`, and gc-disabled chunks stay held there).
   - [x] **A LoopThread post never converted (the loop closed) keeps its slot,** as a lease
     keeps its request: fixed 2026-11-25 (asgi's worker tracks body posts, `postBody`,
     and releases the unconverted ones at detach, `dropPosted`; `TestDroppedBodyPost`).
   - [ ] **Follow-ups of the dropped-post fix (2026-11-25):** (cost measured 2026-11-26:
     LoopThread 0.987-0.994 of the previous tree, but paths the fix does not touch read
     0.993-0.997 in the same runs, so at most about 0.5 points are the fix's; journal
-    2026-11-26). Fused `"b"` and `readPosted` posts share
-    `postBody` but have no test of their own. In aio, other values posted to a closed loop
-    (`"x"` posts, the `done` release list) also sit in its dead batch, never released.
+    2026-11-26). Done 2026-11-26: tests for fused `"b"` and `readPosted` posts
+    (`TestDroppedReceivePost`); aio discards completions after close and closes dropped
+    dialed/accepted connections, `release` after close closes at once, asgi inline
+    `worker.done` after detach (`TestReleaseAfterLoopClose`, `TestPostAfterLoopClose`,
+    `TestDroppedConnClosed`, `TestReleaseAfterClose`). Left: a transport Python never
+    closed before `loop.close()` keeps its socket and goroutines; the inline
+    `worker.serve` reference is not closed at detach; `closeAttached` attaches to the main
+    interpreter (wrong for a loop in a subinterpreter, which nothing runs today).
+  - [ ] **Who releases a value `Loop.Post` never converts (user question 2026-11-26):**
+    today the poster does (`Loop.Post`'s doc), which works for asgi only because its own
+    Python calls `detach` after `close_loop`; aio's `Loop` has no closed signal, so any
+    other poster cannot learn of a drop. Candidate: an interface aio calls exactly once
+    for a value never converted (conversion and drop are both decided under `batch.mu`),
+    which would let asgi drop `postMu`, its list and `fusedLease`. Use cases and the
+    trade-off: journal 2026-11-26, "Who releases".
   - [x] **`py.Main` honors `-X tracemalloc[=N]` (2026-11-20).** It sets
     `config->tracemalloc` back to -1 after the command line, so CPython reads the option.
     `PYTHONTRACEMALLOC` stays ignored, as in `python -I`. Tests:
@@ -215,7 +227,7 @@ Added by good-sleep on 2026-11-17 (journal Work summary, 2026-11-14 to 11-17):
 - [ ] **Free-threaded vLLM** once abi3t (3.15) or cp314t wheels exist. — *source: "vLLM check"*
 - [ ] **`torch.compile` and vLLM without a disk stdlib:** they need Python's C headers, which the embedded stdlib lacks; possibly intentional (use `PYTHONHOME`). — *source: "M2 (product layout, `pythago-dist`, stdlib from `fs.FS`) done"*
 - [ ] **libffi closures on 16/64 KiB-page arm64 kernels** under bao's `-linux-max-text-alignment` cap: unverified. — *source: "Spike conclusions" / Accepted risks*
-- [ ] **Private CPython API on 3.15:** re-check `_init_main` and the internal headers the glue uses (thread hooks, stats). — *source: "Spike conclusions" / Accepted risks*
+- [ ] **Private CPython API on 3.15:** re-check `_init_main` and the internal headers the glue uses (thread hooks, stats), and `_PyEval_StopTheWorld`/`_PyEval_StartTheWorld` (py/fusion.go `fusionPause`, since 2026-11-26). — *source: "Spike conclusions" / Accepted risks*
 - [ ] **macOS extension shim, after the lazy load (2026-11-18):** the shim loads at the
   first extension import, dlopen of a library not loaded yet, C API lookup through ctypes,
   subinterpreter creation or fork (pyrun empty script and `import ctypes` 0.043 s, were
@@ -277,10 +289,10 @@ Added by good-sleep on 2026-11-17 (journal Work summary, 2026-11-14 to 11-17):
   them in the loop. — *source: journal 2026-11-21, CI 44856520533*. Fixed 2026-11-25
   (`acceptOne` in a retry loop; `TestAcceptRetriesReset`, `TestAcceptRetryErrors`), passing
   under Wine arm64 only.
-- [ ] **workers on Windows, follow-ups of the Accept retry (2026-11-25):** `newSocketConn`
-  calls `getpeername`, which may fail with a bare error when the peer resets right after
-  the accept completes, and `http.Server.Serve` would stop on it; Go reads the addresses
-  from the AcceptEx buffer (`GetAcceptExSockaddrs`) instead. Under Wine a reset before the
+- [ ] **workers on Windows, follow-ups of the Accept retry (2026-11-25):** (done
+  2026-11-26: the addresses come from the AcceptEx buffer, `GetAcceptExSockaddrs`, no
+  getpeername; `TestAcceptAddrsFromBuffer`; whether getpeername really fails after a
+  late reset on native Windows is unverified, Wine never fails it). Under Wine a reset before the
   AcceptEx is posted gives `ERROR_UNEXP_NET_ERR` (59), not retried (Go's own Accept fails
   there too, `WSAENOTCONN`); check what native Windows returns. — *source: journal
   2026-11-25, tackle-todos*
@@ -310,3 +322,13 @@ Added by good-sleep on 2026-11-17 (journal Work summary, 2026-11-14 to 11-17):
 - [ ] **Embedded wheels extracted to a cache directory** as an extension site source; deferred in PLAN M3 until there is demand. — *source: "Spike conclusions" / Decided*
 - [ ] **`py` thread start+join gap:** about 25–45 µs over stock on 3.13, noisy on 3.14t with blocked threads; explicitly not chased further. Low priority. — *source: "`py` thread start/join handshake moved to C, plus spare threads"*
 - [ ] **Only if VTs are revived**, in addition to the list above: SimpleQueue's single oldest-first wake to a pinned getter; finalizers in pool-mode `tstate_free` running carrier-blocking; "fast" pinned versus "safe" forwarded Go callbacks. — *source: "PyMutex handoff audit", "deferred-VT lock residual"*
+- [ ] **py allocations wsgi's audit found (2026-11-26):**
+  - `convert.go` `setValue` passes the type-switched `string`/`[]byte` over `maxInline` (256 B) to
+    `setObject`, which boxes it again: 1 allocation per environ over 256 B, most real requests
+    (keep the original interface value);
+  - `thread.go` `Release`'s `var slot int32` escapes through the `uintptrescapes` `call1`, 1 per
+    detached write, read or sendfile;
+  - `Object.Int64`'s `overflow` escapes the same way on its C path;
+  - the two boxes left in wsgi's `serve.Call` (packed `[]byte`, `h`) need a call API without
+    `...any`.
+  — *source: journal 2026-11-26, tackle-todos round 2*

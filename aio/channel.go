@@ -298,7 +298,7 @@ func (op *channelOp) finish(result channelResult) {
 	op.state = channelCompleted
 	b := op.loop.batch
 	b.mu.Lock()
-	closed := op.loop.channelClosed
+	closed := b.closed
 	if !closed {
 		b.items = append(b.items, completion{token: op.token, kind: evGo, val: result})
 	}
@@ -418,22 +418,13 @@ func (op *channelOp) run(work func(*channelOp) channelResult) {
 	op.finish(result)
 }
 
-// closeChannelQueue runs on the loop thread after its pending operations have
-// been cancelled. A racing completed worker sees channelClosed under batch.mu.
+// closeChannelQueue closes the loop's batch (close_loop) and discards the completions its
+// thread never polled. It runs on the loop thread after its pending operations have been
+// cancelled. A racing completed worker (finish) or any later post sees the batch closed
+// under batch.mu and discards its completion itself.
 func (l *aioLoop) closeChannelQueue() {
-	l.batch.mu.Lock()
-	l.channelClosed = true
-	items := l.items
-	l.items = nil
-	l.cond.Broadcast()
-	l.batch.mu.Unlock()
-	for _, item := range items {
-		if item.pool != nil {
-			readBufs.Put(item.pool)
-		}
-		if r, ok := item.val.(channelResult); ok {
-			discardChannelValue(r.value)
-		}
+	for _, c := range l.batch.close() {
+		discard(c)
 	}
 }
 

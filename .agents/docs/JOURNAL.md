@@ -4629,3 +4629,179 @@ Follows "The TestMixedThreads SIGSEGV was the glue's TLS key".
   - in an A/B of two builds, include a cell the change never reaches; its ratio is the
     floor that layout alone produces;
   - this build pair's floor was 0.993-0.997.
+
+### 2026-11-26 — tackle-todos round 2: fusion grace by stop-the-world, wsgi 13 → 4 allocations, Windows accept addresses from the AcceptEx buffer, aio releases what a closed loop drops
+
+- **Context:** the user asked to continue the sweep. They picked four units (D, F, G, H)
+  for parallel agents, on the 3.14t test image. After review they adopted D's private
+  CPython calls, and asked for the use cases behind H's ownership rule (below).
+  Toolchain go1.26.11.
+- **D: free-threaded fusion chunks now get their grace from a stop-the-world**
+  (`internal/fusion`, `py/fusion.go`).
+  - Why a chunk was held:
+    - The sweeper forced a collection only when `waiting + len(idle) > idleKeep`, so one
+      or two waiting chunks never reached the idle decay.
+    - Under `gc.disable()`, `PyGC_Collect` returns 0 at once
+      (`gc_free_threading.c:2665`), so neither the forced collection nor the
+      cap-exhausted one did anything.
+  - What a grace needs: a stop-the-world that began after the chunk's last free. A
+    lock-free reader (`_Py_TryIncrefCompare`) parks only after its read
+    (`stop_the_world`, `Python/pystate.c:2423`).
+  - Grace sources reachable without a glue change:
+    - QSBR is not: no `_Py_qsbr_*` symbol, and `rd_seq` sits at a private offset.
+    - The side effect of `PyFunction_SetDefaults` was rejected before.
+    - Chosen: `_PyEval_StopTheWorld` and `_PyEval_StartTheWorld` (PyAPI_FUNC in
+      `internal/pycore_pystate.h`, both in the image's symbol table), with the user's
+      approval.
+  - Fix:
+    - `fusion.Pause` (from py's `fusionPause`, set only free-threaded and only when the
+      symbols resolve) bumps the epoch, pauses through `Do` and publishes; `safe` is a
+      CAS max.
+    - The kick rule is now `waiting > 0` and no grace for `collectAfter` ticks.
+    - `waiting` counts only chunks whose free-stack head did not change since the last
+      sweep, so a class trickling requests gets no pointless grace.
+    - The cap-exhausted path pauses too.
+    - New `Stats.Pauses`; `CollectCalls` now counts graces the allocator gave itself.
+  - Tests:
+    - `TestSweeper`, rewritten: GIL, ft with Pause, ft with Collect only; one chunk and
+      five.
+    - `TestSweeperTouched`.
+    - `TestFusedBytesGCDisabled`: one 700-byte-class chunk, with gc disabled, is
+      released after 24 ticks on 3.14t.
+  - Controls (scratch copies in `.agents-workspace/tmp/tackle-D/`):
+
+    | Control | Result |
+    |---|---|
+    | `Pause = nil` | "still held after 38 ticks (... graces given 4, pauses 0, collections 0)" |
+    | the old threshold restored | "graces given 0" |
+    | activity ignored | "2 graces given for a chunk freed into at every tick" |
+  - `TestFusedBytesLockFreeStress` (busy host, indicative only):
+    - before: 4075 forced collections, 5.74 s;
+    - after: about 4450 pauses and 1100 collections, 3.3-3.4 s.
+  - Unverified: that the two symbols resolve on Windows (python314t.dll) and darwin.
+    Without them the code falls back to `Collect`.
+- **F: wsgi `/hello` drops from 13 allocations to 4** (`wsgi/` only, plus the
+  `typing/pythago_wsgi-stubs` constants).
+  - The old budget of 12 was luck. Scope IDs below 256 box for free (`staticuint64s`),
+    and `alloc_test.go` ran first, so the IDs were still small. Steady state was 13; the
+    old test fails under `-count=2`. Memory profiles also merge 8-byte boxes, which gave
+    the "every other request, one in Int64" note.
+  - "write's UnsafeBytes" was a misdiagnosis. C decodes exact `bytes`, so `UnsafeBytes`
+    does not allocate. The allocation was `err`, which escaped through `writeDetached`'s
+    closure.
+  - Removed:
+
+    | Source | Allocations |
+    |---|---|
+    | serve's int result (`py.own` and its cleanup): serve now returns None/False/True for DONE/FAILED/ABORT, the preset singletons | 3 |
+    | `Int64`'s `overflow` escape | 1 |
+    | the write closure and its `err` | 1 |
+    | `[]byte{}` boxed per request (now `emptyBody`) | 1 |
+    | `sync.Map` entry and key box (now 32 RWMutex shards of `map[int64]*Scope`) | 2 |
+    | one value slice per header (now a shared capped `[]string`) | 1 |
+  - `held` now comes from a `requestMem` lane and is reused after a detached write;
+    `written` is double-buffered.
+  - Other routes: `/list?n=4` 25 → 9, `/held` 32 → 15, `/stream?n=2` 18 → 7, `/write`
+    20 → 7.
+  - Ten controls in `.agents-workspace/tmp/tackle-F/scratch`, each failing with its
+    budget or test diagnostic, among them:
+    - C7, uncapped value slices: "Content-Length:[2]";
+    - C8, `q.held = held`: "unexpected EOF".
+  - Left for py (in TODO): `setValue`'s second box over 256 B, `Release`'s `slot`
+    escape, and `Int64`'s `overflow` on its C path.
+  - Throughput A/B (`.agents-workspace/tmp/bench-ab/wsgi-ab.sh`):
+    - setup: base `git archive` 214f614 against the working tree; CPython 3.13 image;
+      `-threads 10`; server core 7, load 15-18; 6 interleaved rounds of 5 s;
+    - excluded: 5 runs with `foreign_cpu_pct` 7-10, leaving 4-5 pairs per cell;
+    - new/base medians:
+
+      | Load | New/base |
+      |---|---|
+      | hello c1 | 1.023 |
+      | hello c64 | 1.020 |
+      | 64 KiB response c64 | 1.017 |
+      | 16 KiB upload c64 | 1.016 |
+    - 16 KiB upload p99 10.0 → 7.4 ms. The sharded registry shows no cost.
+- **G: the Windows listener reads the addresses from the AcceptEx buffer**
+  (`workers/workers_windows.go`).
+  - `acceptOne` calls `GetAcceptExSockaddrs` on a `[2]RawSockaddrAny` buffer, which it
+    keeps alive until then, and builds the `socketConn` itself. `newSocketConn`, with its
+    getsockname and getpeername, is gone. The only error left after the accept is
+    `SO_UPDATE_ACCEPT_CONTEXT`'s, handled as in Go's `FD.acceptOne`.
+  - Under Wine, getpeername never fails after a late reset (a probe: only WSARecv
+    reports it). So `TestAcceptLateReset` passes on the old code too.
+  - The test that tells old from new is `TestAcceptAddrsFromBuffer`: it rewrites the
+    buffer's addresses through the `acceptEx` seam. Also new: `TestAcceptAddrs` (IPv4,
+    IPv6 and dual-stack).
+  - Controls:
+    - addresses swapped: every address test fails;
+    - the old getpeername path: only `FromBuffer` fails;
+    - the old path with an injected WSAENOTCONN: `TestAcceptLateReset` fails with
+      "winapi error #10057".
+  - Under Wine arm64: 150/150 passes of `-test.run TestAccept -test.count 30`.
+    windows/amd64 is vet only.
+- **H: aio releases what a closed loop drops** (`aio/aio.go`, `channel.go`; `asgi`).
+  - Audit of everything that can sit in the batch at `close_loop` or be posted after:
+    - Leaks:
+      - evConnected and evAccepted kept a registered `*aioConn`: an open socket and its
+        writer goroutine;
+      - `release` after close appended to `done`, which no one closes, and a held buffer
+        export keeps a bytearray locked;
+      - asgi inline `worker.done` after detach was never closed.
+    - Memory only, which the GC reclaims: asgi's `"x"`/`"d"`/`"s"`/`"w*"` posts.
+    - A batch full at 65536 items blocked a poster forever after close.
+  - Fix:
+    - `batch.close()`; after it, `post` returns false, and `aioLoop.post` discards the
+      completion (read buffer, `channelResult`, `abortConn`).
+    - `release` after the final `closeDone` closes at once through `py.Do`, dropped
+      after finalize, and unlocks `doneMu` first.
+    - asgi's `worker.closeDone` runs at detach.
+    - The ownership rule is written in `Loop.Post`'s doc: aio never releases a posted
+      value, so no double release with asgi's `dropPosted`.
+  - Tests:
+    - aio: `TestReleaseAfterLoopClose`, `TestPostAfterLoopClose`,
+      `TestDroppedConnClosed`;
+    - asgi: `TestDroppedReceivePost` (fused `"b"` and readPosted leases),
+      `TestReleaseAfterClose`.
+    - Controls C1-C6 each fail with their message (e.g. C2: "Post blocked after the loop
+      closed (65536 completions queued)").
+    - A probe in `closeChannelQueue` printed "close_loop dropped b 5", so the queued
+      cases really are dropped there.
+- **Who releases a value `Loop.Post` never converts: the use cases** (the user asked
+  for them).
+  - aio's `Loop` exposes only `Post`, `Release`, `Wake` and `SetHooks`; there is no
+    closed signal. asgi learns of the close only because its own Python calls `detach`
+    after `close_loop`. A poster that does not run the loop's Python cannot know that a
+    value was dropped.
+  - Posters beyond asgi that would hold more than memory:
+    - an application's Go service feeding an asyncio app (a gRPC or WebSocket client,
+      a message-queue consumer) with `lease.Bytes` over a pooled buffer;
+    - the TODO's fused `aio` channel `bytes`, posted with their slot;
+    - Go-side work (a blocking call run on a goroutine) posting `*py.Object` results;
+      those are reclaimed by py's GC cleanups, but late;
+    - two posters on one loop (asgi plus an application service): each would need its
+      own tracking list and close hook.
+  - Trade-off:
+    - Poster-owns, as today, keeps aio's loop generic, but every poster re-implements
+      asgi's list (`postMu`, `closed`, a hook at close). Only a poster that controls the
+      loop's Python can do it.
+    - The candidate: aio calls a method of an interface exactly once on each value never
+      converted (e.g. `Drop()`; the poll takes an item, or `close` takes it, both under
+      `batch.mu`, so exactly one of conversion and drop happens). It moves the
+      bookkeeping into aio, removes asgi's two mutex pairs per body post (at most about
+      0.5%, 2026-11-26), and serves the other posters. Its costs: walking a dropped value
+      for droppables at close only, and defining what happens on a partial conversion
+      failure.
+  - Not decided; in TODO.
+- **Gate:** `gofmt -l` clean; `go vet` for aio, asgi, internal/fusion, py, wsgi and
+  workers; `ci/unit.sh gil` and `ci/unit.sh ft` passed (arm64 native, amd64 under qemu);
+  `ci/typecheck.sh` passed. Logs are in `.agents-workspace/tmp/tackle2/`. Not run: the
+  Wine tier (only G's workers binary), darwin.
+- **Carry:**
+  - an allocation budget measured while IDs are small is luck: warm past 256 before
+    counting;
+  - a TODO's diagnosis ("UnsafeBytes allocates") is a hypothesis: check escape analysis
+    (`-gcflags=-m`) before fixing the named call;
+  - under Wine, getpeername after a late reset succeeds, so a test of that path needs a
+    seam;
+  - a value handed to aio is the poster's until it is converted.

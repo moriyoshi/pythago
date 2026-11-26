@@ -23,8 +23,9 @@
 // at demoteSweeps sweeps in a row becomes idle (any class may take it); the newest
 // idleKeep idle chunks go back to Go after idleSweeps sweeps, the others after
 // demoteSweeps. A busy server's Python collections are rare, so on free-threaded builds
-// the sweeper runs one itself (Collect) when more empty chunks than idleKeep wait for a
-// grace and none ran for collectAfter sweeps.
+// the sweeper gives a grace itself when a chunk has been empty and untouched for
+// demoteSweeps sweeps, waiting only for one, and none came for collectAfter sweeps: a
+// stop-the-world of its own (Pause), or a collection (Collect) where there is no Pause.
 //
 // # The invariant
 //
@@ -42,7 +43,10 @@
 // free-threaded builds, a garbage collection's stop-the-world that began after its last
 // free by Python (its stamp is below the safe epoch): no reader can hold a pointer into it
 // then. The gc callback publishes the epochs (GCStart, GCStop); when every chunk is held
-// and one waits only for that grace, a background collection (Collect) provides one.
+// and one waits only for that grace, the allocator gives one in the background: it bumps
+// the epoch, stops and restarts the world (Pause) and publishes the bumped epoch, as a
+// collection's callbacks do around its stop-the-world. Without Pause it runs a collection
+// (Collect), which does nothing while gc is disabled.
 //
 // # The C hook's lookup
 //
@@ -103,9 +107,11 @@ const (
 
 // The sweeper (Sweeper) sweeps every sweepInterval, so the decay is in seconds; the gc
 // callback only publishes the grace. A server's Python collections are rare (gen0 counts
-// allocations minus frees, which balance), so sweeps cannot wait for them. Free-threaded,
-// empty chunks wait for a grace: when more of them wait than idleKeep and no collection
-// ran for collectAfter sweeps, it runs one (Collect).
+// allocations minus frees, which balance), and none run while gc is disabled, so sweeps
+// cannot wait for them. Free-threaded, empty chunks wait for a grace: when one has been
+// empty and untouched for demoteSweeps sweeps and no grace came for collectAfter sweeps,
+// the sweeper gives one (kickGrace). A chunk Python still frees into now and then does
+// not count: a grace would not outlast its next free.
 const (
 	sweepInterval = time.Second
 	collectAfter  = 10
@@ -136,9 +142,10 @@ type chunk struct {
 	class  int // noClass: idle (or no chunk)
 	carved int // slots handed out at least once since assigned (bump)
 	nslots int
-	last   int // the class it last had (class changes are counted against it)
-	quiet  int // sweeps in a row that found it empty and past its grace
-	empty  int // sweeps in a row that found it empty, past its grace or not
+	last   int    // the class it last had (class changes are counted against it)
+	quiet  int    // sweeps in a row that found it empty and past its grace
+	still  int    // sweeps in a row that found it empty and its free stack as the last one did
+	seen   uint64 // its free stack's head at the last sweep (every push and pop changes it)
 }
 
 type class struct {
@@ -183,19 +190,31 @@ type allocator struct {
 	started uint64        // the epoch set by the current collection's start (GCStart)
 	cfg     cConfig
 
-	noCollect  atomic.Bool // tests: never run Collect
+	noCollect  atomic.Bool // tests: never give a grace of its own (Pause, Collect)
 	noSweeper  atomic.Bool // tests: the sweeper skips its sweeps
-	collecting atomic.Bool // a Collect runs
+	collecting atomic.Bool // a grace of its own is under way (kickGrace)
+
+	graces    atomic.Int64 // graces published: collections seen and pauses
+	lastGrace int64        // the sweeper's: graces at its last tick; under mu
+	noGrace   int          // the sweeper's: ticks since graces changed; under mu
 
 	// Counters (Stats).
-	takes, moves, collections, collectCalls, classChanges, allocs, releases atomic.Int64
+	takes, moves, collections, collectCalls, pauses, classChanges, allocs, releases atomic.Int64
 }
 
 // cur is the installed allocator, nil while the fusion is off.
 var cur atomic.Pointer[allocator]
 
-// Collect runs a garbage collection (PyGC_Collect) on a Python thread: package py sets it
-// at install. The allocator calls it from a goroutine of its own, never under its lock.
+// Pause stops the world of the main interpreter and starts it again, on a Python thread,
+// and reports whether it did: package py sets it at install on free-threaded builds
+// whose CPython exports the stop-the-world. It is the allocator's grace without a
+// collection, and it works with gc disabled. The allocator calls it from a goroutine of
+// its own, never under its lock.
+var Pause func() bool
+
+// Collect runs a garbage collection (PyGC_Collect) on a Python thread, whose gc callback
+// publishes the grace: package py sets it at install. The allocator calls it, as Pause,
+// only where there is no Pause. PyGC_Collect does nothing while gc is disabled.
 var Collect func()
 
 // Install sets the allocator up and returns the glue's configuration (struct
@@ -416,7 +435,7 @@ func (a *allocator) assign(id, ci int) {
 		c.pin.Pin(&c.links[0])
 	}
 	c.links = c.links[:n]
-	c.class, c.carved, c.nslots, c.last, c.quiet, c.empty = ci, 0, n, ci, 0, 0
+	c.class, c.carved, c.nslots, c.last, c.quiet, c.still, c.seen = ci, 0, n, ci, 0, 0, 0
 	st := &a.cells[id]
 	k := bits.TrailingZeros(uint(cl.size))
 	st.dshift.Store(uint32(k))
@@ -441,7 +460,7 @@ func (a *allocator) demote(id int) {
 	if cl.cur == id {
 		cl.cur = noClass
 	}
-	c.class, c.quiet, c.empty = noClass, 0, 0
+	c.class, c.quiet, c.still = noClass, 0, 0
 	a.idle = append(a.idle, id)
 }
 
@@ -536,8 +555,8 @@ func (a *allocator) chunkFor(ci int) (int, bool) {
 }
 
 // reclaim makes idle every chunk of another class than ci that has no live slot and is
-// past its grace. If none qualifies but some wait for a grace only, it starts a
-// collection. Under mu.
+// past its grace. If none qualifies but some wait for a grace only, it starts one
+// (kickGrace). Under mu.
 func (a *allocator) reclaim(ci int) {
 	waiting := false
 	for k := range a.classes {
@@ -559,39 +578,65 @@ func (a *allocator) reclaim(ci int) {
 		}
 	}
 	if len(a.idle) == 0 && waiting {
-		a.kickCollect()
+		a.kickGrace()
 	}
 }
 
-// kickCollect runs Collect in the background unless one runs: its stop-the-world is the
-// grace of every free before it (the gc callback publishes it).
-func (a *allocator) kickCollect() {
-	collect := Collect
-	if collect == nil || !a.opts.FreeThreaded || a.noCollect.Load() || !a.collecting.CompareAndSwap(false, true) {
-		return
+// kickGrace gives a grace in the background (free-threaded) unless one is under way: it
+// bumps the epoch, stops and restarts the world (Pause) and publishes the bumped epoch;
+// without Pause, it runs Collect (the gc callback publishes the grace). The returned
+// channel is closed once it is over; nil if none was started.
+func (a *allocator) kickGrace() <-chan struct{} {
+	pause, collect := Pause, Collect
+	if pause == nil && collect == nil || !a.opts.FreeThreaded || a.noCollect.Load() ||
+		!a.collecting.CompareAndSwap(false, true) {
+		return nil
 	}
+	done := make(chan struct{})
 	go func() {
+		defer close(done)
 		defer a.collecting.Store(false)
-		collect()
-		a.collectCalls.Add(1)
+		if pause == nil {
+			collect()
+			a.collectCalls.Add(1)
+			return
+		}
+		// Every free stamped below e happened before this bump, so before the pause began:
+		// a reader that loaded its pointer has left its read once every thread parked.
+		e := a.epoch.Add(1)
+		if pause() {
+			a.publish(e)
+			a.pauses.Add(1)
+			a.collectCalls.Add(1)
+		}
 	}()
+	return done
 }
 
 // sweep demotes chunks found empty and past their grace demoteSweeps times in a row, and
 // releases idle chunks past idleKeep, or idle for idleSweeps sweeps. It returns how many
-// chunks have been empty demoteSweeps times in a row but wait for a grace. Under mu.
+// chunks have been empty and untouched (no free or take) demoteSweeps times in a row but
+// wait for a grace. Under mu.
 func (a *allocator) sweep() (waiting int) {
 	for k := range a.classes {
 		for i := 0; i < len(a.classes[k].chunks); {
 			id := a.classes[k].chunks[i]
 			c := &a.chunks[id]
+			h := a.cells[id].head.Load()
+			touched := h != c.seen
+			c.seen = h
 			if a.cells[id].live.Load() != 0 {
-				c.quiet, c.empty = 0, 0
+				c.quiet, c.still = 0, 0
 				i++
 				continue
 			}
-			if c.empty++; !a.pastGrace(id) {
-				if c.empty >= demoteSweeps {
+			if touched {
+				c.still = 0
+			} else {
+				c.still++
+			}
+			if !a.pastGrace(id) {
+				if c.still >= demoteSweeps {
 					waiting++
 				}
 				c.quiet = 0
@@ -627,26 +672,32 @@ func Sweeper() {
 	}
 }
 
-// sweeper sweeps at each tick, and runs a collection when empty chunks beyond idleKeep
-// wait for a grace that no collection has given for collectAfter ticks.
+// sweeper runs a step (tick) at each tick.
 func (a *allocator) sweeper(tick <-chan time.Time) {
-	last, still := a.collections.Load(), 0
 	for range tick {
-		if a.noSweeper.Load() {
-			continue
-		}
-		a.mu.Lock()
-		waiting, idle := a.sweep(), len(a.idle)
-		a.mu.Unlock()
-		if n := a.collections.Load(); n != last {
-			last, still = n, 0
-			continue
-		}
-		if still++; waiting > 0 && waiting+idle > idleKeep && still >= collectAfter {
-			still = 0
-			a.kickCollect()
+		if !a.noSweeper.Load() {
+			a.tick()
 		}
 	}
+}
+
+// tick is the sweeper's step: a sweep, then a grace of its own (kickGrace) if an empty,
+// untouched chunk waits for one and no grace came for collectAfter ticks, however few
+// chunks wait. It returns kickGrace's channel (nil: no grace started).
+func (a *allocator) tick() <-chan struct{} {
+	a.mu.Lock()
+	waiting := a.sweep()
+	kick := false
+	if n := a.graces.Load(); n != a.lastGrace {
+		a.lastGrace, a.noGrace = n, 0
+	} else if a.noGrace++; waiting > 0 && a.noGrace >= collectAfter {
+		a.noGrace, kick = 0, true
+	}
+	a.mu.Unlock()
+	if kick {
+		return a.kickGrace()
+	}
+	return nil
 }
 
 // GCStart is the gc callback's "start": before the collection's stop-the-world.
@@ -667,8 +718,16 @@ func GCStop() {
 func (a *allocator) gcStart() { a.started = a.epoch.Add(1) }
 
 func (a *allocator) gcStop() {
-	a.safe.Store(a.started)
+	a.publish(a.started)
 	a.collections.Add(1)
+}
+
+// publish makes every free stamped below epoch e past its grace. The safe epoch only
+// grows: a collection's and a pause's may finish in either order.
+func (a *allocator) publish(e uint64) {
+	for s := a.safe.Load(); s < e && !a.safe.CompareAndSwap(s, e); s = a.safe.Load() {
+	}
+	a.graces.Add(1)
 }
 
 // Bytes is a body in a fused slot. Converted to Python (package py: From, a call's
@@ -779,7 +838,8 @@ type Stats struct {
 	Takes        int64 // slots taken (New)
 	Moves        int64 // Grow moves
 	Collections  int64 // collections seen (gc callback)
-	CollectCalls int64 // collections the allocator ran (Collect) for a grace
+	CollectCalls int64 // graces the allocator gave itself: pauses (Pause) or collections (Collect)
+	Pauses       int64 // of which pauses
 	ClassChanges int64 // chunks assigned a class other than their last one
 	Allocs       int64 // chunks made
 	Releases     int64 // chunks given back to Go
@@ -799,7 +859,7 @@ func ReadStats() Stats {
 func (a *allocator) stats() Stats {
 	s := Stats{
 		Takes: a.takes.Load(), Moves: a.moves.Load(), Collections: a.collections.Load(),
-		CollectCalls: a.collectCalls.Load(), ClassChanges: a.classChanges.Load(),
+		CollectCalls: a.collectCalls.Load(), Pauses: a.pauses.Load(), ClassChanges: a.classChanges.Load(),
 		Allocs: a.allocs.Load(), Releases: a.releases.Load(),
 	}
 	a.mu.Lock()

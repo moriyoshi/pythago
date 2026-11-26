@@ -802,6 +802,62 @@ func TestFusedBytesSweeper(t *testing.T) {
 	}
 }
 
+// With gc disabled no collection runs (PyGC_Collect does nothing), yet the chunk a burst
+// of fused bodies leaves behind still goes back to Go within a bound of sweeper ticks,
+// alone (under the idle keep): free-threaded, the sweeper gives its grace with a
+// stop-the-world of its own (fusion.Pause). The ticks are driven (fusion.Step), each
+// waiting for the grace it gives.
+func TestFusedBytesGCDisabled(t *testing.T) {
+	fusionOn(t)
+	defer fusion.PauseSweeper(fusion.PauseSweeper(true))
+	var enable func()
+	Do(func() error {
+		gcCollect(t) // earlier tests' chunks: past their grace, then given back below
+		enable = gcDisable(t)
+		return nil
+	})
+	defer Do(func() error { enable(); return nil })
+	bound := 2*fusion.DemoteSweeps + fusion.CollectAfter + fusion.IdleSweeps + 4
+	for range fusion.DemoteSweeps + fusion.IdleSweeps + 2 {
+		fusion.Step()
+	}
+	var victim int
+	var base uintptr
+	Do(func() error { // the burst: a chunk filled with Python objects, all freed by Python
+		var objs, other []*Object
+		victim, objs, other = fillChunk(t, 700)
+		base = fusion.Chunk(victim).Base
+		for _, o := range append(objs, other...) {
+			o.Close()
+		}
+		return nil
+	})
+	if c := fusion.Chunk(victim); c.Live != 0 || freeThread && c.Stamp == 0 {
+		t.Fatalf("setup: the chunk has live %d, stamp %d", c.Live, c.Stamp)
+	}
+	held := func() bool { c := fusion.Chunk(victim); return c.Held && c.Base == base }
+	before := fusion.ReadStats()
+	n := 0
+	for ; n < bound && held(); n++ {
+		fusion.Step()
+	}
+	after := fusion.ReadStats()
+	t.Logf("%d ticks; before %+v, after %+v", n, before, after)
+	if held() {
+		t.Fatalf("with gc disabled, the burst's empty chunk is still held after %d ticks (held %d, idle %d, graces given %d, pauses %d, collections %d)",
+			n, after.Held, after.Idle, after.CollectCalls-before.CollectCalls, after.Pauses-before.Pauses, after.Collections-before.Collections)
+	}
+	if after.Collections != before.Collections {
+		t.Errorf("%d collections ran with gc disabled", after.Collections-before.Collections)
+	}
+	if freeThread && after.Pauses == before.Pauses {
+		t.Errorf("free-threaded, the chunk was released without a pause for its grace")
+	}
+	if !freeThread && after.CollectCalls != before.CollectCalls {
+		t.Errorf("with the GIL, %d graces were given", after.CollectCalls-before.CollectCalls)
+	}
+}
+
 // Grow moves a body to a larger class with its contents and gives the old slot back.
 func TestFusedBytesGrow(t *testing.T) {
 	fusionOn(t)

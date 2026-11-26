@@ -136,6 +136,7 @@ type worker struct {
 	pending  []*request             // inline requests to run, each holding a reference
 	loopWait chan struct{}          // the loop thread waits to hold the worker again
 	done     []interface{ Close() } // released by goroutines; closed by the holder
+	detached bool                   // the loop has closed: nobody holds the worker to close done
 
 	// The holder's own (no lock: one holder at a time).
 	spare []*request                // pending's other array, swapped in by Serve
@@ -207,15 +208,33 @@ func (w *worker) dropPosted() {
 
 // release closes c (it needs a thread state) on the worker's Python thread: the loop
 // thread at its next poll, or, inline, whoever holds the worker next. Inline requests
-// may never wake the loop thread, so their objects must not wait for it.
+// may never wake the loop thread, so their objects must not wait for it. Once the worker
+// has detached (closeDone), aio's Release closes c at once.
 func (w *worker) release(c interface{ Close() }) {
-	if w.serve == nil {
-		w.loop.Release(c)
-		return
+	if w.serve != nil {
+		w.mu.Lock()
+		if !w.detached {
+			w.done = append(w.done, c)
+			w.mu.Unlock()
+			return
+		}
+		w.mu.Unlock()
 	}
+	w.loop.Release(c)
+}
+
+// closeDone closes what release queued for the worker's holder, for the last time: the
+// loop has closed (detach, attached on the loop thread), and nobody holds the worker to
+// close more. Later releases go to aio's Release, which closes them at once.
+func (w *worker) closeDone() {
 	w.mu.Lock()
-	w.done = append(w.done, c)
+	w.detached = true
+	done := w.done
+	w.done = nil
 	w.mu.Unlock()
+	for _, c := range done {
+		c.Close()
+	}
 }
 
 // submit queues an inline request (q.in) and, unless someone holds the worker, holds it
@@ -1625,7 +1644,9 @@ func module() map[string]any {
 		"detach": py.Func(func(a []*py.Object, _ py.Kwargs) (any, error) {
 			if s := srvOf(a[0]); s != nil {
 				i, _ := a[1].Int64()
-				s.workers[i].dropPosted() // its loop has closed
+				w := s.workers[i] // its loop has closed
+				w.dropPosted()
+				w.closeDone()
 				s.detach <- int(i)
 			}
 			return nil, nil

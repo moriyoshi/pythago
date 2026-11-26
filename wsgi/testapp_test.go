@@ -262,6 +262,9 @@ def app(environ, start_response):
     if path == "/shared-refs":
         start_response("200 OK", T)
         return [str(sys.getrefcount(SHARED)).encode()]
+    if path == "/dup":  # a name twice (in two cases), then one before Go's Content-Length
+        start_response("200 OK", [("Set-Cookie", "a=1"), ("set-cookie", "b=2"), ("X-B", "1")])
+        return [b"hello"]
     if path == "/hello":
         start_response("200 OK", [("Content-Type", "text/plain"), ("Content-Length", "13")])
         return [b"Hello, world!"]

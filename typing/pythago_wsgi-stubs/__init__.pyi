@@ -12,9 +12,9 @@ __all__ = ["ClientDisconnected", "FileWrapper"]
 
 logger: logging.Logger
 
-DONE: Final = 0
-FAILED: Final = 1
-ABORT: Final = 2
+DONE: Final = None
+FAILED: Final = False
+ABORT: Final = True
 
 class ClientDisconnected(OSError):
     """The client went away, or its request body could not be read: raised by write(),
@@ -31,5 +31,5 @@ class FileWrapper:
     def __init__(self, filelike: SupportsRead[bytes], blksize: int = 8192) -> None: ...
     def __iter__(self) -> Iterator[bytes]: ...
 
-def serve(app: WSGIApplication, base: dict[str, Any], h: int, packed: bytes, body: bytes | None) -> int:
+def serve(app: WSGIApplication, base: dict[str, Any], h: int, packed: bytes, body: bytes | None) -> bool | None:
     """Runs one request (called by Go): DONE, FAILED or ABORT."""

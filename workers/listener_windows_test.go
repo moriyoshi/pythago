@@ -3,9 +3,12 @@ package workers
 import (
 	"errors"
 	"net"
+	"os"
+	"strconv"
 	"syscall"
 	"testing"
 	"time"
+	"unsafe"
 )
 
 // testListener returns a TCP listener and a socketListener on a duplicate of its socket,
@@ -16,6 +19,13 @@ func testListener(t *testing.T) (net.Listener, *socketListener) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	return l, testSocketListener(t, l)
+}
+
+// testSocketListener returns a socketListener on a duplicate of l's socket and closes l
+// when the test ends.
+func testSocketListener(t *testing.T, l net.Listener) *socketListener {
+	t.Helper()
 	t.Cleanup(func() { l.Close() })
 	rc, err := l.(syscall.Conn).SyscallConn()
 	if err != nil {
@@ -36,7 +46,7 @@ func testListener(t *testing.T) (net.Listener, *socketListener) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { sl.Close() })
-	return l, sl
+	return sl
 }
 
 // replaceAcceptEx makes acceptEx f for the rest of the test.
@@ -88,13 +98,14 @@ func startClose(sl *socketListener) <-chan struct{} {
 // http.Server.Serve and the worker with it.
 func TestAcceptRetriesReset(t *testing.T) {
 	l, sl := testListener(t)
-	withData := new([256]byte) // the first AcceptEx's buffer: 64 bytes of data, two addresses
+	var withData []byte // the first AcceptEx's buffer: 64 bytes of data, two addresses
 	posted := make(chan int, 4)
 	calls := 0
 	replaceAcceptEx(t, func(ls, as syscall.Handle, buf *byte, rl, la, ra uint32, n *uint32, ov *syscall.Overlapped) error {
 		calls++
 		var err error
 		if calls == 1 {
+			withData = make([]byte, 64+la+ra) // kept alive by the closure for the test
 			err = syscall.AcceptEx(ls, as, &withData[0], 64, la, ra, n, ov)
 		} else {
 			err = syscall.AcceptEx(ls, as, buf, rl, la, ra, n, ov)
@@ -234,4 +245,163 @@ func TestAcceptRetryErrors(t *testing.T) {
 			t.Fatal("Close did not return within 10 s")
 		}
 	})
+}
+
+// TestAcceptAddrs checks the accepted connection's addresses: RemoteAddr is the client's
+// LocalAddr and LocalAddr is the address the client dialed, for an IPv4 listener, an IPv6
+// one and a dual-stack one that an IPv4 client reaches.
+func TestAcceptAddrs(t *testing.T) {
+	for _, tc := range []struct{ name, listen, dial string }{
+		{"ipv4", "127.0.0.1:0", ""},
+		{"ipv6", "[::1]:0", ""},
+		{"dual-stack", "[::]:0", "127.0.0.1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			l, err := net.Listen("tcp", tc.listen)
+			if err != nil {
+				t.Skipf("listen %s: %v", tc.listen, err)
+			}
+			sl := testSocketListener(t, l)
+			dial := l.Addr().String()
+			if tc.dial != "" {
+				dial = net.JoinHostPort(tc.dial, strconv.Itoa(l.Addr().(*net.TCPAddr).Port))
+			}
+			res := acceptAsync(sl)
+			cc, err := net.Dial("tcp", dial)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer cc.Close()
+			var r acceptResult
+			select {
+			case r = <-res:
+			case <-time.After(10 * time.Second):
+				t.Fatal("Accept did not return within 10 s")
+			}
+			if r.err != nil {
+				t.Fatalf("Accept: %v", r.err)
+			}
+			defer r.c.Close()
+			if got, want := r.c.RemoteAddr().String(), cc.LocalAddr().String(); got != want {
+				t.Errorf("RemoteAddr %s, want the client's LocalAddr %s", got, want)
+			}
+			if got, want := r.c.LocalAddr().String(), cc.RemoteAddr().String(); got != want {
+				t.Errorf("LocalAddr %s, want the address the client dialed, %s", got, want)
+			}
+			if tc.dial == "" {
+				if got, want := r.c.LocalAddr().String(), sl.Addr().String(); got != want {
+					t.Errorf("LocalAddr %s, want the listener's %s", got, want)
+				}
+			}
+			t.Logf("listener %s, accepted %s <- %s", sl.Addr(), r.c.LocalAddr(), r.c.RemoteAddr())
+		})
+	}
+}
+
+// TestAcceptLateReset has the client reset its connection after the AcceptEx completed
+// and before Accept returns: the acceptEx seam waits for the completion, resets the
+// client (SO_LINGER 0) and lets the reset arrive before Accept goes on. The connection
+// is the server's to find broken on its first read; Accept must not fail on it, which
+// would stop http.Server.Serve and the worker with it.
+func TestAcceptLateReset(t *testing.T) {
+	l, sl := testListener(t)
+	cc, err := net.Dial("tcp", l.Addr().String()) // queued before the AcceptEx is posted
+	if err != nil {
+		t.Fatal(err)
+	}
+	caddr := cc.LocalAddr().String()
+	calls := 0
+	replaceAcceptEx(t, func(ls, as syscall.Handle, buf *byte, rl, la, ra uint32, n *uint32, ov *syscall.Overlapped) error {
+		calls++
+		err := syscall.AcceptEx(ls, as, buf, rl, la, ra, n, ov)
+		if calls == 1 {
+			if err != nil && err != syscall.ERROR_IO_PENDING {
+				t.Errorf("AcceptEx: %v", err)
+				return err
+			}
+			if ev, werr := syscall.WaitForSingleObject(ov.HEvent&^1, 10000); ev != syscall.WAIT_OBJECT_0 {
+				t.Errorf("AcceptEx did not complete within 10 s: %d, %v", ev, werr)
+			}
+			cc.(*net.TCPConn).SetLinger(0)
+			cc.Close()
+			time.Sleep(200 * time.Millisecond) // for the reset to arrive
+		}
+		return err
+	})
+	res := acceptAsync(sl)
+	var r acceptResult
+	select {
+	case r = <-res:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("Accept did not return within 10 s (%d AcceptEx calls)", calls)
+	}
+	if r.err != nil {
+		t.Fatalf("Accept: %v after a reset that followed the accept, want the connection", r.err)
+	}
+	defer r.c.Close()
+	if calls != 1 {
+		t.Errorf("%d AcceptEx calls, want 1", calls)
+	}
+	if got := r.c.RemoteAddr().String(); got != caddr {
+		t.Errorf("RemoteAddr %s, want the reset client's %s", got, caddr)
+	}
+	r.c.SetReadDeadline(time.Now().Add(10 * time.Second))
+	b := make([]byte, 1)
+	n, err := r.c.Read(b)
+	if err == nil || errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Errorf("read on the reset connection: %d, %v, want a reset or end of file", n, err)
+	}
+	t.Logf("read on the reset connection: %v", err)
+}
+
+// TestAcceptAddrsFromBuffer checks that Accept takes the connection's addresses from the
+// AcceptEx buffer, not from getsockname and getpeername, which can fail once the peer has
+// reset the connection (Wine still answers them then, so TestAcceptLateReset cannot tell).
+// The acceptEx seam waits for the completion and rewrites both addresses in the buffer
+// to TEST-NET-1 ones; Accept must return those.
+func TestAcceptAddrsFromBuffer(t *testing.T) {
+	l, sl := testListener(t)
+	cc, err := net.Dial("tcp", l.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cc.Close()
+	rewritten := false
+	replaceAcceptEx(t, func(ls, as syscall.Handle, buf *byte, rl, la, ra uint32, n *uint32, ov *syscall.Overlapped) error {
+		err := syscall.AcceptEx(ls, as, buf, rl, la, ra, n, ov)
+		if err != nil && err != syscall.ERROR_IO_PENDING {
+			return err
+		}
+		if ev, werr := syscall.WaitForSingleObject(ov.HEvent&^1, 10000); ev != syscall.WAIT_OBJECT_0 {
+			t.Errorf("AcceptEx did not complete within 10 s: %d, %v", ev, werr)
+			return err
+		}
+		var lrsa, rrsa *syscall.RawSockaddrAny
+		var llen, rlen int32
+		syscall.GetAcceptExSockaddrs(buf, rl, la, ra, &lrsa, &llen, &rrsa, &rlen)
+		for i, rsa := range []*syscall.RawSockaddrAny{lrsa, rrsa} {
+			if rsa == nil || rsa.Addr.Family != syscall.AF_INET {
+				t.Errorf("address %d in the AcceptEx buffer: %v, want an IPv4 one", i, rsa)
+				return err
+			}
+			(*syscall.RawSockaddrInet4)(unsafe.Pointer(rsa)).Addr = [4]byte{192, 0, 2, byte(1 + i)}
+		}
+		rewritten = true
+		return err
+	})
+	c, err := sl.Accept()
+	if err != nil {
+		t.Fatalf("Accept: %v", err)
+	}
+	defer c.Close()
+	if !rewritten {
+		t.Fatal("the acceptEx seam did not rewrite the addresses")
+	}
+	port := func(a net.Addr) string { return strconv.Itoa(a.(*net.TCPAddr).Port) }
+	if got, want := c.LocalAddr().String(), "192.0.2.1:"+port(l.Addr()); got != want {
+		t.Errorf("LocalAddr %s, want %s from the AcceptEx buffer: Accept did not take it from there", got, want)
+	}
+	if got, want := c.RemoteAddr().String(), "192.0.2.2:"+port(cc.LocalAddr()); got != want {
+		t.Errorf("RemoteAddr %s, want %s from the AcceptEx buffer: Accept did not take it from there", got, want)
+	}
 }

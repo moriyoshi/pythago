@@ -2085,7 +2085,12 @@ with `PYTHAGO_FUSION` 1/0):
   access on the host (`perf_event_paranoid` 4) to count instructions.
 - **An `Init` that fails in the startup check leaves Python initialized,** as every
   other error after initialization does (Config.Setup's, for one).
-- **A LoopThread post never converted (its loop closed) keeps its slot,** as a lease keeps
-  its request.
-- **Two idle chunks may stay held on free-threaded builds** until a collection runs: the
-  sweeper forces one only when more than `idleKeep` chunks wait.
+- (Resolved 2026-11-25: a LoopThread post never converted, its loop closed, gives its
+  slot back; asgi `postBody`/`dropPosted`, journal 2026-11-25.)
+- (Resolved 2026-11-26: idle chunks no longer stay held on free-threaded builds. The
+  sweeper gives the grace itself with a bare stop-the-world, `fusion.Pause` over
+  `_PyEval_StopTheWorld`/`_PyEval_StartTheWorld`, also under `gc.disable()`, once an
+  empty chunk has waited untouched for `collectAfter` sweeps. The cap-exhausted path
+  pauses too. Without those symbols it falls back to `Collect`; journal 2026-11-26.)
+- **`_PyEval_StopTheWorld`/`_PyEval_StartTheWorld` are private CPython API** (PyAPI_FUNC
+  in `internal/pycore_pystate.h`): add them to section 13's per-release checklist.

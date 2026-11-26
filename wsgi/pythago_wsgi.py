@@ -30,10 +30,11 @@ logger = logging.getLogger("pythago.wsgi")
 
 __all__ = ["ClientDisconnected", "FileWrapper"]
 
-# serve()'s results, which Go acts on.
-DONE = 0  # the response is complete
-FAILED = 1  # an error: Go answers 500 if nothing was sent, else drops the connection
-ABORT = 2  # the client is gone: Go drops the connection
+# serve()'s results, which Go acts on: None and the booleans, whose Go Objects are
+# shared and preset (an int result would cost Go an Object and a C call per request).
+DONE = None  # the response is complete
+FAILED = False  # an error: Go answers 500 if nothing was sent, else drops the connection
+ABORT = True  # the client is gone: Go drops the connection
 
 
 class ClientDisconnected(OSError):
@@ -159,7 +160,7 @@ def _sendfile(r: _Response, result: FileWrapper) -> bool:
     return True
 
 
-def serve(app: WSGIApplication, base: dict[str, Any], h: int, packed: bytes, body: bytes | None) -> int:
+def serve(app: WSGIApplication, base: dict[str, Any], h: int, packed: bytes, body: bytes | None) -> bool | None:
     """Runs one request; returns DONE, FAILED or ABORT. body is the request body if
     Go read it already, or None to stream it.
 
@@ -169,7 +170,7 @@ def serve(app: WSGIApplication, base: dict[str, Any], h: int, packed: bytes, bod
     return Context().run(_serve, app, base, h, packed, body)
 
 
-def _serve(app: WSGIApplication, base: dict[str, Any], h: int, packed: bytes, body: bytes | None) -> int:
+def _serve(app: WSGIApplication, base: dict[str, Any], h: int, packed: bytes, body: bytes | None) -> bool | None:
     environ = base.copy()
     it = iter(packed.decode("latin-1").split("\0"))
     environ.update(zip(it, it))
@@ -201,7 +202,7 @@ def _serve(app: WSGIApplication, base: dict[str, Any], h: int, packed: bytes, bo
                     raise TypeError("the response body must be bytes, not %s" % type(data).__name__)
             if not r.sent:
                 r.send(b"", 0)
-        outcome = DONE
+        outcome: bool | None = DONE
     except ClientDisconnected:
         outcome = ABORT
     except BaseException:

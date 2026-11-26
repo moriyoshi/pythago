@@ -118,9 +118,9 @@ func (l *socketListener) Accept() (net.Conn, error) {
 	defer l.active.Done()
 
 	for {
-		ns, err := l.acceptOne()
+		c, err := l.acceptOne()
 		if err == nil {
-			return newSocketConn(ns)
+			return c, nil
 		}
 		if err == net.ErrClosed || !resetBeforeAccept(err) {
 			return nil, err
@@ -149,27 +149,32 @@ func resetBeforeAccept(err error) bool {
 
 // acceptOne accepts one connection with AcceptEx on a new socket. On failure it closes
 // that socket and returns net.ErrClosed if Close interrupted it, else an *net.OpError.
-func (l *socketListener) acceptOne() (syscall.Handle, error) {
+//
+// The connection's addresses come from the AcceptEx buffer (GetAcceptExSockaddrs), as in
+// Go's own accept, not from getsockname and getpeername: those can fail once the peer has
+// reset the connection, and the error would reach Accept's caller as the listener's.
+func (l *socketListener) acceptOne() (net.Conn, error) {
 	ns, err := syscall.Socket(l.family, syscall.SOCK_STREAM, syscall.IPPROTO_TCP) // overlapped
 	if err != nil {
-		return 0, l.opError(err)
+		return nil, l.opError(err)
 	}
 	syscall.SetHandleInformation(ns, syscall.HANDLE_FLAG_INHERIT, 0)
 	ev, err := newEvent()
 	if err != nil {
 		procClosesk.Call(uintptr(ns))
-		return 0, l.opError(err)
+		return nil, l.opError(err)
 	}
 	defer syscall.CloseHandle(ev)
-	// On the heap, which does not move, for the life of the operation.
+	// On the heap, which does not move, for the life of the operation. Each address
+	// takes at least 16 bytes more than its sockaddr, as AcceptEx requires.
 	ov := &syscall.Overlapped{HEvent: ev | 1}
-	const addrLen = 28 + 16 // sizeof(SOCKADDR_IN6) + 16, as AcceptEx requires
-	buf := new([2 * addrLen]byte)
+	buf := new([2]syscall.RawSockaddrAny)
+	const addrLen = uint32(unsafe.Sizeof(buf[0]))
 	var n uint32
-	err = acceptEx(l.h, ns, &buf[0], 0, addrLen, addrLen, &n, ov)
+	err = acceptEx(l.h, ns, (*byte)(unsafe.Pointer(&buf[0])), 0, addrLen, addrLen, &n, ov)
 	if err != nil && err != syscall.ERROR_IO_PENDING {
 		procClosesk.Call(uintptr(ns))
-		return 0, l.opError(err)
+		return nil, l.opError(err)
 	}
 	waits := [2]syscall.Handle{ev, l.closeEv}
 	r, _, _ := procWaitForMultipleObjects.Call(2, uintptr(unsafe.Pointer(&waits[0])), 0, syscall.INFINITE)
@@ -178,22 +183,39 @@ func (l *socketListener) acceptOne() (syscall.Handle, error) {
 		syscall.WaitForSingleObject(ev, syscall.INFINITE) // cancelled, or completed meanwhile
 		procClosesk.Call(uintptr(ns))
 		runtime.KeepAlive(buf)
-		return 0, net.ErrClosed
+		return nil, net.ErrClosed
 	}
 	ok, _, errno := procGetOverlappedResult.Call(uintptr(l.h), uintptr(unsafe.Pointer(ov)), uintptr(unsafe.Pointer(&n)), 0)
-	runtime.KeepAlive(buf)
 	if ok == 0 {
 		procClosesk.Call(uintptr(ns))
-		return 0, l.opError(errno)
+		runtime.KeepAlive(buf)
+		return nil, l.opError(errno)
 	}
-	// Gives the accepted socket the listener's properties, which getpeername needs.
+	// The two addresses point into buf.
+	var lrsa, rrsa *syscall.RawSockaddrAny
+	var llen, rlen int32
+	syscall.GetAcceptExSockaddrs((*byte)(unsafe.Pointer(&buf[0])), 0, addrLen, addrLen, &lrsa, &llen, &rrsa, &rlen)
+	laddr, raddr := rawSockaddrTCP(lrsa), rawSockaddrTCP(rrsa)
+	runtime.KeepAlive(buf)
+	// Gives the accepted socket the listener's properties, which shutdown (CloseWrite)
+	// and the socket's other calls need.
 	lh := l.h
 	if err := syscall.Setsockopt(ns, syscall.SOL_SOCKET, syscall.SO_UPDATE_ACCEPT_CONTEXT,
 		(*byte)(unsafe.Pointer(&lh)), int32(unsafe.Sizeof(lh))); err != nil {
 		procClosesk.Call(uintptr(ns))
-		return 0, l.opError(err)
+		return nil, l.opError(err)
 	}
-	return ns, nil
+	return &socketConn{File: os.NewFile(uintptr(ns), "workers-conn"), laddr: laddr, raddr: raddr}, nil
+}
+
+// rawSockaddrTCP converts an address GetAcceptExSockaddrs found; it is nil if there was
+// none, which gives an empty *net.TCPAddr.
+func rawSockaddrTCP(rsa *syscall.RawSockaddrAny) net.Addr {
+	if rsa == nil {
+		return sockaddrTCP(nil)
+	}
+	sa, _ := rsa.Sockaddr()
+	return sockaddrTCP(sa)
 }
 
 func (l *socketListener) opError(err error) error {
@@ -225,19 +247,6 @@ func (l *socketListener) Addr() net.Addr { return l.addr }
 type socketConn struct {
 	*os.File
 	laddr, raddr net.Addr
-}
-
-func newSocketConn(h syscall.Handle) (net.Conn, error) {
-	syscall.SetHandleInformation(h, syscall.HANDLE_FLAG_INHERIT, 0)
-	la, err := syscall.Getsockname(h)
-	if err == nil {
-		var ra syscall.Sockaddr
-		if ra, err = syscall.Getpeername(h); err == nil {
-			return &socketConn{File: os.NewFile(uintptr(h), "workers-conn"), laddr: sockaddrTCP(la), raddr: sockaddrTCP(ra)}, nil
-		}
-	}
-	procClosesk.Call(uintptr(h))
-	return nil, err
 }
 
 func (c *socketConn) LocalAddr() net.Addr  { return c.laddr }

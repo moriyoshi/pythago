@@ -6,7 +6,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
-	"time"
 	"unsafe"
 	"weak"
 )
@@ -458,46 +457,93 @@ func TestTableShared(t *testing.T) {
 	}
 }
 
-// The sweeper releases empty chunks with no collection (GIL), and free-threaded runs one
-// for their grace once more wait than idleKeep and none ran for collectAfter ticks; not
-// for a single empty chunk.
-func TestSweeper(t *testing.T) {
-	for _, ft := range []bool{false, true} {
-		a := newTest(t, 8, ft)
-		old := Collect
-		var calls atomic.Int64
+// stubGraces sets Pause (pause) or else Collect for a test, counting the calls; Collect
+// stands for a collection with its gc callbacks. Both are restored at the end.
+func stubGraces(t *testing.T, a *allocator, pause bool) *atomic.Int64 {
+	oldPause, oldCollect := Pause, Collect
+	t.Cleanup(func() { Pause, Collect = oldPause, oldCollect })
+	calls := new(atomic.Int64)
+	Pause, Collect = nil, nil
+	if pause {
+		Pause = func() bool { calls.Add(1); return true }
+	} else {
 		Collect = func() { calls.Add(1); a.gcStart(); a.gcStop() }
-		tick := make(chan time.Time)
-		done := make(chan struct{})
-		go func() { a.sweeper(tick); close(done) }()
-		ticks := func(n int) {
-			for range n {
-				tick <- time.Time{}
+	}
+	return calls
+}
+
+// ticks runs n of the sweeper's ticks, each waiting for the grace it gave, until done
+// reports true; it returns the ticks run.
+func (a *allocator) ticks(n int, done func() bool) int {
+	i := 0
+	for ; i < n && !done(); i++ {
+		if d := a.tick(); d != nil {
+			<-d
+		}
+	}
+	return i
+}
+
+// The sweeper releases empty chunks with no grace with the GIL. Free-threaded it gives
+// their grace itself once one has been empty and untouched for demoteSweeps ticks and no
+// grace came for collectAfter, however few wait: one chunk (under idleKeep) or five. A
+// pause where there is one, else a collection. Nothing else gives a grace here, as with
+// gc disabled.
+func TestSweeper(t *testing.T) {
+	bound := demoteSweeps + collectAfter + demoteSweeps + idleSweeps + 4
+	for _, c := range []struct {
+		ft, pause bool
+		sizes     []int
+	}{
+		{false, true, []int{100}}, {true, true, []int{100}}, {true, false, []int{100}},
+		{false, true, []int{100, 1000, 5000, 20000, 60000}}, {true, true, []int{100, 1000, 5000, 20000, 60000}},
+	} {
+		a := newTest(t, 8, c.ft)
+		calls := stubGraces(t, a, c.pause)
+		var ids []int
+		for _, n := range c.sizes {
+			b := a.new(n)
+			ids = append(ids, int(b.id))
+			a.hookFree(adopt(t, b))
+		}
+		held := func() (n int) {
+			for _, id := range ids {
+				if a.chunks[id].mem != nil {
+					n++
+				}
 			}
+			return n
 		}
-		// One empty, stamped chunk: kept, and no collection for it.
+		n := a.ticks(bound, func() bool { return held() == 0 })
+		if h := held(); h != 0 {
+			t.Errorf("ft %v, pause %v: %d of %d empty chunks still held after %d ticks (graces given %d, pauses %d)",
+				c.ft, c.pause, h, len(ids), n, calls.Load(), a.pauses.Load())
+		}
+		if c.ft != (calls.Load() > 0) {
+			t.Errorf("ft %v, pause %v: %d graces given", c.ft, c.pause, calls.Load())
+		}
+		if c.ft && c.pause && a.pauses.Load() != calls.Load() {
+			t.Errorf("ft: %d pauses, %d published", calls.Load(), a.pauses.Load())
+		}
+	}
+}
+
+// A chunk Python keeps freeing into, empty at every sweep, gets no grace from the
+// sweeper (one would not outlast its next free); once left alone, it gets one.
+func TestSweeperTouched(t *testing.T) {
+	a := newTest(t, 8, true)
+	calls := stubGraces(t, a, true)
+	for range 3 * collectAfter {
 		a.hookFree(adopt(t, a.new(100)))
-		ticks(collectAfter + demoteSweeps + 2)
-		time.Sleep(10 * time.Millisecond)
-		if ft && calls.Load() != 0 {
-			t.Errorf("ft: a collection ran for a single empty chunk")
+		if d := a.tick(); d != nil {
+			<-d
 		}
-		// Four more classes' chunks, emptied by Python.
-		for _, n := range []int{1000, 5000, 20000, 60000} {
-			a.hookFree(adopt(t, a.new(n)))
-		}
-		for i := 0; i < 2*collectAfter+idleSweeps+4 && a.releases.Load() < 3; i++ {
-			ticks(1)
-			time.Sleep(time.Millisecond) // a collection runs on its own goroutine
-		}
-		close(tick)
-		<-done
-		Collect = old
-		if a.releases.Load() < 3 {
-			t.Errorf("ft %v: %d chunks released, want at least 3", ft, a.releases.Load())
-		}
-		if ft != (calls.Load() > 0) {
-			t.Errorf("ft %v: %d collections run", ft, calls.Load())
-		}
+	}
+	if calls.Load() != 0 {
+		t.Errorf("%d graces given for a chunk freed into at every tick", calls.Load())
+	}
+	n := a.ticks(demoteSweeps+collectAfter+2, func() bool { return calls.Load() > 0 })
+	if calls.Load() == 0 {
+		t.Errorf("no grace for a chunk left empty and untouched for %d ticks", n)
 	}
 }
