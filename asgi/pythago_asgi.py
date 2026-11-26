@@ -183,7 +183,8 @@ class _Worker:
                 req.on_disconnect(msg[2], msg[3])  # type: ignore[call-arg]  # a WebSocket's
 
     def on_request(self, msg: tuple[Any, ...]) -> None:
-        self.start_request(*msg[1:])
+        # A fused body's lease follows the values (asgi.go postBody).
+        self.start_request(*msg[1:14])
 
     def start_request(self, h: int, method: str, version: str, scheme: str, raw_path: bytes,
                       path: str, query: bytes, headers: bytes, client: tuple[str, int] | None,

@@ -245,6 +245,7 @@ func config() py.Config {
 		"heldbody.py":   {Data: []byte(heldbody)},
 		"uploadecho.py": {Data: []byte(uploadecho)},
 		"fusedecho.py":  {Data: []byte(fusedecho)},
+		"dropapp.py":    {Data: []byte(dropapp)},
 		"sharedapp.py":  {Data: []byte(sharedapp)},
 		"recycleapp.py": {Data: []byte(recycleapp)},
 		"wheelsapp.py":  {Data: []byte(wheelsapp)},

@@ -84,3 +84,39 @@ func Queued(s *Server) int {
 	}
 	return n
 }
+
+// PostedBodies is how many body posts s's workers track: posted to a loop thread and not
+// converted yet (postBody).
+func PostedBodies(s *Server) int {
+	n := 0
+	for _, w := range s.workers {
+		w.postMu.Lock()
+		for l := w.posted; l != nil; l = l.next {
+			n++
+		}
+		w.postMu.Unlock()
+	}
+	return n
+}
+
+// ServingRequest returns, for the one request s has registered, a function that reports
+// whether its lifetime still goes on: whether anything holds a reference to it.
+func ServingRequest(s *Server) (held func() bool, ok bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.reqs) != 1 {
+		return nil, false
+	}
+	for _, q := range s.reqs {
+		sc := q.sc
+		id := sc.ID()
+		held = func() bool {
+			if !sc.TryRetain(id) {
+				return false
+			}
+			sc.Release()
+			return true
+		}
+	}
+	return held, true
+}
