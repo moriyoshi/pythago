@@ -190,12 +190,21 @@ func setDropGate(t *testing.T, fn func()) {
 }
 
 // gatedBody is a request body that reads head first, then reports that ServeHTTP reads
-// on (started), and then reads what the test writes to its pipe.
+// on (started), and then reads what the test writes to its pipe, reporting when it has
+// read want bytes of it, or its end (drained): ServeHTTP posts the chunk next.
 type gatedBody struct {
 	head    []byte
 	started chan struct{}
 	once    sync.Once
 	r       *io.PipeReader
+
+	want, got int
+	drained   chan struct{}
+	dOnce     sync.Once
+}
+
+func newGatedBody(head []byte, r *io.PipeReader, want int) *gatedBody {
+	return &gatedBody{head: head, started: make(chan struct{}), r: r, want: want, drained: make(chan struct{})}
 }
 
 func (b *gatedBody) Read(p []byte) (int, error) {
@@ -205,7 +214,11 @@ func (b *gatedBody) Read(p []byte) (int, error) {
 		return n, nil
 	}
 	b.once.Do(func() { close(b.started) })
-	return b.r.Read(p)
+	n, err := b.r.Read(p)
+	if b.got += n; b.got >= b.want || err != nil {
+		b.dOnce.Do(func() { close(b.drained) })
+	}
+	return n, err
 }
 
 func (b *gatedBody) Close() error { return b.r.Close() }
@@ -213,8 +226,8 @@ func (b *gatedBody) Close() error { return b.r.Close() }
 // A request's first body chunk that reaches its loop thread's queue too late is never
 // converted: the loop closes without polling it again and drops it, or it is posted
 // after the loop closed. Its fused slot (the fusion on) or the reference its lease holds
-// on the request (the fusion off) must be released all the same, when the worker
-// detaches or at once. The request is held in ServeHTTP, reading its body, while the
+// on the request (the fusion off) must be released all the same, by aio's Drop
+// (aio.Dropper): at close_loop, or at once. The request is held in ServeHTTP, reading its body, while the
 // server closes; its body is let through as the loop thread is in loop.close() (gate),
 // or once Close has returned.
 func TestDroppedBodyPost(t *testing.T) {
@@ -242,7 +255,7 @@ func testDroppedBodyPost(t *testing.T, after bool) {
 		r.URL, _ = url.Parse("http://127.0.0.1:8000/upload")
 		return r
 	}
-	// Served as usual first: the fused body's lease follows its values.
+	// Served as usual first.
 	w := &countWriter{h: http.Header{}}
 	s.ServeHTTP(w, post(io.NopCloser(bytes.NewReader(payload))))
 	if w.status != 200 || string(w.body) != "100" {
@@ -255,7 +268,7 @@ func testDroppedBodyPost(t *testing.T, after bool) {
 		defer setDropGate(t, nil)
 	}
 	pr, pw := io.Pipe()
-	body := &gatedBody{started: make(chan struct{}), r: pr}
+	body := newGatedBody(nil, pr, len(payload))
 	r := post(body)
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
@@ -294,13 +307,11 @@ func testDroppedBodyPost(t *testing.T, after bool) {
 	pw.Close()
 	if !after {
 		// Let the post reach the loop's queue, then let the loop close and drop it.
-		deadline := time.Now().Add(wait)
-		for asgi.PostedBodies(s) == 0 && time.Now().Before(deadline) {
-			time.Sleep(time.Millisecond)
-		}
-		if asgi.PostedBodies(s) == 0 {
+		select {
+		case <-body.drained:
+		case <-time.After(wait):
 			close(proceed)
-			t.Fatal("the body was never posted")
+			t.Fatal("ServeHTTP never read the body to its end")
 		}
 		time.Sleep(20 * time.Millisecond)
 		close(proceed)
@@ -313,9 +324,6 @@ func testDroppedBodyPost(t *testing.T, after bool) {
 	case <-served:
 	case <-time.After(wait):
 		t.Fatal("ServeHTTP did not return once its client was gone")
-	}
-	if n := asgi.PostedBodies(s); n != 0 {
-		t.Errorf("%d body posts still tracked after the worker detached", n)
 	}
 	deadline := time.Now().Add(2 * time.Second)
 	for liveSlots() != live && time.Now().Before(deadline) {
@@ -331,8 +339,8 @@ func testDroppedBodyPost(t *testing.T, after bool) {
 
 // A receive() chunk (a body longer than BodyChunk, inline) posted to the loop thread too
 // late is dropped as the first chunk is (TestDroppedBodyPost): its fused slot (a "b" post
-// of a *fusion.Bytes and its request-less lease) or its receive buffer's lease
-// (readPosted) must be released all the same. A BodyChunk above fusion.MaxCap makes the
+// of a *fusion.Bytes) or its receive buffer's lease (readPosted) must be released all the
+// same. A BodyChunk above fusion.MaxCap makes the
 // chunk a lease with the fusion on too. The request is held in ServeHTTP reading its
 // second chunk, which the application waits for, while the server closes.
 func TestDroppedReceivePost(t *testing.T) {
@@ -380,7 +388,7 @@ func testDroppedReceivePost(t *testing.T, chunk int, fused, after bool) {
 		defer setDropGate(t, nil)
 	}
 	pr, pw := io.Pipe()
-	body := &gatedBody{head: payload[:chunk], started: make(chan struct{}), r: pr}
+	body := newGatedBody(payload[:chunk], pr, len(payload)-chunk)
 	r := post(body)
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
@@ -418,20 +426,18 @@ func testDroppedReceivePost(t *testing.T, chunk int, fused, after bool) {
 	}
 	pw.Close()
 	if !after {
-		deadline := time.Now().Add(wait)
-		for asgi.PostedBodies(s) == 0 && time.Now().Before(deadline) {
-			time.Sleep(time.Millisecond)
-		}
-		if asgi.PostedBodies(s) == 0 {
+		select {
+		case <-body.drained:
+		case <-time.After(wait):
 			close(proceed)
-			t.Fatal("the second chunk was never posted")
+			t.Fatal("ServeHTTP never read the second chunk to its end")
 		}
+		time.Sleep(20 * time.Millisecond) // the post reaches the loop's queue
 		// The post is the kind meant: a fused chunk's slot is live while it waits.
 		if got := liveSlots() > live; got != fused {
 			close(proceed)
 			t.Fatalf("a fused slot live while the post waits: %v, want %v", got, fused)
 		}
-		time.Sleep(20 * time.Millisecond)
 		close(proceed)
 		if err := <-closed; err != nil {
 			t.Fatal(err)
@@ -442,9 +448,6 @@ func testDroppedReceivePost(t *testing.T, chunk int, fused, after bool) {
 	case <-served:
 	case <-time.After(wait):
 		t.Fatal("ServeHTTP did not return once its client was gone")
-	}
-	if n := asgi.PostedBodies(s); n != 0 {
-		t.Errorf("%d body posts still tracked after the worker detached", n)
 	}
 	deadline := time.Now().Add(2 * time.Second)
 	for liveSlots() != live && time.Now().Before(deadline) {

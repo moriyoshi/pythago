@@ -547,3 +547,36 @@ func TestSweeperTouched(t *testing.T) {
 		t.Errorf("no grace for a chunk left empty and untouched for %d ticks", n)
 	}
 }
+
+// Drop (aio.Dropper) gives back the slot of a body never converted, once: a second Drop,
+// or a Drop after the conversion's Claim (an aio poll whose conversion failed after it
+// reached the body), leaves the slot alone, and a body dropped is never converted.
+func TestDrop(t *testing.T) {
+	a := newTest(t, 2, true)
+	live := func(b *Bytes) int64 { return a.cells[b.id].live.Load() }
+
+	b := a.new(1000)
+	before := live(b)
+	b.Drop()
+	if got := live(b); got != before-1 {
+		t.Fatalf("live slots %d after a Drop, want %d: the slot was not given back", got, before-1)
+	}
+	b.Drop()
+	if got := live(b); got != before-1 {
+		t.Fatalf("live slots %d after a second Drop, want %d: the slot was given back twice", got, before-1)
+	}
+	if _, _, ok := b.Claim(); ok {
+		t.Error("a dropped body was claimed for a conversion")
+	}
+
+	c := a.new(1000)
+	before = live(c)
+	p := adopt(t, c)
+	c.Drop() // after the conversion reached it
+	if got := live(c); got != before {
+		t.Fatalf("live slots %d after a Drop of a converted body, want %d: the adopted slot was given back", got, before)
+	}
+	if !a.hookFree(p) || live(c) != before-1 {
+		t.Fatalf("Python's free of the converted body: live slots %d, want %d", live(c), before-1)
+	}
+}

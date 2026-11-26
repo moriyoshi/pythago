@@ -2086,7 +2086,7 @@ with `PYTHAGO_FUSION` 1/0):
 - **An `Init` that fails in the startup check leaves Python initialized,** as every
   other error after initialization does (Config.Setup's, for one).
 - (Resolved 2026-11-25: a LoopThread post never converted, its loop closed, gives its
-  slot back; asgi `postBody`/`dropPosted`, journal 2026-11-25.)
+  slot back; journal 2026-11-25. Since 2026-11-26 aio drops it, `aio.Dropper`.)
 - (Resolved 2026-11-26: idle chunks no longer stay held on free-threaded builds. The
   sweeper gives the grace itself with a bare stop-the-world, `fusion.Pause` over
   `_PyEval_StopTheWorld`/`_PyEval_StartTheWorld`, also under `gc.disable()`, once an

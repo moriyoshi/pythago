@@ -142,68 +142,6 @@ type worker struct {
 	spare []*request                // pending's other array, swapped in by Serve
 	args  []any                     // a batch's serve_inline arguments
 	addrs map[addrKey][2]*py.Object // server addresses' host and port objects (serverAddr)
-
-	// Body posts in flight to the loop thread (postBody), each unlinked by its
-	// conversion (bodyLease.ReleaseLease). The loop drops what it has not converted when
-	// it closes, and never converts what is posted after: once it has (detach), the
-	// posts left are released (dropPosted), and later ones at once.
-	postMu sync.Mutex
-	posted *bodyLease // a doubly linked list
-	closed bool       // the loop has closed
-}
-
-// postBody posts v to the loop thread, carrying body, a value whose conversion releases
-// it (*bodyLease): it is tracked until then, and released if the loop closes first.
-func (w *worker) postBody(v py.Tuple, body any) {
-	l, ok := body.(*bodyLease)
-	if !ok {
-		w.loop.Post(w.token, v)
-		return
-	}
-	w.postMu.Lock()
-	if w.closed { // never converted
-		w.postMu.Unlock()
-		l.drop()
-		return
-	}
-	l.w, l.prev, l.next = w, nil, w.posted
-	if w.posted != nil {
-		w.posted.prev = l
-	}
-	w.posted = l
-	w.postMu.Unlock()
-	w.loop.Post(w.token, v) // the loop may have closed meanwhile: dropPosted releases l
-}
-
-// unpost unlinks l, which the loop thread has converted.
-func (w *worker) unpost(l *bodyLease) {
-	w.postMu.Lock()
-	if l.prev != nil {
-		l.prev.next = l.next
-	} else {
-		w.posted = l.next
-	}
-	if l.next != nil {
-		l.next.prev = l.prev
-	}
-	l.prev, l.next = nil, nil
-	w.postMu.Unlock()
-}
-
-// dropPosted releases the posts the loop never converted. The loop has closed, on this
-// thread (detach): nothing converts them any more.
-func (w *worker) dropPosted() {
-	w.postMu.Lock()
-	w.closed = true
-	l := w.posted
-	w.posted = nil
-	w.postMu.Unlock()
-	for l != nil {
-		next := l.next
-		l.prev, l.next = nil, nil
-		l.drop()
-		l = next
-	}
 }
 
 // release closes c (it needs a thread state) on the worker's Python thread: the loop
@@ -814,10 +752,6 @@ type request struct {
 	subprotocols []string      // WebSocket: the client's offers
 	credit       chan struct{} // WebSocket: messages the reader may pass on
 
-	// The leases of its posted body chunks (bodyLease): the first chunk's, and the
-	// current receive() chunk's, free again once the loop thread converted them.
-	firstLease, recvLease bodyLease
-
 	// Kept across recycling, so that a typical request allocates none of them:
 	in        inlineArgs // inline: serve_inline's values (its bytes are from mem)
 	qbuf      [2]action  // queue's first array
@@ -848,69 +782,71 @@ const recvIdleMax = 16
 // the request, which the conversion releases once it has copied the bytes
 // (lease.Bytes), so that the request is not recycled, and its memory reused, before.
 //
-// A fused body's post carries one too, with no request and no bytes (an empty bytes
-// object, which Python ignores): its conversion tells that the body was converted.
+// A post the loop never delivers (it closed first, or the poll's conversion failed) is
+// released by aio (Drop, aio.Dropper): the request's reference, and the receive buffer.
+// A fused body (*fusion.Bytes) is an aio.Dropper of its own, whose Drop gives its slot
+// back.
 //
-// The worker tracks the leases it posted (postBody) until their conversion. A post the
-// loop never converts (it closed first) is released when the worker detaches
-// (dropPosted): the request's reference, and the fused body's slot, which would
-// otherwise stay live in its chunk for good.
+// A lease is new with each post, allocated with the post's values (requestPost,
+// chunkPost): aio may call Drop after the conversion's ReleaseLease (a conversion that
+// failed after it reached the lease), which a lease reused for a later post could not
+// tell from a Drop for that post.
 type bodyLease struct {
-	q    *request // nil: a fused body's
+	q    *request
 	b    []byte
-	recv bool          // the receive buffer: free it on release
-	fb   *fusion.Bytes // the fused body posted with it
-
-	w          *worker // the worker it was posted to (postBody), or nil
-	prev, next *bodyLease
+	recv bool        // the receive buffer: free it on release
+	done atomic.Bool // released, by the conversion (ReleaseLease) or by aio (Drop)
 }
 
 func (l *bodyLease) LeasedBytes() []byte { return l.b }
 
-func (l *bodyLease) ReleaseLease() {
-	if l.w != nil { // first: after the release below, a lease of q's may be lent again
-		l.w.unpost(l)
-	}
-	l.release()
-}
+// ReleaseLease is the conversion's: it has copied the bytes.
+func (l *bodyLease) ReleaseLease() { l.release() }
 
-// release releases the request's reference, if it holds one.
+// Drop is aio's: the post is never delivered.
+func (l *bodyLease) Drop() { l.release() }
+
+// release releases the request's reference, the first time only: ReleaseLease and Drop
+// may both come (aio.Dropper).
 func (l *bodyLease) release() {
-	q, recv := l.q, l.recv
-	if q == nil {
+	if !l.done.CompareAndSwap(false, true) {
 		return
 	}
-	if recv { // after this, the next chunk may take the buffer and this lease
-		q.mem.recvBusy.Store(false)
+	if l.recv { // after this, the next chunk may take the buffer
+		l.q.mem.recvBusy.Store(false)
 	}
-	q.sc.Release()
+	l.q.sc.Release()
 }
 
-// drop releases a lease whose post is never converted: its fused body's slot (no slot
-// was adopted) and its request.
-func (l *bodyLease) drop() {
-	l.fb.Release()
-	l.release()
+// requestPost is a request's post to its loop thread ("r", scope): its values, with
+// room for the body's, and its body's lease (lend), in one allocation.
+type requestPost struct {
+	vals  [14]any
+	lease bodyLease
 }
 
-// fusedLease is the lease a post of fb carries (bodyLease).
-func fusedLease(fb *fusion.Bytes) *bodyLease { return &bodyLease{fb: fb} }
+// chunkPost is a receive() chunk's post ("b"): its values and its lease (readPosted), in
+// one allocation.
+type chunkPost struct {
+	vals  [4]any
+	lease bodyLease
+}
 
 // lend returns b as a value to post that holds a reference to q until the loop thread
-// has converted it. lease is q's lease for it (first or recv), free: its last post was
-// converted.
+// has converted it, or aio dropped it: lease, new with the post (bodyLease), and zero.
 func (q *request) lend(lease *bodyLease, b []byte, recv bool) any {
 	if len(b) == 0 {
 		return constants.empty
 	}
 	q.sc.Retain()
-	*lease = bodyLease{q: q, b: b, recv: recv}
+	lease.q, lease.b, lease.recv = q, b, recv
 	return lease
 }
 
-// readPosted reads a receive() chunk for posting: into the receive buffer, lent until
-// the loop thread has converted it, or into memory of its own if the buffer is busy.
-func (q *request) readPosted(body io.Reader, size int) (any, bool, error) {
+// readPosted reads a receive() chunk for posting: into the receive buffer, lent with
+// lease (lend) until the loop thread has converted it, or into memory of its own if the
+// buffer is busy.
+func (q *request) readPosted(lease *bodyLease, body io.Reader, size int) (any, bool, error) {
 	m := q.mem
 	if !m.recvBusy.CompareAndSwap(false, true) {
 		data, more, err := readChunk(body, size)
@@ -929,7 +865,7 @@ func (q *request) readPosted(body io.Reader, size int) (any, bool, error) {
 		m.recvBusy.Store(false)
 		return constants.empty, more, nil
 	}
-	return q.lend(&q.recvLease, data, true), more, nil
+	return q.lend(lease, data, true), more, nil
 }
 
 // requests are the scopes of HTTP requests. Recycling keeps the kick channel (drained),
@@ -1046,7 +982,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	defer s.finish(q)
 
 	if ws {
-		sc := scope(r, hlen)
+		sc := scope(make(py.Tuple, 0, 12), r, hlen)
 		q.subprotocols = subprotocols(r)
 		q.credit = make(chan struct{}, wsCredits)
 		for range wsCredits {
@@ -1094,17 +1030,16 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		q.in.fused = fused // released after serve_inline unless converted
 		wk.submit(q)
 	} else {
-		sc := scope(r, hlen)
+		p := new(requestPost)
+		sc := scope(p.vals[:0], r, hlen)
 		sc[1] = q.h
-		// A fused body's slot is not the request's memory: its lease, last (Python takes
-		// the 13 values before it), holds no request.
-		if fused != nil {
-			l := fusedLease(fused)
-			wk.postBody(append(sc, fused, more, q.offered, l), l)
-		} else {
-			b := q.lend(&q.firstLease, body, false)
-			wk.postBody(append(sc, b, more, q.offered), b)
+		// A fused body's slot is not the request's memory: it needs no lease. Either is
+		// released by aio if the loop never delivers the post (aio.Dropper).
+		var b any = fused
+		if fused == nil {
+			b = q.lend(&p.lease, body, false)
 		}
+		wk.loop.Post(wk.token, append(sc, b, more, q.offered))
 	}
 
 	// Request trailers (r.Trailer) are never passed on: ASGI has no place for them, and
@@ -1213,22 +1148,23 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 					if left >= 0 {
 						left -= int64(len(data))
 					}
-					if fb != nil {
-						l := fusedLease(fb)
-						wk.postBody(py.Tuple{"b", q.h, fb, more, l}, l)
+					if fb != nil { // released by aio if never delivered (aio.Dropper)
+						wk.loop.Post(wk.token, py.Tuple{"b", q.h, fb, more})
 					} else {
 						wk.loop.Post(wk.token, py.Tuple{"b", q.h, data, more})
 					}
 					break
 				}
 				left = -1 // read past this point unaccounted: no longer tracked
-				data, more, err := q.readPosted(r.Body, s.opts.BodyChunk)
+				p := new(chunkPost)
+				data, more, err := q.readPosted(&p.lease, r.Body, s.opts.BodyChunk)
 				if err != nil {
 					wk.loop.Post(wk.token, py.Tuple{"x", q.h})
 					releaseRest(wk, acts[i+1:])
 					return
 				}
-				wk.postBody(py.Tuple{"b", q.h, data, more}, data)
+				p.vals = [4]any{"b", q.h, data, more}
+				wk.loop.Post(wk.token, py.Tuple(p.vals[:]))
 			case actAbort:
 				releaseRest(wk, acts[i+1:])
 				panic(http.ErrAbortHandler)
@@ -1366,14 +1302,13 @@ func readChunkInto(buf []byte, body io.Reader, size int) ([]byte, bool, error) {
 // scope is what the worker builds the ASGI scope from when ServeHTTP posts a request to
 // its loop thread (Options.LoopThread, WebSockets):
 // ("r", h, method, http_version, scheme, raw_path, path, query_string, packed headers,
-// client, server); ServeHTTP sets h and appends body, more_body and whether trailers are
-// offered (and, for a fused body, its lease, which Python ignores). hlen is
-// headerSize(r).
-func scope(r *http.Request, hlen int) py.Tuple {
+// client, server), appended to dst; ServeHTTP sets h and appends body, more_body and
+// whether trailers are offered. hlen is headerSize(r).
+func scope(dst py.Tuple, r *http.Request, hlen int) py.Tuple {
 	version, scheme := protocol(r)
-	return py.Tuple{"r", int64(0), constant(r.Method), constant(version), constant(scheme),
+	return append(dst, "r", int64(0), constant(r.Method), constant(version), constant(scheme),
 		[]byte(r.URL.EscapedPath()), validPath(r.URL.Path), []byte(r.URL.RawQuery),
-		packHeaders(make([]byte, 0, hlen), r), addr(r.RemoteAddr), localAddr(r)}
+		packHeaders(make([]byte, 0, hlen), r), addr(r.RemoteAddr), localAddr(r))
 }
 
 // protocol returns the scope's http_version and scheme.
@@ -1644,9 +1579,7 @@ func module() map[string]any {
 		"detach": py.Func(func(a []*py.Object, _ py.Kwargs) (any, error) {
 			if s := srvOf(a[0]); s != nil {
 				i, _ := a[1].Int64()
-				w := s.workers[i] // its loop has closed
-				w.dropPosted()
-				w.closeDone()
+				s.workers[i].closeDone() // its loop has closed
 				s.detach <- int(i)
 			}
 			return nil, nil

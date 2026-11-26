@@ -406,8 +406,8 @@ func (l *aioLoop) post(c completion) {
 }
 
 // discard releases what a completion the loop thread never polls holds: its read buffer,
-// a channel operation's leased value, and a dialed or accepted connection, which nothing
-// else knows of and which is closed. A value from Loop.Post is its poster's (Post).
+// a channel operation's leased value, a dialed or accepted connection, which nothing
+// else knows of and which is closed, and the Droppers of a value from Loop.Post.
 func discard(c completion) {
 	if c.pool != nil {
 		readBufs.Put(c.pool)
@@ -418,6 +418,8 @@ func discard(c completion) {
 	case evGo:
 		if r, ok := c.val.(channelResult); ok {
 			discardChannelValue(r.value)
+		} else {
+			drop(c.val)
 		}
 	}
 }
@@ -462,6 +464,72 @@ func closeAttached(objs []interface{ Close() }) {
 		}
 		return nil
 	})
+}
+
+// poll returns the completions queued for the loop thread, converted for Python, waiting
+// up to timeout (goaio poll; GoEventLoop's select). A conversion that fails raises, by a
+// panic, once the Droppers of the posted values it took are dropped.
+func (l *aioLoop) poll(timeout time.Duration) *py.Object {
+	for _, e := range l.handed {
+		kick(e.w.rearm[e.dir]) // their callbacks ran: re-check their level
+	}
+	l.handed = l.handed[:0]
+	evs := l.wait(timeout)
+	l.closeDone(false)
+	out := make([]any, 0, len(evs))
+	var pools []*[]byte
+	var helds []chan struct{}
+	for _, c := range evs {
+		var x, y any
+		switch c.kind {
+		case evReady:
+			e := c.val.(selEvent)
+			if e.w.closed.Load() { // unregistered (on this thread) since it was posted
+				continue
+			}
+			l.handed = append(l.handed, e)
+			x, y = e.w.fd, 1<<e.dir
+		case evData:
+			x, y = 0, c.data // copied into a new bytes object
+			pools = append(pools, c.pool)
+			helds = append(helds, c.held)
+		case evError:
+			x, y = c.n, c.msg
+		case evGo:
+			x = c.val
+			if r, ok := c.val.(channelResult); ok {
+				x = r.python()
+				if o, ok := x.(*py.Object); ok {
+					defer o.Close()
+				}
+			}
+		case evResolved:
+			x = c.addrs
+		default:
+			x = c.n
+		}
+		out = append(out, py.Tuple{c.token, c.kind, x, y})
+	}
+	res, err := py.From(out)
+	for _, p := range pools {
+		readBufs.Put(p)
+	}
+	for _, h := range helds { // copied out: those readers may read again
+		<-h
+	}
+	if err != nil {
+		// Nothing this poll took reaches its callback: drop the Droppers of every posted
+		// value, including those the conversion reached before it failed (Dropper).
+		for _, c := range evs {
+			if c.kind == evGo {
+				if _, ok := c.val.(channelResult); !ok {
+					drop(c.val)
+				}
+			}
+		}
+		panic(err)
+	}
+	return res
 }
 
 // readReq is a BufferedProtocol read: the protocol's buffer, exported, and its memory.
@@ -715,60 +783,7 @@ func module() map[string]any {
 		}
 		return nil
 	})
-	def("poll", func(a []*py.Object) any {
-		l := loopOf(a[0])
-		for _, e := range l.handed {
-			kick(e.w.rearm[e.dir]) // their callbacks ran: re-check their level
-		}
-		l.handed = l.handed[:0]
-		evs := l.wait(timeoutArg(a[1]))
-		l.closeDone(false)
-		out := make([]any, 0, len(evs))
-		var pools []*[]byte
-		var helds []chan struct{}
-		for _, c := range evs {
-			var x, y any
-			switch c.kind {
-			case evReady:
-				e := c.val.(selEvent)
-				if e.w.closed.Load() { // unregistered (on this thread) since it was posted
-					continue
-				}
-				l.handed = append(l.handed, e)
-				x, y = e.w.fd, 1<<e.dir
-			case evData:
-				x, y = 0, c.data // copied into a new bytes object
-				pools = append(pools, c.pool)
-				helds = append(helds, c.held)
-			case evError:
-				x, y = c.n, c.msg
-			case evGo:
-				x = c.val
-				if r, ok := c.val.(channelResult); ok {
-					x = r.python()
-					if o, ok := x.(*py.Object); ok {
-						defer o.Close()
-					}
-				}
-			case evResolved:
-				x = c.addrs
-			default:
-				x = c.n
-			}
-			out = append(out, py.Tuple{c.token, c.kind, x, y})
-		}
-		res, err := py.From(out)
-		for _, p := range pools {
-			readBufs.Put(p)
-		}
-		for _, h := range helds { // copied out: those readers may read again
-			<-h
-		}
-		if err != nil {
-			panic(err)
-		}
-		return res
-	})
+	def("poll", func(a []*py.Object) any { return loopOf(a[0]).poll(timeoutArg(a[1])) })
 	def("dial", func(a []*py.Object) any {
 		l, token, host, port := loopOf(a[0]), intArg(a, 1), strArg(a, 2), intArg(a, 3)
 		go func() {
@@ -1004,13 +1019,14 @@ func LookupLoop(id int64) *Loop {
 // Post delivers v, converted with py.From on the loop thread, to the callback the loop
 // registered for token: handler(goaio.EV_GO, v, None). Goroutines may call it at any time.
 //
-// The loop never releases v. A value it does not convert is dropped unconverted: one
-// still queued when the loop closes (close_loop, after its thread's last poll), or one
-// posted after that, which Post neither queues nor blocks on. So whatever v holds that
-// the garbage collector does not reclaim stays the poster's to release until the
-// conversion: a lease.Bytes's lease (the conversion calls its ReleaseLease, which is how
-// the poster learns that it took place), a *fusion.Bytes's slot. The *py.Object values in
-// v are converted to new references, so they stay the poster's too.
+// A value the loop never delivers is dropped: one still queued when the loop closes
+// (close_loop, after its thread's last poll), one posted after that, which Post neither
+// queues nor blocks on (it drops v before it returns), and the values of a poll whose
+// conversion fails. aio then calls Drop, exactly once, on each Dropper in v (Dropper says
+// where it looks, and what a failed conversion means for one). A value converted is the
+// conversion's: a lease.Bytes's ReleaseLease, a *fusion.Bytes's slot adopted. Whatever
+// else v holds that the garbage collector does not reclaim stays the poster's, and so do
+// the *py.Object values in v, which are converted to new references.
 func (l *Loop) Post(token int64, v any) {
 	l.l.post(completion{token: token, kind: evGo, val: v})
 }

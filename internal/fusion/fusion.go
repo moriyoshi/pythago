@@ -809,6 +809,11 @@ func (b *Bytes) Release() {
 	}
 }
 
+// Drop is Release, for an aio loop that never delivers the value b was posted in
+// (aio.Dropper): it gives the slot back unless b was converted (Claim) or released
+// already, which the atomic state used decides.
+func (b *Bytes) Drop() { b.Release() }
+
 // Claim is the conversion's: it marks b converted and returns the slot's address (where
 // the bytes header goes) and the body's length; false if b was converted or released
 // already. The caller adopts the slot, or gives it back with Abandon.

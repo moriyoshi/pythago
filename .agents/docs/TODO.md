@@ -189,8 +189,8 @@ Added by good-sleep on 2026-11-17 (journal Work summary, 2026-11-14 to 11-17):
     `TestSweeperTouched`). Unverified: that the two symbols resolve on Windows and darwin
     (else `Collect`, and gc-disabled chunks stay held there).
   - [x] **A LoopThread post never converted (the loop closed) keeps its slot,** as a lease
-    keeps its request: fixed 2026-11-25 (asgi's worker tracks body posts, `postBody`,
-    and releases the unconverted ones at detach, `dropPosted`; `TestDroppedBodyPost`).
+    keeps its request: fixed 2026-11-25 (`TestDroppedBodyPost`); since 2026-11-26 the
+    lease and the fused body are `aio.Dropper`s that aio drops.
   - [ ] **Follow-ups of the dropped-post fix (2026-11-25):** (cost measured 2026-11-26:
     LoopThread 0.987-0.994 of the previous tree, but paths the fix does not touch read
     0.993-0.997 in the same runs, so at most about 0.5 points are the fix's; journal
@@ -202,13 +202,15 @@ Added by good-sleep on 2026-11-17 (journal Work summary, 2026-11-14 to 11-17):
     closed before `loop.close()` keeps its socket and goroutines; the inline
     `worker.serve` reference is not closed at detach; `closeAttached` attaches to the main
     interpreter (wrong for a loop in a subinterpreter, which nothing runs today).
-  - [ ] **Who releases a value `Loop.Post` never converts (user question 2026-11-26):**
-    today the poster does (`Loop.Post`'s doc), which works for asgi only because its own
-    Python calls `detach` after `close_loop`; aio's `Loop` has no closed signal, so any
-    other poster cannot learn of a drop. Candidate: an interface aio calls exactly once
-    for a value never converted (conversion and drop are both decided under `batch.mu`),
-    which would let asgi drop `postMu`, its list and `fusedLease`. Use cases and the
-    trade-off: journal 2026-11-26, "Who releases".
+  - [x] **Who releases a value `Loop.Post` never converts (user question 2026-11-26):**
+    done 2026-11-26, `aio.Dropper` (aio/drop.go): aio calls `Drop` once on each Dropper
+    of a value never delivered; asgi's tracking list is gone. Journal 2026-11-26, "aio
+    drops what it never delivers".
+  - [ ] **`aio.Dropper` follow-ups (2026-11-26):** a failed poll's conversion drops
+    every Dropper of the batch, because py does not report how far `From` got, which is
+    why a Dropper must be new with each post (exact drops would need py to report it);
+    a failed poll also loses that batch's `evConnected`/`evAccepted` completions, whose
+    connections are never aborted.
   - [x] **`py.Main` honors `-X tracemalloc[=N]` (2026-11-20).** It sets
     `config->tracemalloc` back to -1 after the command line, so CPython reads the option.
     `PYTHONTRACEMALLOC` stays ignored, as in `python -I`. Tests:

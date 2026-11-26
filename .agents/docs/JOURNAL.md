@@ -4805,3 +4805,109 @@ Follows "The TestMixedThreads SIGSEGV was the glue's TLS key".
   - under Wine, getpeername after a late reset succeeds, so a test of that path needs a
     seam;
   - a value handed to aio is the poster's until it is converted.
+
+### 2026-11-26 — aio drops what it never delivers (`aio.Dropper`); asgi's tracking list is gone and LoopThread body posts are 0.4-1.5% faster
+
+- **Context:** the user approved the candidate from "Who releases a value `Loop.Post`
+  never converts" (round 2, earlier today). One agent did the work; I reviewed it, ran
+  the A/B and the tiers.
+- **Audit:**
+  - `lease.Bytes`: py calls `LeasedBytes`, copies, then `ReleaseLease`, even when
+    creating the bytes object fails. So a lease was reached exactly when its
+    `ReleaseLease` ran.
+  - `*fusion.Bytes`: `Claim` is a CAS on `used`, and `Release` after `Claim` is a no-op.
+  - poll converts the whole batch in one `py.From`, depth-first. It stops at the first
+    error without saying where, then panics, so `select()` raises and no value of that
+    batch reaches a callback.
+  - Only poll's `take` and `close` remove items, both under `batch.mu`, and a post after
+    close is refused under the same lock. So for a whole value exactly one of conversion
+    and drop happens.
+- **Design** (`aio/drop.go`, doc of `Dropper` and `Loop.Post`):
+  - aio calls `Drop` once on each Dropper of a value queued at `close_loop` or posted
+    after it; for a post after close, on the poster's goroutine before `Post` returns.
+    A converted value never gets one.
+  - On a failed poll, aio drops every Dropper of every value that poll took, since it
+    cannot know which ones py reached. So a Dropper must:
+    - ignore `Drop` after its conversion callback, and the callback after `Drop` (an
+      atomic state);
+    - be a new value with each post. asgi's `firstLease`/`recvLease` were reused from a
+      request pool shared across workers, so a late Drop could release the next post's
+      lease, even on another loop.
+  - `drop` walks the value only on the drop path, where py.From looks: the value,
+    `py.Tuple`, slices, arrays, map keys and values. It skips scalar element types.
+    A successful conversion costs nothing new.
+- **asgi:**
+  - Removed: `postMu`, `posted`, `closed`, `postBody`, `unpost`, `dropPosted`,
+    `fusedLease` and its extra element (`pythago_asgi.py` is back to `msg[1:]`),
+    `firstLease`/`recvLease`.
+  - Each lease is allocated with its post's values (`requestPost{vals [14]any; lease}`,
+    `chunkPost{vals [4]any; lease}`), which also removes the 11 → 14 regrowth of the
+    scope tuple.
+  - `bodyLease` releases once: `done` is an `atomic.Bool`.
+  - `*fusion.Bytes` has `Drop()`, which is its `Release`.
+  - Allocations per request: LoopThread POST 100 B 29 → 28 (fusion on 32 → 30); inline
+    4 KiB `receive()` chunk 24 → 24 (25 with fusion, was 26).
+- **Tests:**
+  - aio (`drop_internal_test.go`):
+    - `TestDropQueuedAtClose`: top level, plus nested in a tuple, a list, a map key and
+      value, a typed slice and an array;
+    - `TestDropPostedAfterClose`, `TestNoDropWhenConverted`, `TestDropOnFailedConversion`;
+    - `TestDropRace`: 8 posters × 3000 values across a close; conversions + drops == 1
+      for every value.
+  - fusion: `TestDrop`.
+  - asgi:
+    - new `TestBodyLeaseReleasedOnce`;
+    - `TestDroppedBodyPost`, `TestDroppedReceivePost` and `TestReleaseAfterClose` keep
+      their outcome checks. `PostedBodies` is gone; the tests now wait on
+      `gatedBody.drained`.
+- **Controls** (scratch copy `.agents-workspace/tmp/drop/scratch`, `logs/controls.log`),
+  each failing with its intended message:
+
+  | Control | Message |
+  |---|---|
+  | Drop skipped at close | "top: dropped 0 times, want 1", and asgi's "1 fused slots live after the dropped post" |
+  | Drop skipped after close | "late0: dropped 0 times, want 1" |
+  | Drop called twice | "top: dropped 2 times, want 1" |
+  | Drop on a converted value | "converted0: dropped 1 times, want 0"; race: "converted 1 times and dropped 1 times" |
+  | failed poll drops nothing | "after: dropped 0 times, want 1" |
+  | close leaves the batch open | "g0.972: converted 0 times and dropped 0 times" |
+  | bodyLease without its CAS | "the request's reference was released twice" |
+  | fusion Drop pushes twice | "live slots -1 after a second Drop" |
+  | the two Drops doing nothing | the asgi held-request and live-slot messages |
+- **A/B** (`.agents-workspace/tmp/bench-ab/ab.sh`, results `drop-ab.jsonl`):
+  - Setup: base `git archive` 27178e8 against the working tree; CPython 3.13 image;
+    server core 7, load 15-18; 6 interleaved rounds of 5 s. Another project's benchmark
+    was pinned to core 19, and unpinned compiles ran; no run exceeded 5%
+    `foreign_cpu_pct`.
+  - New/base medians:
+
+    | Mode | New/base |
+    |---|---|
+    | LoopThread | 1.004-1.010 |
+    | LoopThread fused | 1.004-1.015 |
+    | inline (unchanged) | 0.994-1.006 |
+  - LoopThread 16 KiB uploads were faster in all 6 pairs (1.002-1.020). So the
+    tracking's cost (at most about 0.5%, 2026-11-26) is recovered, plus the saved
+    allocation.
+- **Gate:**
+  - The agent ran aio, internal/fusion, and asgi × 4 env combinations, on 3.13 and
+    3.14t.
+  - `ci/unit.sh gil` passed. The first `ci/unit.sh ft` failed on amd64 under qemu, in
+    `TestDropRace`'s coverage check: "the race did not cover ... posts after it: 7126
+    converted, 16874 queued, 24000 of 24000 posted at the close". Under emulation every
+    poster finished before the close. The exactly-once invariant held (7126 + 16874 =
+    24000).
+  - Fix: each poster now waits at half its values until the close is about to start,
+    and holds its last eighth until the close returned. Every phase is then covered on
+    any host: 20/20 native passes, 8.5k-12k values posted at the close.
+  - Control (scratch copy): posts after close not dropped makes it fail 3/3 with
+    "g0.1500: converted 0 times and dropped 0 times, want once in all".
+  - Then `ci/unit.sh ft` and `gil` both passed (logs
+    `.agents-workspace/tmp/drop/tiers/unit-{ft2,gil2}.log`).
+- **Carry:**
+  - a race test's coverage must be forced by gates, not by timing: qemu finishes the
+    posters first;
+  - a release callback that can come after a failed batch needs per-post identity: a
+    pooled lease reused across posts cannot tell its posts apart;
+  - exactly-once across conversion and drop comes from deciding both under one lock,
+    and from an atomic state in the value for the failure path.
