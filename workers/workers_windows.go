@@ -1,6 +1,7 @@
 package workers
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -99,6 +100,13 @@ func newEvent() (syscall.Handle, error) {
 	return syscall.Handle(h), nil
 }
 
+// acceptEx is syscall.AcceptEx; tests replace it.
+var acceptEx = syscall.AcceptEx
+
+// Accept takes the next connection. Like Go's own accept (internal/poll FD.Accept), it
+// passes over a connection the client reset before the accept completed
+// (resetBeforeAccept) and goes on to the next: such an error concerns that connection,
+// not the listener, and http.Server.Serve would stop on it.
 func (l *socketListener) Accept() (net.Conn, error) {
 	l.mu.Lock()
 	if l.closed {
@@ -109,15 +117,48 @@ func (l *socketListener) Accept() (net.Conn, error) {
 	l.mu.Unlock()
 	defer l.active.Done()
 
+	for {
+		ns, err := l.acceptOne()
+		if err == nil {
+			return newSocketConn(ns)
+		}
+		if err == net.ErrClosed || !resetBeforeAccept(err) {
+			return nil, err
+		}
+		// Each retry consumes a connection from the queue, so this does not spin; still,
+		// stop as soon as Close is called rather than take another connection.
+		l.mu.Lock()
+		closed := l.closed
+		l.mu.Unlock()
+		if closed {
+			return nil, net.ErrClosed
+		}
+	}
+}
+
+// resetBeforeAccept reports whether err, from AcceptEx or its completion, is a connection
+// reset before the accept completed: ERROR_NETNAME_DELETED or WSAECONNRESET, the two
+// errors Go's accept retries.
+func resetBeforeAccept(err error) bool {
+	var oe *net.OpError
+	if errors.As(err, &oe) {
+		err = oe.Err
+	}
+	return err == syscall.ERROR_NETNAME_DELETED || err == syscall.WSAECONNRESET
+}
+
+// acceptOne accepts one connection with AcceptEx on a new socket. On failure it closes
+// that socket and returns net.ErrClosed if Close interrupted it, else an *net.OpError.
+func (l *socketListener) acceptOne() (syscall.Handle, error) {
 	ns, err := syscall.Socket(l.family, syscall.SOCK_STREAM, syscall.IPPROTO_TCP) // overlapped
 	if err != nil {
-		return nil, l.opError(err)
+		return 0, l.opError(err)
 	}
 	syscall.SetHandleInformation(ns, syscall.HANDLE_FLAG_INHERIT, 0)
 	ev, err := newEvent()
 	if err != nil {
 		procClosesk.Call(uintptr(ns))
-		return nil, l.opError(err)
+		return 0, l.opError(err)
 	}
 	defer syscall.CloseHandle(ev)
 	// On the heap, which does not move, for the life of the operation.
@@ -125,10 +166,10 @@ func (l *socketListener) Accept() (net.Conn, error) {
 	const addrLen = 28 + 16 // sizeof(SOCKADDR_IN6) + 16, as AcceptEx requires
 	buf := new([2 * addrLen]byte)
 	var n uint32
-	err = syscall.AcceptEx(l.h, ns, &buf[0], 0, addrLen, addrLen, &n, ov)
+	err = acceptEx(l.h, ns, &buf[0], 0, addrLen, addrLen, &n, ov)
 	if err != nil && err != syscall.ERROR_IO_PENDING {
 		procClosesk.Call(uintptr(ns))
-		return nil, l.opError(err)
+		return 0, l.opError(err)
 	}
 	waits := [2]syscall.Handle{ev, l.closeEv}
 	r, _, _ := procWaitForMultipleObjects.Call(2, uintptr(unsafe.Pointer(&waits[0])), 0, syscall.INFINITE)
@@ -137,22 +178,22 @@ func (l *socketListener) Accept() (net.Conn, error) {
 		syscall.WaitForSingleObject(ev, syscall.INFINITE) // cancelled, or completed meanwhile
 		procClosesk.Call(uintptr(ns))
 		runtime.KeepAlive(buf)
-		return nil, net.ErrClosed
+		return 0, net.ErrClosed
 	}
 	ok, _, errno := procGetOverlappedResult.Call(uintptr(l.h), uintptr(unsafe.Pointer(ov)), uintptr(unsafe.Pointer(&n)), 0)
 	runtime.KeepAlive(buf)
 	if ok == 0 {
 		procClosesk.Call(uintptr(ns))
-		return nil, l.opError(errno)
+		return 0, l.opError(errno)
 	}
 	// Gives the accepted socket the listener's properties, which getpeername needs.
 	lh := l.h
 	if err := syscall.Setsockopt(ns, syscall.SOL_SOCKET, syscall.SO_UPDATE_ACCEPT_CONTEXT,
 		(*byte)(unsafe.Pointer(&lh)), int32(unsafe.Sizeof(lh))); err != nil {
 		procClosesk.Call(uintptr(ns))
-		return nil, l.opError(err)
+		return 0, l.opError(err)
 	}
-	return newSocketConn(ns)
+	return ns, nil
 }
 
 func (l *socketListener) opError(err error) error {

@@ -113,7 +113,12 @@ func makeTestEnv(dir string) error {
 // PYTHONHOME to use an installation on disk instead.
 func TestMain(m *testing.M) {
 	if py.IsPythonCommand() { // started by the tests below as sys.executable
-		os.Exit(py.Main(testConfig(), os.Args))
+		cfg := testConfig()
+		if err := stdlibOverride(&cfg); err != nil { // PYTHAGO_TEST_STDLIB
+			fmt.Println("stdlib override:", err)
+			os.Exit(1)
+		}
+		os.Exit(py.Main(cfg, os.Args))
 	}
 	env, err := os.MkdirTemp("", "pythago-py-test-env-")
 	if err == nil {

@@ -94,9 +94,22 @@ func (l *SharedLane[T]) grow(n int) []T {
 	}
 	c := &sharedChunk[T]{buf: make([]T, size)}
 	c.used.Store(int64(n))
-	l.cur.Store(c)
+	l.publish(c)
 	return c.buf[:n:n]
 }
+
+// publish makes c the current chunk: from here on, takers take from it lock-free, so its
+// buf and used counter must be set before.
+func (l *SharedLane[T]) publish(c *sharedChunk[T]) {
+	l.cur.Store(c)
+	if published != nil {
+		published()
+	}
+}
+
+// published, if set, runs right after publish makes a chunk current, under the lane's
+// lock (tests only: a take at the first moment another taker can see the chunk).
+var published func()
 
 // Reset ends the lifetime, once no one takes any more: what was taken is zeroed (unless
 // SetNoZero) and may be handed out again; the lane drops the retired chunks and, past

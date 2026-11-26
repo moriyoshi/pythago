@@ -4,6 +4,8 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
+	"unsafe"
 )
 
 // Goroutines taking from one SharedLane at once, across chunk changes, never get
@@ -232,5 +234,58 @@ func TestSharedLaneKeepDecay(t *testing.T) {
 	l.Reset()
 	if l.Cap() != 0 {
 		t.Errorf("after %d small lifetimes the lane still keeps %d", keepIdle, l.Cap())
+	}
+}
+
+// A take that runs the moment a new chunk becomes visible to other takers (the published
+// hook, as a lock-free taker that loaded cur right after its Store would) gets memory
+// that the take starting the chunk does not, and its count is not lost: a later take
+// overlaps neither. It covers a lane's first chunk and a chunk that replaces a full one;
+// in each the take inside the hook is larger than the one starting the chunk, so a
+// counter set after publication both overlaps it and drops its count.
+func TestSharedLanePublishesCountedChunk(t *testing.T) {
+	t.Cleanup(func() { published = nil })
+	overlap := func(a, b []int32) bool {
+		a0, b0 := uintptr(unsafe.Pointer(unsafe.SliceData(a))), uintptr(unsafe.Pointer(unsafe.SliceData(b)))
+		return a0 < b0+uintptr(len(b))*4 && b0 < a0+uintptr(len(a))*4
+	}
+	for _, tc := range []struct {
+		name string
+		fill int // taken before the hook is armed: 8 fills the first chunk
+	}{{"first chunk", 0}, {"replacing a full chunk", 8}} {
+		var l SharedLane[int32]
+		if tc.fill > 0 {
+			l.Take(tc.fill)
+		}
+		var during []int32
+		ran := false
+		published = func() {
+			if ran {
+				return
+			}
+			ran = true
+			done := make(chan []int32)
+			go func() { done <- l.Take(4) }() // another goroutine, lock-free
+			select {
+			case during = <-done:
+			case <-time.After(10 * time.Second):
+				t.Fatalf("%s: a take during publication blocked", tc.name)
+			}
+		}
+		starting := l.Take(1) // starts the chunk
+		published = nil
+		if !ran {
+			t.Fatalf("%s: Take(1) started no chunk (the published hook never ran)", tc.name)
+		}
+		after := l.Take(1)
+		if overlap(starting, during) {
+			t.Errorf("%s: the take starting a chunk and a take right after its publication overlap: the chunk was published before its counter was set", tc.name)
+		}
+		if overlap(after, during) {
+			t.Errorf("%s: a later take overlaps the take made right after publication: its count was lost", tc.name)
+		}
+		if overlap(after, starting) {
+			t.Errorf("%s: a later take overlaps the take starting the chunk", tc.name)
+		}
 	}
 }

@@ -4436,3 +4436,196 @@ Follows "The TestMixedThreads SIGSEGV was the glue's TLS key".
   - local gates keep the qemu runs (this host has no amd64);
   - a failure seen only in local qemu runs now has no CI counterpart: reproduce it here,
     as the TLS-key bug was.
+
+### 2026-11-25 — tackle-todos: four TODO items closed (Windows accept retry, SharedLane publish-order test, dropped asgi body posts, subinterpreter stdlib paths)
+
+- **Context:** a `tackle-todos` sweep. The source has no TODO/FIXME comments; of about 45
+  open TODO.md items, the user picked four independent units for parallel agents (A, B,
+  C, E). They also chose to keep the experimental combiner until a release is prepared.
+  The rest are user decisions, wait on CI pushes or upstream, or are measurement-only.
+  List: `.agents-workspace/tmp/consolidated-todos.md`. Toolchain go1.26.11; test images
+  CPython 3.13 (gil) and 3.14t (ft).
+- **A, workers on Windows: `socketListener.Accept` passes over a connection reset before
+  the accept completed** (`workers/workers_windows.go`).
+  - `Accept` loops over `acceptOne`, the old body, which closes its socket on failure.
+    `resetBeforeAccept` unwraps the `*net.OpError` and matches `ERROR_NETNAME_DELETED`
+    and `WSAECONNRESET`, from AcceptEx, GetOverlappedResult or the
+    `SO_UPDATE_ACCEPT_CONTEXT` setsockopt, as Go's `FD.Accept` does.
+  - After each retried error the loop checks `l.closed`: AcceptEx calls that fail at once
+    never wait on `closeEv`, so without the check a run of them would not see Close.
+  - Seam: `var acceptEx = syscall.AcceptEx`.
+  - Tests (`workers/listener_windows_test.go`):
+    - `TestAcceptRetriesReset` makes the reset for real. The first AcceptEx asks for 64
+      bytes of data, so it completes only on data; a client connects and closes with
+      `SO_LINGER 0` first. Under Wine the completion fails with errno 64,
+      `ERROR_NETNAME_DELETED`. The test then checks that `Accept` returns the next
+      client's connection.
+    - `TestAcceptRetryErrors` injects reset, reset, success (3 calls); `WSAEACCES`
+      (returned after 1 call); and Close during a reset (`net.ErrClosed` after 3 calls).
+  - Controls, in scratch copies (`.agents-workspace/tmp/tackle-A/neut/`):
+    - `resetBeforeAccept` always false: `TestAcceptRetriesReset` fails with "it did not
+      pass over the reset connection".
+    - The closed check removed: "after 101 AcceptEx calls, want net.ErrClosed after 3".
+    - Always true: "2 AcceptEx calls, want 1: Accept retried an error that is not a
+      reset".
+  - Run: `GOOS=windows GOARCH=arm64 go test -c ./workers`, then the binary under
+    `pythago-wine:11.21-1`, the whole package and `-test.count 30`. windows/amd64 is
+    vet-only; native Windows is untested.
+  - Found: under Wine, a client that resets before the AcceptEx is posted gives
+    `ERROR_UNEXP_NET_ERR` (59), which is not retried. Go's own `net.Listener.Accept`
+    fails there too (`WSAENOTCONN`). `newSocketConn`'s `getpeername` can still fail after
+    a late reset. Both are in TODO.
+- **B, a test now catches SharedLane publishing a chunk before its counter (control S2)**
+  (`internal/arena/shared.go`, `shared_test.go`).
+  - Audit: `grow`, under `l.mu`, stores `c.used = n` and then `l.cur = c`. A lock-free
+    `Take` that loads `c` in a reversed-order gap sees `used == 0` and takes `[0,m)`,
+    which overlaps the grower's `[0,n)`. The grower's store then overwrites its add, so a
+    later take overlaps again. That means memory handed out twice in one lifetime, not a
+    double free. All of it is atomic, so `-race` would see only the plain writes to the
+    shared memory, and `-race` needs cgo here anyway.
+  - Why nothing caught it: the gap is two adjacent stores on the core holding the lock. A
+    seam-free stress (a spinner taking as soon as `cur` turns non-nil) hit it 0 times in
+    200,000 lifetimes.
+  - Seam: `grow` publishes through `publish`, which stores `cur` and calls the
+    package-level `published` hook if one is set (tests only). The cost is one nil check
+    on the locked slow path; `Take` and `Extend` are unchanged.
+  - Test: `TestSharedLanePublishesCountedChunk`, for a lane's first chunk and for a chunk
+    replacing a full one. The hook takes 4 on another goroutine at the moment of
+    publication, and the test fails on any overlap of address ranges. It also fails with
+    "the published hook never ran" if `grow` bypasses `publish`.
+  - Controls, 1000 runs each in scratch copies (`.agents-workspace/tmp/tackle-B/ctl/`):
+
+    | Copy | Pass | Fail |
+    |---|---|---|
+    | real | 1000 | 0 |
+    | `publish` before the counter | 0 | 1000 |
+    | the original inline S2 | 0 | 1000 ("hook never ran") |
+- **C, asgi: a body post the loop never converts gives back its fused slot and its
+  lease's request** (`asgi/asgi.go`, `pythago_asgi.py`).
+  - Audit: `close_loop` (`aioLoop.closeChannelQueue`) sets `items = nil`. It cleans up
+    only `channelResult` values, so a posted `*fusion.Bytes` or `lease.Bytes` is dropped
+    without release. A post made after `close_loop` goes into a batch no one drains. The
+    slot stays live in its chunk for good, and the lease keeps `q.sc.Retain()`, so the
+    request is never recycled.
+  - Constraint: asgi gets no callback when a `*fusion.Bytes` is converted, and releasing
+    one before its conversion makes `poll` panic. `ReleaseLease` is the only
+    conversion-time signal.
+  - Fix:
+    - Every body post goes through `worker.postBody`, which links its `bodyLease` into
+      the worker's list (`postMu`); `ReleaseLease` unlinks it.
+    - A fused post carries a request-less `bodyLease` as its last element. It converts
+      to `b""`; Python ignores it (`on_request` takes `msg[1:14]`).
+    - `_pythago_asgi.detach`, on the loop thread after `close_loop`, calls `dropPosted`.
+      It sets `closed` and drops what is left (`fb.Release` plus the request's
+      reference); later posts are dropped at once.
+  - Test: `TestDroppedBodyPost` (LoopThread, 1 worker, fusion on and off).
+    - The app's default executor's `shutdown` blocks on a Go gate, which
+      `BaseEventLoop.close` calls before `close_loop`.
+    - The sub-tests post a body while the loop is held there, or after `Close`. They then
+      check `liveSlots`, `PostedBodies() == 0`, and that the scope can no longer be
+      retained.
+    - A probe in a scratch copy of `closeChannelQueue` printed "dropped 1 items", so the
+      queued case really goes through the drop.
+  - Controls (`.agents-workspace/tmp/tackle-C/asgi.go.n1`, `.n2`), each failing in both
+    fusion modes:
+    - `dropPosted` skips the drop: "1 fused slots live after the dropped post, 0 before"
+      or "the request is still held after the dropped post".
+    - `postBody`'s closed branch skips the drop: the post-after-close sub-test fails the
+      same way.
+  - Cost not measured: two mutex lock/unlock pairs per body post (LoopThread, and each
+    inline `receive()` chunk) and one small lease per fused post. In TODO.
+- **E, subinterpreters: tests for the arena path of deflated zip entries and
+  `Config.Stdlib` mounts** (`py/subinterp_stdlib_test.go`, `stdlib_export_test.go`; a
+  `stdlibOverride` hook in `py_test.go`'s `TestMain`).
+  - Audit (`py/fsimport.go`):
+    - `snapshot` serves stored zip entries in place. It inflates other entries with
+      `f.Open` into arena copies (byte 0 `\x01`). `pyIndex` gives subinterpreters
+      `(blob, off, size)` through `installFrozen`.
+    - A `Config.Stdlib` mount is walked with `fs.WalkDir` and copied into the arenas; no
+      zip blob is involved.
+  - Why untested before: the test image's stdlib zip stores all 1126 entries, so the
+    deflate branch never ran.
+  - Tests: the test binary runs again as sys.executable with
+    `PYTHAGO_TEST_STDLIB=deflate|mount`, which rebuilds the zip with `json/` and a
+    fixture deflated, or mounts the stdlib plus a fixture as an `fstest.MapFS`. A check
+    script runs in isolated and legacy subinterpreters and the main interpreter. It
+    verifies:
+    - file hashes through `_pythago_fs.read`;
+    - `get_source`, `pkgutil.get_data` and `importlib.resources`;
+    - an empty entry reads as `b""`;
+    - the blob kinds: the fixture in an arena, `os.py` in the zip.
+  - Controls (scratch tree copy, now deleted):
+    - a deflated entry served in place: wrong bytes, size 56745;
+    - `OpenRaw` in place of `Open`: the compressed size, 16986;
+    - subinterpreter `read` always from blob 0: fails in both subinterpreters only;
+    - `Config.Stdlib` ignored, or a file truncated by one byte: the mount test fails;
+    - the fixture written `zip.Store`: the arena assertion fails.
+  - Stock CPython 3.13.15 (uv), with the fixture in a deflated zip on `sys.path` in both
+    kinds of subinterpreter, gives the same values and hashes.
+- **Gate:**
+  - `gofmt -l` clean; `go vet` for asgi, internal/arena, py and workers (also
+    windows/amd64 and arm64).
+  - asgi in all four `PYTHAGO_TEST_FUSION` × `PYTHAGO_ASGI_LOOP_THREAD` combinations.
+  - `ci/unit.sh gil` and `ci/unit.sh ft` passed (arm64 native, amd64 under qemu; logs
+    `.agents-workspace/tmp/tackle/unit-{gil,ft}.log`).
+  - Not run: Wine (only A's workers binary), darwin.
+- **Carry:**
+  - an ordering bug between two adjacent stores under a lock is not reachable by stress;
+    test it through a seam at the publication point;
+  - a posted value that owns a resource needs a release path for when the loop closes
+    before converting it, since aio's close drops everything except channel results;
+  - a stdlib-path test must confirm that the branch it means actually runs: the stock
+    image's zip is all stored.
+
+### 2026-11-26 — The dropped-body-post fix costs at most about 0.5% on LoopThread requests; the new build is 0.3-0.7% slower even on paths the fix does not touch
+
+- **Context:** the user asked for a benchmark of the 2026-11-25 asgi fix (`postBody` /
+  `dropPosted`: two worker-mutex lock/unlock pairs per body post, in LoopThread mode and
+  per inline `receive()` chunk, plus one small lease per fused post) against the tree
+  before it.
+- **Setup:**
+  - Builds: `asgiserve-base` from `git archive HEAD` (ad89731), and `asgiserve-new` from
+    the working tree. Besides the asgi fix, the working tree also has the
+    `internal/arena` `publish` seam (one nil check on `grow`'s locked slow path) and
+    workers/py test changes that are not in the binary.
+  - Test image: CPython 3.13 (gil), regenerated with `gen_image gil`; go1.26.11.
+  - Server on core 7, `httpload` (GOMAXPROCS 4) on 15-18, plain HTTP, `bench/uvicorn`'s
+    app.
+  - Script: `.agents-workspace/tmp/bench-ab/ab.sh`, a copy of `bench/http/run.sh`'s
+    measurement, with the same `foreign_cpu_pct` and SYN retransmit checks.
+  - 6 rounds of 5 s after 2 s warm-up. In each round, for each of the 4 modes, both
+    builds run back to back, and the order alternates by round.
+  - Modes: inline or `-loop-thread`, each with and without `-fused-bytes 16777216`.
+  - Loads: hello c64, 16 KiB upload c64, and 256 KiB upload c16. Only the 256 KiB load
+    makes inline `receive()` posts.
+  - Analysis: `analyze.py ab.jsonl`, pairing the two builds within each round.
+  - The host had other projects' unpinned builds running. The highest
+    `foreign_cpu_pct` was 1%; 6 SYN retransmits over the whole run, with no slow
+    connects and no errors. Nothing was excluded.
+- **Results** (new/base req/s, median of 6 pairs, with the range):
+
+  | Mode | hello c64 | 16 KiB upload c64 | 256 KiB upload c16 |
+  |---|---|---|---|
+  | inline | 0.997 (0.990-1.004) | 0.995 (0.989-1.002) | 0.998 (0.981-1.007) |
+  | inline fused | 0.993 (0.981-1.001) | 0.993 (0.986-0.995) | 0.992 (0.984-1.001) |
+  | loopthread | 0.992 (0.990-1.002) | 0.991 (0.984-0.996) | 0.987 (0.986-1.007) |
+  | loopthread fused | 0.994 (0.986-1.004) | 0.989 (0.983-0.993) | 0.994 (0.975-1.004) |
+
+  - Absolute medians, base: inline hello 59,959 req/s; loopthread 16 KiB 38,667;
+    loopthread fused 16 KiB 41,633.
+  - p99 is unchanged within 0.05 ms, except loopthread 256 KiB at 2.43 → 2.56 ms.
+- **Reading:**
+  - Inline hello and inline 16 KiB never reach `postBody`: the inline first chunk goes
+    through `appendInline` (checked in `ServeHTTP`). Yet inline fused 16 KiB is below 1
+    in all 6 pairs (0.986-0.995). So a 0.3-0.7% difference between the two binaries
+    exists without the new code running, consistent with the binary-placement effects
+    measured before (the fusion's ~2%, journal 2026-11-20).
+  - The LoopThread cells are 0.4 points lower than that at most (0.989 against 0.993 for
+    fused 16 KiB uploads), within the ranges' overlap.
+  - Decision input: the fix's own cost is under about 0.5% per LoopThread request. It
+    is not worth replacing the mutex with a lock-free list unless a profile shows
+    `postMu`.
+- **Carry:**
+  - in an A/B of two builds, include a cell the change never reaches; its ratio is the
+    floor that layout alone produces;
+  - this build pair's floor was 0.993-0.997.

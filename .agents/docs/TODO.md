@@ -157,8 +157,8 @@ Added by good-sleep on 2026-11-17 (journal Work summary, 2026-11-14 to 11-17):
   journal 2026-11-18, idle-worker dispatch*
 - [ ] **Borrow arena leftovers (steps 1-4 landed 2026-11-19/20; design
   `.agents/docs/arena-design.md`):** the unexplained LoopThread hello cost on 3.13 after
-  step 3 (ratio 0.989); a test that catches SharedLane publishing a chunk before its
-  counter (control S2 passes today); wsgi's stray allocation in `write`'s `UnsafeBytes`
+  step 3 (ratio 0.989); (done 2026-11-25: `TestSharedLanePublishesCountedChunk` catches
+  S2, through the `published` hook in `grow`'s `publish`); wsgi's stray allocation in `write`'s `UnsafeBytes`
   (C should have decoded the argument), `held []segment` per use, and the rest of its 12
   allocations per request. — *source: journal 2026-11-20, asgi requests on arena scopes;
   journal 2026-11-20, wsgi requests on arena scopes*
@@ -188,8 +188,15 @@ Added by good-sleep on 2026-11-17 (journal Work summary, 2026-11-14 to 11-17):
     collection gives them a grace: the sweeper runs one only when more wait. With
     `gc.disable()` `PyGC_Collect` does nothing, so chunks change class or go back only
     after an explicit `gc.collect()`.
-  - [ ] **A LoopThread post never converted (the loop closed) keeps its slot,** as a lease
-    keeps its request.
+  - [x] **A LoopThread post never converted (the loop closed) keeps its slot,** as a lease
+    keeps its request: fixed 2026-11-25 (asgi's worker tracks body posts, `postBody`,
+    and releases the unconverted ones at detach, `dropPosted`; `TestDroppedBodyPost`).
+  - [ ] **Follow-ups of the dropped-post fix (2026-11-25):** (cost measured 2026-11-26:
+    LoopThread 0.987-0.994 of the previous tree, but paths the fix does not touch read
+    0.993-0.997 in the same runs, so at most about 0.5 points are the fix's; journal
+    2026-11-26). Fused `"b"` and `readPosted` posts share
+    `postBody` but have no test of their own. In aio, other values posted to a closed loop
+    (`"x"` posts, the `done` release list) also sit in its dead batch, never released.
   - [x] **`py.Main` honors `-X tracemalloc[=N]` (2026-11-20).** It sets
     `config->tracemalloc` back to -1 after the command line, so CPython reads the option.
     `PYTHONTRACEMALLOC` stays ignored, as in `python -I`. Tests:
@@ -230,8 +237,8 @@ Added by good-sleep on 2026-11-17 (journal Work summary, 2026-11-14 to 11-17):
 - [ ] **Subinterpreters, leftovers (done 2026-11-19 via a frozen `encodings` stub):** on
   Windows a subinterpreter's sys.path entries become absolute (`Z:\pythago-fs\...`), imports
   still work; files of 2 GiB or more and non-UTF-8 paths are left out of the
-  subinterpreter index; the arena path for deflated zip entries and `Config.Stdlib`
-  mounts has no test. If subinterpreters ever reach Go, `Do` needs an interpreter check.
+  subinterpreter index (done 2026-11-25: the arena path for deflated zip entries and
+  `Config.Stdlib` mounts, `py/subinterp_stdlib_test.go`). If subinterpreters ever reach Go, `Do` needs an interpreter check.
   — *source: journal 2026-11-19, subinterpreters*
 - [x] **`GoEventLoop` has `add_reader`/`add_writer` (2026-11-21).** It keeps a GoSelector
   whose watchers post `EV_READY` into the loop's completion queue; `zmq.asyncio` runs on
@@ -263,11 +270,20 @@ Added by good-sleep on 2026-11-17 (journal Work summary, 2026-11-14 to 11-17):
     architecture is built, not run: `PYTHAGO_OTHER_ARCH=build`).
   - workers `TestSpawn` on native Windows: it now waits for the killed worker to be gone
     (run 44856520533 lost a request to it); not reproducible under Wine.
-- [ ] **workers on Windows: `socketListener.Accept` returns AcceptEx's `ERROR_NETNAME_DELETED`
+- [x] **workers on Windows: `socketListener.Accept` returns AcceptEx's `ERROR_NETNAME_DELETED`
   and `WSAECONNRESET`** (a client reset before the accept completed), which Go's own accept
   retries (`internal/poll` `acceptOne`). `http.Server.Serve` stops on them (on Windows
   `syscall.Errno.Temporary` covers neither), so a worker would exit. Not seen failing; retry
-  them in the loop. — *source: journal 2026-11-21, CI 44856520533*
+  them in the loop. — *source: journal 2026-11-21, CI 44856520533*. Fixed 2026-11-25
+  (`acceptOne` in a retry loop; `TestAcceptRetriesReset`, `TestAcceptRetryErrors`), passing
+  under Wine arm64 only.
+- [ ] **workers on Windows, follow-ups of the Accept retry (2026-11-25):** `newSocketConn`
+  calls `getpeername`, which may fail with a bare error when the peer resets right after
+  the accept completes, and `http.Server.Serve` would stop on it; Go reads the addresses
+  from the AcceptEx buffer (`GetAcceptExSockaddrs`) instead. Under Wine a reset before the
+  AcceptEx is posted gives `ERROR_UNEXP_NET_ERR` (59), not retried (Go's own Accept fails
+  there too, `WSAENOTCONN`); check what native Windows returns. — *source: journal
+  2026-11-25, tackle-todos*
 
   — *source: journal 2026-11-21, CI runs 44732288299, 44784093416 and 44853895032*
 - [ ] **types-pythago, user decisions (2026-11-21):** publishing to PyPI; running
