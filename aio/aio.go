@@ -397,6 +397,7 @@ type aioLoop struct {
 	done       []interface{ Close() } // written bytes objects and filled buffers, closed on the loop thread
 	doneClosed bool                   // close_loop closed done: release closes at once
 	handed     []selEvent             // readiness the last poll returned (evReady), re-armed by the next
+	pollFailed func()                 // Loop.OnPollFailed's, set and called on the loop thread
 	ownMu      sync.Mutex
 	owned      map[int64]any // the loop's connections and listeners by handle (track)
 	ownClosed  bool          // close_loop closed them: track tracks nothing more
@@ -550,7 +551,8 @@ func closeAttached(objs []interface{ Close() }) {
 
 // poll returns the completions queued for the loop thread, converted for Python, waiting
 // up to timeout (goaio poll; GoEventLoop's select). A conversion that fails raises, by a
-// panic, once the Droppers of the posted values it took are dropped.
+// panic, once Loop.OnPollFailed's function has run and the Droppers of the posted values
+// it took are dropped.
 func (l *aioLoop) poll(timeout time.Duration) *py.Object {
 	for _, e := range l.handed {
 		kick(e.w.rearm[e.dir]) // their callbacks ran: re-check their level
@@ -605,7 +607,11 @@ func (l *aioLoop) poll(timeout time.Duration) *py.Object {
 		// and credits, and the channel results, whose python() consumed their leases.
 		// That leaves the dialed and accepted connections, which nobody else knows of,
 		// and the Droppers of every posted value, including those the conversion reached
-		// before it failed (Dropper).
+		// before it failed (Dropper). Whoever routes work to this loop hears of it first
+		// (OnPollFailed): a Drop may answer a client, who may send more at once.
+		if f := l.pollFailed; f != nil {
+			f()
+		}
 		for _, c := range evs {
 			switch c.kind {
 			case evConnected, evAccepted:
@@ -1216,3 +1222,16 @@ type Hooks interface {
 // SetHooks installs h. It must be called on the loop thread (from a callback), before
 // the loop next polls.
 func (l *Loop) SetHooks(h Hooks) { l.l.hooks = h }
+
+// OnPollFailed makes f run when a poll's conversion fails (a Loop.Post value py.From
+// cannot convert, Python out of memory), on the loop thread, attached, before aio drops
+// the Droppers of that poll's values and the poll raises. f must not block.
+//
+// Such a poll loses every completion it took, and not only the posted values (Dropper):
+// the data, EOF, drained and closed events of connections that are still open, finished
+// reads, resolutions and channel operations, whose waiters then never wake. The
+// exception leaves the loop's select(), and asyncio.run with it: the loop cannot go on
+// serving what it served. f lets whoever routes work to the loop stop at once (asgi
+// restarts the worker). It must be called on the loop thread (from a callback), before
+// the loop next polls.
+func (l *Loop) OnPollFailed(f func()) { l.l.pollFailed = f }

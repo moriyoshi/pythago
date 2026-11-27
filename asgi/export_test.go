@@ -16,7 +16,8 @@ import (
 // its worker free is guaranteed to run inline, on its own goroutine.
 func WaitIdle(s *Server, timeout time.Duration) error {
 	deadline := time.Now().Add(timeout)
-	for i, w := range s.workers {
+	for i := range s.slots {
+		w := s.slots[i].w.Load()
 		for {
 			w.mu.Lock()
 			idle := !w.busy && len(w.pending) == 0
@@ -79,7 +80,8 @@ func Requests(s *Server) int {
 // Queued is how many inline requests wait in s's workers' queues.
 func Queued(s *Server) int {
 	n := 0
-	for _, w := range s.workers {
+	for i := range s.slots {
+		w := s.slots[i].w.Load()
 		w.mu.Lock()
 		n += len(w.pending)
 		w.mu.Unlock()
@@ -206,3 +208,7 @@ func BreakPost(s *Server, early bool) {
 		}
 	}
 }
+
+// OnRestart makes f run each time one of s's slots restarts its worker, on the slot's
+// thread, with the backoff it waits first. Call it before s serves.
+func OnRestart(s *Server, f func(index int, delay time.Duration)) { s.onRestart = f }

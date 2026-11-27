@@ -106,16 +106,19 @@ def join(server: int, timeout: float | None) -> bool:
 
 
 def _thread(server: int, index: int, spec: str, root_path: str, lifespan: LifespanMode) -> None:
-    worker = _Worker(server, index, root_path, lifespan)
-    try:
-        goaio.run(worker.main(spec))
-    except BaseException:
-        logger.exception("ASGI worker %d crashed", index)
-        if not worker.attached:
-            _g.failed(server, index, traceback.format_exc())
-    finally:
-        if worker.attached:
-            _g.detach(server, index)
+    # Go's detach decides whether this thread runs a new worker: it restarts one that
+    # stopped without Server.Close (a failed poll ends asyncio.run), after a backoff.
+    restart = True
+    while restart:
+        worker = _Worker(server, index, root_path, lifespan)
+        try:
+            goaio.run(worker.main(spec))
+        except BaseException:
+            logger.exception("ASGI worker %d crashed", index)
+            if not worker.attached:
+                _g.failed(server, index, traceback.format_exc())
+        finally:
+            restart = _g.detach(server, index, worker.attached)
 
 
 class _Worker:

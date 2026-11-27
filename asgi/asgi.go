@@ -103,14 +103,27 @@ type Options struct {
 }
 
 // Server serves an ASGI application. It is an http.Handler.
+//
+// A worker whose loop stops without Close (its poll failed: a value posted to it could
+// not be converted, or Python ran out of memory) is restarted, on the same Python thread
+// with a new loop and its own lifespan startup, after a backoff that grows while restarts
+// keep failing (restartDelay). Requests are routed around it meanwhile; one that finds no
+// worker serving waits for one to start, and is answered 503 if a restart fails first.
 type Server struct {
 	id      int64
 	opts    Options
-	workers []*worker
+	slots   []slot // the workers, by index
 	next    atomic.Uint64
-	attach  chan error
-	detach  chan int
+	attach  chan error // each slot's first attach, or its failure to start (New)
+	detach  chan int   // each slot that ever attached, once, when its thread stops for good
 	closing atomic.Bool
+
+	// wmu guards the slots' lifecycle against Close: a slot's attach, its stop and its
+	// restart decision, and Close's count of the slots it waits for.
+	wmu     sync.Mutex
+	stop    chan struct{} // closed by Close (under wmu): restart backoffs and waiting requests end
+	changed chan struct{} // closed and replaced (under wmu) when a worker attaches or a restart fails
+	fails   int64         // restarts that failed to start a worker (under wmu)
 
 	mu   sync.Mutex
 	reqs map[int64]*request
@@ -131,7 +144,24 @@ type Server struct {
 	// onPost, when set (tests only: export_test.go), sees each request's post to its loop
 	// thread ("r", "w") right before ServeHTTP posts it, and may change its values.
 	onPost func(py.Tuple)
+	// onRestart, when set (tests only: export_test.go, before the server serves), runs in
+	// detach on the worker's thread when the slot restarts, with the backoff it waits.
+	onRestart func(index int, delay time.Duration)
 }
+
+// slot is a worker index: the worker attached last, and its restarts.
+type slot struct {
+	w atomic.Pointer[worker] // nil until the first attach; then the latest, live or not
+
+	// Under Server.wmu.
+	ever    bool      // a worker attached: the slot's thread signals Server.detach when it stops
+	since   time.Time // when the latest worker attached
+	crashes int       // restarts in a row, for the backoff (restartDelay)
+}
+
+// up reports whether w takes requests: it attached, its loop's poll never failed and its
+// loop has not closed.
+func (w *worker) up() bool { return w != nil && !w.down.Load() }
 
 type worker struct {
 	loop  *aio.Loop
@@ -150,6 +180,10 @@ type worker struct {
 	// to run pending, and a request passed to it from then on is refused (submit,
 	// ServeHTTP). Set under mu; read under mu, or (ServeHTTP's posts) without it.
 	detached atomic.Bool
+	// down: the worker takes no new requests (up): its loop's poll failed (aio's
+	// OnPollFailed, on the loop thread, before the poll's posts are dropped), or its loop
+	// closed (closeDone).
+	down atomic.Bool
 
 	// The holder's own (no lock: one holder at a time).
 	spare []*request                // pending's other array, swapped in by Serve
@@ -189,6 +223,7 @@ func (w *worker) release(c interface{ Close() }) {
 // ServeHTTP read it, without the lock, as the mode.
 func (w *worker) closeDone() (late []*request) {
 	w.mu.Lock()
+	w.down.Store(true)
 	w.detached.Store(true)
 	done := w.done
 	w.done = nil
@@ -203,9 +238,11 @@ func (w *worker) closeDone() (late []*request) {
 }
 
 // detachWorker is detach's, on w's loop thread once its loop has closed: every request
-// passed to w that its loop never took is answered as one that arrives during shutdown
-// (unavailable), as is every request passed to it from now on (detached: submit, and
-// ServeHTTP before it posts).
+// passed to w that its loop never took is answered as lost (Server.lost: 503 as one that
+// arrives during shutdown, or 500 when the worker stopped without Close), as is every
+// request passed to it from now on (detached: submit, and ServeHTTP before it posts).
+// Requests that arrive later go to another worker, or to this slot's restarted one
+// (pick, reassign).
 //
 // Inline, those queued (closeDone's late) are refused, which drops the queue's
 // reference. Posted ones (LoopThread, WebSockets) were discarded by aio, whose Drop of
@@ -217,9 +254,10 @@ func (w *worker) closeDone() (late []*request) {
 // WebSocket's close), and ServeHTTP returns at it, unless the task was created while
 // asyncio.run was cancelling the others (a request delivered then). asyncio.run does not
 // cancel that one, and the loop closes with it pending: ServeHTTP cuts off the response
-// it started, answers one it did not with 503, and closes its WebSocket with 1012
+// it started, answers one it did not as lost, and closes its WebSocket with 1012
 // (serveWebSocket). A request registered after the walk finds w detached: closeDone set
-// it before the walk took s.mu, which newRequest takes after.
+// it before the walk took s.mu, which newRequest takes after. A request registered with w
+// and not passed to it yet is left to ServeHTTP (reassign).
 func (s *Server) detachWorker(w *worker) {
 	late := w.closeDone()
 	for i, q := range late {
@@ -229,27 +267,42 @@ func (s *Server) detachWorker(w *worker) {
 	late = late[:0]
 	s.mu.Lock()
 	for _, q := range s.reqs {
-		if q.wk == w {
+		// One not passed yet is ServeHTTP's: it sees w detached before it passes it
+		// (passed, then detached; here detached, then passed), and passes it to another
+		// worker or answers it.
+		if q.wk == w && q.passed.Load() {
 			q.sc.Retain()
 			late = append(late, q)
 		}
 	}
 	s.mu.Unlock()
+	kind := s.lost()
 	for _, q := range late {
-		q.push(action{kind: actUnavailable})
+		q.push(action{kind: kind})
 		q.unref()
 	}
 }
 
-// refuse answers q, an inline request its worker will never run (detached), as one that
-// arrives during shutdown, and drops what the queue held: its fused body slot, if any,
-// and the queue's reference (submit).
+// lost is the answer to a request a worker's loop never took or never ended: 503 as one
+// that arrives during shutdown while Close is in progress (actUnavailable), otherwise 500
+// (actFailed): the worker stopped without Close, which only a failed poll does (dropped
+// says why that is a server error and not a shutdown).
+func (s *Server) lost() actionKind {
+	if s.closing.Load() {
+		return actUnavailable
+	}
+	return actFailed
+}
+
+// refuse answers q, an inline request its worker will never run (detached), as lost
+// (Server.lost), and drops what the queue held: its fused body slot, if any, and the
+// queue's reference (submit).
 func (w *worker) refuse(q *request) {
 	if fb := q.in.fused; fb != nil {
 		fb.Release()
 		q.in.fused = nil
 	}
-	q.push(action{kind: actUnavailable})
+	q.push(action{kind: q.srv.lost()})
 	q.unref()
 }
 
@@ -662,8 +715,9 @@ func New(app string, opts Options) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
-	s := &Server{opts: opts, workers: make([]*worker, opts.Workers), reqs: map[int64]*request{},
-		attach: make(chan error, opts.Workers), detach: make(chan int, opts.Workers), roots: roots}
+	s := &Server{opts: opts, slots: make([]slot, opts.Workers), reqs: map[int64]*request{},
+		attach: make(chan error, opts.Workers), detach: make(chan int, opts.Workers), roots: roots,
+		stop: make(chan struct{}), changed: make(chan struct{})}
 	serversMu.Lock()
 	serverSeq++
 	s.id = serverSeq
@@ -713,17 +767,30 @@ func (s *Server) unregister() {
 // with 1012 (Service Restart), as uvicorn's shutdown closes it. Requests that arrive once
 // Close has begun, or that reach a worker after its loop closed (still reading their
 // first body chunk, or queued behind it), are answered 503.
+//
+// A worker that is restarting stops too: in its backoff, it starts no new loop; a new
+// loop that attaches once Close has begun is stopped at once (attach), and one that fails
+// to start stops its thread (detach). Each slot's thread is waited for once.
 func (s *Server) Close(ctx context.Context) error {
 	if s.closing.Swap(true) {
 		return nil
 	}
 	n := 0
-	for _, w := range s.workers {
-		if w != nil {
+	s.wmu.Lock()
+	for i := range s.slots {
+		sl := &s.slots[i]
+		if !sl.ever { // its thread failed to start a worker and stopped (New)
+			continue
+		}
+		n++
+		if w := sl.w.Load(); !w.detached.Load() {
+			// Live, or its poll failed and its loop is closing: the post is delivered
+			// or dropped, and its detach, seeing closing, stops the thread either way.
 			w.loop.Post(w.token, py.Tuple{"s"})
-			n++
 		}
 	}
+	close(s.stop)
+	s.wmu.Unlock()
 	defer s.unregister()
 	defer s.closeRoots()
 	for range n {
@@ -764,6 +831,105 @@ func (s *Server) Close(ctx context.Context) error {
 		return context.DeadlineExceeded
 	}
 	return nil
+}
+
+// attached makes w slot i's worker, on w's loop thread once it serves: requests go to it
+// from now on (pick), and a slot's first attach is New's. One that attaches once Close
+// has begun stops at once: Close did not see it to stop it (and stopped tells Close when
+// its thread is done).
+func (s *Server) attached(i int, w *worker) {
+	s.wmu.Lock()
+	sl := &s.slots[i]
+	first := !sl.ever
+	sl.ever, sl.since = true, time.Now()
+	sl.w.Store(w)
+	if s.closing.Load() {
+		w.loop.Post(w.token, py.Tuple{"s"})
+	}
+	close(s.changed) // wakes the requests waiting for a worker (pick)
+	s.changed = make(chan struct{})
+	s.wmu.Unlock()
+	if first {
+		s.attach <- nil
+	}
+}
+
+// Restart backoff (restartDelay): a slot's first restart waits restartMin, each one that
+// follows in a row twice as long as the last, up to restartMax. A worker that served
+// restartReset or longer before it stopped starts the row again.
+const (
+	restartMin   = 10 * time.Millisecond
+	restartMax   = 5 * time.Second
+	restartReset = 30 * time.Second
+)
+
+// restartDelay is the backoff before the restart that follows crashes restarts in a row.
+func restartDelay(crashes int) time.Duration {
+	d := restartMin
+	for range crashes {
+		if d >= restartMax/2 {
+			return restartMax
+		}
+		d *= 2
+	}
+	return d
+}
+
+// stopped is detach's decision, on slot i's thread once its worker stopped (its loop
+// closed, after it attached, or a restart failed before it did): whether the thread
+// starts a new worker. It does, after a backoff (restartDelay), unless Close has begun
+// or begins during it; the thread then stops, and tells Close (s.detach), once for the
+// slot. A slot that never attached stops without telling: New reported it (failed).
+//
+// A worker stops without Close only when its poll failed (aio's OnPollFailed): the
+// exception leaves its loop's select() and ends asyncio.run, so the loop is gone, with the
+// completions that poll lost. Its requests were answered (Python's own end for those it
+// ran, 500 for the rest: dropped, detachWorker), and later ones go to the other workers
+// or wait for this one's restart (pick). Every failure to start bumps s.fails, which ends
+// such waits that find no worker.
+func (s *Server) stopped(i int, attached bool) bool {
+	s.wmu.Lock()
+	sl := &s.slots[i]
+	if !sl.ever {
+		s.wmu.Unlock()
+		return false
+	}
+	if attached { // a worker that served long starts the backoff's row again
+		if time.Since(sl.since) >= restartReset {
+			sl.crashes = 0
+		}
+	} else { // a restart failed before it attached
+		s.fails++
+		close(s.changed)
+		s.changed = make(chan struct{})
+	}
+	if s.closing.Load() {
+		s.wmu.Unlock()
+		s.detach <- i
+		return false
+	}
+	delay := restartDelay(sl.crashes)
+	sl.crashes++
+	s.wmu.Unlock()
+	log.Printf("asgi: worker %d stopped without Close; restarting in %v", i, delay)
+	if s.onRestart != nil {
+		s.onRestart(i, delay)
+	}
+	stop := false
+	py.Release(func() {
+		t := time.NewTimer(delay)
+		defer t.Stop()
+		select {
+		case <-t.C:
+		case <-s.stop:
+			stop = true
+		}
+	})
+	if stop {
+		s.detach <- i
+		return false
+	}
+	return true
 }
 
 func lookupServer(id int64) *Server {
@@ -832,6 +998,10 @@ type request struct {
 	draining bool // send() waits for queued to fall to the low-water mark
 	dead     bool // the handler returned: Python's actions are dropped
 	kick     chan struct{}
+	// passed: ServeHTTP is passing the request to wk (submit or the post), and checks
+	// whether wk detached only after it set this; before, it may still go to another
+	// worker (reassign), and detachWorker's walk leaves it alone.
+	passed atomic.Bool
 
 	offered       bool // trailers were offered (the scope's http.response.trailers)
 	trailerFields int  // trailer fields and bytes sent so far, against the limits
@@ -958,9 +1128,10 @@ func (s *Server) lendHead(l *headLease, sc py.Tuple) {
 // poll failed to convert its batch, which is a server error, not a shutdown: 500, as
 // Python answers an application that fails before it responds (respond_error), and as
 // uvicorn and gunicorn answer a request that fails in the server. The failure ends the
-// worker (the exception leaves the loop's select, and asyncio.run with it), and the
-// posts still queued when its loop closes are dropped for the same failure: 500 too. A
-// 503 would tell the client that the server is going away and to retry later.
+// worker (the exception leaves the loop's select, and asyncio.run with it; the slot then
+// restarts: stopped), and the posts still queued when its loop closes are dropped for the
+// same failure: 500 too. A 503 would tell the client that the server is going away and to
+// retry later.
 func (s *Server) dropped(h int64) {
 	q := s.acquire(h)
 	if q == nil { // it finished: nothing to answer
@@ -1061,6 +1232,63 @@ func (s *Server) newRequest(wk *worker, offered, pooled bool) *request {
 	return q
 }
 
+var (
+	errClosing  = errors.New("asgi: the server is closing")
+	errNoWorker = errors.New("asgi: no worker is available")
+)
+
+// pick returns a worker to pass a request to: the next one in turn if it is up, or else
+// the first one up after it. When none is (each stopped without Close, its slot
+// restarting), it waits for one to attach, and fails with errNoWorker if a restart fails
+// first (none may be coming), errClosing once Close begins, or ctx's error.
+func (s *Server) pick(ctx context.Context) (*worker, error) {
+	n := uint64(len(s.slots))
+	i := s.next.Add(1)
+	if w := s.slots[i%n].w.Load(); w.up() {
+		return w, nil
+	}
+	s.wmu.Lock()
+	fails := s.fails
+	s.wmu.Unlock()
+	for {
+		s.wmu.Lock()
+		changed, failed := s.changed, s.fails != fails
+		s.wmu.Unlock()
+		for k := range n {
+			if w := s.slots[(i+k)%n].w.Load(); w.up() {
+				return w, nil
+			}
+		}
+		switch {
+		case s.closing.Load():
+			return nil, errClosing
+		case failed:
+			return nil, errNoWorker
+		}
+		select {
+		case <-changed:
+		case <-s.stop:
+			return nil, errClosing
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+}
+
+// reassign gives q, registered with a worker that is down (up) and not passed to it yet
+// (passed), to another one (pick). Nothing answers q for its old worker: the walk leaves
+// it alone (detachWorker).
+func (s *Server) reassign(q *request, ctx context.Context) (*worker, error) {
+	w, err := s.pick(ctx)
+	if err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
+	q.wk = w
+	s.mu.Unlock()
+	return w, nil
+}
+
 // acquire returns request h with a reference (unref drops it), or nil if it finished.
 func (s *Server) acquire(h int64) *request {
 	s.mu.Lock()
@@ -1129,9 +1357,13 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid header value", http.StatusBadRequest)
 		return
 	}
-	wk := s.workers[s.next.Add(1)%uint64(len(s.workers))]
+	// The next worker in turn; one that is down is replaced before the request is passed
+	// to it (reassign), once it is registered (newRequest): it waits there for one that
+	// is up, and Close and HoldPass see it.
+	wk := s.slots[s.next.Add(1)%uint64(len(s.slots))].w.Load()
 	q := s.newRequest(wk, offerTrailers(r), !ws)
 	defer s.finish(q)
+	var err error
 
 	if ws {
 		sc := scope(make(py.Tuple, 0, 12), r, hlen)
@@ -1149,8 +1381,15 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if s.onServe != nil {
 			s.onServe(1, q)
 		}
+		if !wk.up() { // it went down since: another worker takes the request (reassign)
+			if wk, err = s.reassign(q, r.Context()); err != nil {
+				refused(w, err)
+				return
+			}
+		}
+		q.passed.Store(true)
 		if wk.detached.Load() { // its loop closed: the post would be discarded
-			unavailable(w)
+			lostAnswer(w, s.lost())
 			return
 		}
 		s.lendHead(new(headLease), sc)
@@ -1195,13 +1434,21 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if s.onServe != nil {
 		s.onServe(1, q)
 	}
+	if !wk.up() { // it went down while the body was read: another worker takes it
+		if wk, err = s.reassign(q, r.Context()); err != nil {
+			fused.Release() // nil does nothing
+			refused(w, err)
+			return
+		}
+	}
+	q.passed.Store(true)
 	if wk.serve != nil {
 		q.prepare(r, hlen, body, more)
 		q.in.fused = fused // released after serve_inline unless converted
-		wk.submit(q)       // refused (an actUnavailable) once the worker detached
+		wk.submit(q)       // refused (Server.lost) once the worker detached
 	} else if wk.detached.Load() { // its loop closed: the post would be discarded
 		fused.Release() // nil does nothing
-		unavailable(w)
+		lostAnswer(w, s.lost())
 		return
 	} else {
 		p := new(requestPost)
@@ -1381,6 +1628,32 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // unavailable answers a request the server does not serve because it is shutting down.
 func unavailable(w http.ResponseWriter) {
 	http.Error(w, "server is shutting down", http.StatusServiceUnavailable)
+}
+
+// noWorker answers a request no worker serves: they all stopped without Close (a failed
+// poll), and a restart failed while it waited for one (pick).
+func noWorker(w http.ResponseWriter) {
+	http.Error(w, "no worker is available", http.StatusServiceUnavailable)
+}
+
+// refused answers a request pick or reassign found no worker for (err): Close began,
+// none is left, or the client went away (nothing to answer).
+func refused(w http.ResponseWriter, err error) {
+	switch err {
+	case errClosing:
+		unavailable(w)
+	case errNoWorker:
+		noWorker(w)
+	}
+}
+
+// lostAnswer answers a request lost with its worker (Server.lost's kind).
+func lostAnswer(w http.ResponseWriter, kind actionKind) {
+	if kind == actFailed {
+		failed(w)
+	} else {
+		unavailable(w)
+	}
 }
 
 // failed answers a request the server could not pass to the application (dropped).
@@ -1771,29 +2044,43 @@ func module() map[string]any {
 				w.serve, w.busy = a[4].NewRef(), true // the loop thread holds it until it waits
 				l.SetHooks(w)
 			}
-			s.workers[i] = w
-			s.attach <- nil
+			l.OnPollFailed(func() { w.down.Store(true) }) // the loop is lost: route around it
+			s.attached(int(i), w)
 			return nil, nil
 		}),
 		// failed(server, index, message): the worker could not start.
 		"failed": py.Func(func(a []*py.Object, _ py.Kwargs) (any, error) {
 			if s := srvOf(a[0]); s != nil {
+				i, _ := a[1].Int64()
 				msg, _ := a[2].GoString()
-				s.attach <- errors.New("asgi: worker failed to start: " + msg)
+				s.wmu.Lock()
+				restart := s.slots[i].ever
+				s.wmu.Unlock()
+				if restart { // detach follows, and decides what next
+					log.Printf("asgi: worker %d failed to restart: %s", i, msg)
+				} else {
+					s.attach <- errors.New("asgi: worker failed to start: " + msg)
+				}
 			}
 			return nil, nil
 		}),
-		// detach(server, index): the worker stopped.
+		// detach(server, index, attached) -> whether to restart: the worker stopped, after
+		// it attached or not. Called on the worker's thread, which runs a new worker if
+		// this returns True.
 		"detach": py.Func(func(a []*py.Object, _ py.Kwargs) (any, error) {
-			if s := srvOf(a[0]); s != nil {
-				i, _ := a[1].Int64()
+			s := srvOf(a[0])
+			if s == nil {
+				return false, nil
+			}
+			i, _ := a[1].Int64()
+			attached, _ := a[2].Truth()
+			if attached {
 				if s.onDetach != nil {
 					s.onDetach()
 				}
-				s.detachWorker(s.workers[i]) // its loop has closed
-				s.detach <- int(i)
+				s.detachWorker(s.slots[i].w.Load()) // its loop has closed
 			}
-			return nil, nil
+			return s.stopped(int(i), attached), nil
 		}),
 		// start(server, h, status, headers, count, trailers)
 		"start": py.Func(func(a []*py.Object, _ py.Kwargs) (any, error) {

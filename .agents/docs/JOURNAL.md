@@ -5293,3 +5293,113 @@ instead of turning the analyzer off, each conversion goes through one helper.
   - The Wine logs show asyncio's "Task was destroyed but it is pending" for
     `run_websocket`. That is `TestWebSocketOutlivesLoop`'s late task, which `asyncio.run`
     never cancels; it is expected.
+
+## 2026-11-27 — tackle-todos round 6: a failed poll restarts its asgi worker; shutdown cancellations stay logged as uvicorn logs them
+
+- **Scope** (user's choice of R and S; I, py allocations, and Q, exact Dropper drops,
+  were not chosen):
+  - R, asgi and aio: a failed poll killed its worker for good;
+  - S, asgi: tasks cancelled at shutdown log "Exception in ASGI application".
+- **S, stock behavior, and the user's decision:**
+  - Stock uvicorn 0.54.0 (`~/.cache/pythago-ci/venv-http`) logs every task it cancels at
+    shutdown at ERROR, with the CancelledError traceback:
+    - HTTP: `h11_impl.py:414-416`, `httptools_impl.py:425-427`;
+    - WebSocket: `websockets_impl.py:260-262`, `wsproto_impl.py:365-366`,
+      `websockets_sansio_impl.py:412-413`.
+  - Before the per-task lines comes one ERROR summary, "Cancel N running task(s),
+    timeout graceful shutdown exceeded" (`server.py:302-305`).
+  - A run of stock uvicorn (h11, `--timeout-graceful-shutdown 1`, SIGINT; logs in
+    `.agents-workspace/tmp/s-log/uv/`) showed exactly that.
+  - The agent wrote a quieter variant: one WARNING summary, and each cancellation at
+    DEBUG, with `TestShutdownCancelLog` and four controls. Asked, the user chose to match
+    uvicorn exactly, so the variant was dropped and pythago keeps its per-task ERROR
+    logging. The TODO item is closed as "stock does the same".
+  - Found meanwhile (TODO): uvicorn's shutdown first gives each open WebSocket close
+    1012 and a queued `websocket.disconnect` (`wsproto_impl.py:206-216`,
+    `websockets_impl.py:152-155`), and cancels only after `timeout_graceful_shutdown`.
+    pythago cancels at once.
+- **R, aio and asgi. Audit:**
+  - A failed `py.From(out)` in `poll` loses the whole batch, not only the posted
+    values:
+    - `evData`: the buffer is back in the pool and the credit returned, so the chunk is
+      lost silently;
+    - `evEOF`, `evError`, `evDrained` and `evClosed` of live transports;
+    - `evFilled`, so a BufferedProtocol read hangs;
+    - `evResolved` and `evExited`;
+    - channel results, already consumed by `python()`.
+  - Only `evReady` survives, because `handed` re-kicks it.
+  - Timers live in Python's heap, but the exception leaves `select()` before
+    `_process_events`.
+  - So catching the error and going on (option c) would leave every waiter above hanging.
+    Converting again isn't possible either, since the values reached have had their
+    callbacks run (aio/drop.go).
+  - `asyncio.run`'s teardown polls again, so requests sent between the failure and
+    detach were still delivered to the dying loop, and got 200, 500 or 503 depending on
+    timing.
+- **R's fix (option a: restart):**
+  - **aio:** `Loop.OnPollFailed(f)` runs f on the loop thread first in poll's error
+    branch, before any Drop. A Drop can answer a client, who may send the next request at
+    once.
+  - **asgi slots:** `Server.workers` became `slots`: an atomic worker pointer, plus
+    `ever`, `since` and `crashes` under the new `wmu`.
+  - **Down:** `worker.down` is set by OnPollFailed and by `closeDone`.
+  - **Routing:** `pick` takes the next worker that is up, or waits for an attach. It
+    fails with 503 "no worker is available" if a restart fails while it waits, or as
+    closing once Close begins.
+  - **Reassign:** ServeHTTP checks `up()` right before it passes a request (after the
+    body read) and reassigns it if its worker is down.
+  - **The walk:** `request.passed` makes `detachWorker`'s walk skip requests that are
+    only registered.
+  - **Statuses:** `Server.lost()` answers 503 "server is shutting down" only during
+    Close, and 500 otherwise.
+  - **Restart:** detach returns whether to restart. `stopped` waits the backoff with
+    the thread state released, and Close's `s.stop` cuts it short.
+    - The backoff is 10 ms, doubling, capped at 5 s, and resets after 30 s of service.
+    - `_thread` in pythago_asgi.py loops while detach says so.
+  - **Close** counts the slots that ever attached, and each such slot's thread signals
+    detach exactly once: live, in its backoff, restarting, or failing to restart. A
+    worker that attaches after Close has begun is posted "s" at once. A second "s" is
+    harmless: `stopping` is checked.
+- **R's tests** (`asgi/restart_test.go`):
+  - `TestRestartAfterFailedPoll`, 1 and 2 workers, requests and WebSocket: the failed
+    request gets 500, the next 20 get 200 and none 503, exactly one restart, then a
+    WebSocket echo, and Close leaves no worker thread.
+  - `TestRestartBackoff`: startups that keep failing give backoffs of 10, 20, 40 and
+    80 ms, spaced out, and a 503 "no worker is available". Recovery then gives 200, and
+    Close cuts a backoff of 160 ms or more short.
+  - `TestCloseDuringRestart`: Close while a restart is in its lifespan startup.
+  - `TestFailedPollUnderLoad`: 8 clients on 2 workers; nothing hangs or gets 503.
+- **Controls** (scratch copies `.agents-workspace/tmp/r-poll/ctl-*`), each failing at run
+  time:
+
+  | Control | Message |
+  |---|---|
+  | C0, the old behavior | inline: `request 1 after the failed poll: status 503, body "server is shutting down\n"; want 200` (the TODO's symptom) |
+  | C1, never restart | `request 0 after the failed poll: … context deadline exceeded`, `restarts [] after one failed poll; want one`, `no restart within 5s` |
+  | C1b, `_thread` never loops | `workers that served once the restart was done: map[w1:32427]; the restarted w3 never did` |
+  | C2, no OnPollFailed | `request N after the failed poll: status 500 …; want 200` (20/20 in both modes) |
+  | C3, no worker says shutdown | `status 503, body "server is shutting down\n"; want 503, "no worker is available\n"` |
+  | C4, attach after Close not stopped | `Close did not return within 5s` |
+  | C5, no backoff growth | `restart backoff 10ms; want 20ms` |
+  | C6, Close waits the backoff out | `Close took 321.200057ms during a restart backoff of 320ms` |
+  | C7, pick ignores failed restarts | `a request with no worker serving: … context deadline exceeded` |
+  | C8, walk takes requests not passed yet | `request N after the failed poll: status 500 …` (30/30) |
+- **Review:**
+  - Close's accounting covers each lifecycle state above.
+  - `attached` can race with Close and post "s" twice; Python ignores the second.
+  - The hot path gains one atomic pointer load (the slot's worker), one atomic load
+    (`down`) and one atomic store (`passed`) per request.
+- **Gate:**
+  - The agent ran on 3.14t: aio and asgi in both modes, plus `PYTHAGO_TEST_FUSION=1`;
+    the new tests `-count=10` (also at `GOMAXPROCS=1`); `TestRestartAfterFailedPoll`
+    `-count=60`.
+  - `ci/unit.sh ft` and `gil`, and `ci/windows-wine.sh ft` and `gil`, passed. Logs:
+    `.agents-workspace/tmp/r6-*.log`.
+  - The tier logs carry the expected "worker N stopped without Close; restarting" lines
+    of the restart tests.
+- **A/B: not run.** The binaries were built (base `git archive` 8410daa, new the working
+  tree, CPython 3.13 image, go1.26.11), but the host stayed saturated: another session's
+  pinned jobs kept cores 3-11 at 96-100%, and a qemu-system-x86 allowed on 0-19 kept
+  15-19 at 20-35%. A 30-minute wait for idle cores ended with them still busy. The user
+  asked to commit without it; TODO.md has an item for the A/B. Round 4's comparable
+  per-request atomics measured 0.993-1.008.

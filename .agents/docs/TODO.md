@@ -229,14 +229,36 @@ Added by good-sleep on 2026-11-17 (journal Work summary, 2026-11-14 to 11-17):
     during Close (`TestDroppedPost`). py copies a lease of 256 B or less into the call's
     arena, as a `[]byte`, which took the headLease's cost on LoopThread hello from 0.991
     to 1.000 (`TestLeaseCopiedThenReleased`).
-  - [ ] **A failed poll kills its asgi worker for good (found 2026-11-27, round 5):** the
-    conversion's `RuntimeError` leaves the loop's `select()` and ends `asyncio.run`; the
-    worker detaches and is never restarted, and the server keeps routing 1/N of requests
-    to it, which get 503 "server is shutting down" although `Close` was never called.
-    Restart the worker or route around it, with a status that does not say shutdown.
-  - [ ] **asgi logs "Exception in ASGI application" with the `CancelledError` traceback
-    for every task cancelled at shutdown** (HTTP and WebSocket; found 2026-11-27). Check
-    what uvicorn logs for a task cancelled at shutdown and match it.
+  - [x] **A failed poll kills its asgi worker for good (found 2026-11-27, round 5):** done
+    2026-11-27 (round 6). aio's `Loop.OnPollFailed` marks the worker down before the
+    poll's Drops. Requests are routed around it (`pick`, `reassign`), and its slot restarts
+    on the same thread with a new loop and its own lifespan startup. The backoff is 10 ms,
+    doubling, capped at 5 s, and reset after 30 s of service. A request that finds no
+    worker waits for one, or gets 503 "no worker is available" if a restart fails first.
+    "server is shutting down" is said only during `Close`; a request lost otherwise gets
+    500. Tests: `TestRestartAfterFailedPoll`, `TestRestartBackoff`,
+    `TestCloseDuringRestart`, `TestFailedPollUnderLoad`. The loop itself can't survive a
+    failed poll: it loses every completion of the batch (journal 2026-11-27, round 6).
+    Left: a crashed worker's lifespan shutdown never runs (asyncio.run cancels main), while
+    its restart runs lifespan startup again.
+  - [x] **asgi logs "Exception in ASGI application" with the `CancelledError` traceback
+    for every task cancelled at shutdown** (HTTP and WebSocket; found 2026-11-27). Closed
+    2026-11-27 (round 6), as stock does the same, by the user's decision. uvicorn 0.54's
+    `run_asgi` (h11 `h11_impl.py:414-416`, httptools `:425-427`, the WebSocket impls) logs
+    every task it cancels at shutdown at ERROR, with the traceback, after one ERROR
+    summary, "Cancel N running task(s), timeout graceful shutdown exceeded"
+    (`server.py:302-305`). A quieter variant (one WARNING, the tracebacks at DEBUG) was
+    written and dropped.
+  - [ ] **WebSockets at Close get no `websocket.disconnect` first (found 2026-11-27):**
+    uvicorn's shutdown sends close 1012 and queues `websocket.disconnect` (1012) for each
+    open WebSocket, then waits for `timeout_graceful_shutdown` before it cancels, so a
+    well-behaved app returns on its own (`wsproto_impl.py:206-216`,
+    `websockets_impl.py:152-155`). pythago cancels the task outright.
+  - [ ] **A/B round 6's worker restart (2026-11-27):** committed without one, as the host
+    was saturated by another session's pinned jobs. The hot path gained one atomic pointer
+    load, one atomic load and one atomic store per request. Run
+    `.agents-workspace/tmp/bench-ab/ab.sh` with the base at 8410daa against round 6's
+    commit, all four modes.
   - [x] **Who releases a value `Loop.Post` never converts (user question 2026-11-26):**
     done 2026-11-26, `aio.Dropper` (aio/drop.go): aio calls `Drop` once on each Dropper
     of a value never delivered; asgi's tracking list is gone. Journal 2026-11-26, "aio
