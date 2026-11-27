@@ -122,7 +122,7 @@ func inlineappServers(t *testing.T, opts asgi.Options) (*httptest.Server, *asgi.
 	ts := httptest.NewServer(s)
 	t.Cleanup(func() {
 		ts.Close()
-		s.Close(context.Background())
+		s.Shutdown(context.Background())
 	})
 	return ts, s
 }

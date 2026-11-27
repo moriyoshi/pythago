@@ -9,6 +9,17 @@
 // With -cert and -key it serves HTTPS, HTTP/2 included; WebSockets over HTTP/2 (RFC 8441)
 // also need GODEBUG=http2xconnect=1 in the environment (Go reads it at start-up).
 //
+// The first SIGINT or SIGTERM (or, in a worker on Windows, the supervisor's stop request)
+// shuts down gracefully, as uvicorn: http.Server.Shutdown drains HTTP requests, and
+// asgi.Server.Shutdown closes WebSockets (1012) and waits for running tasks with no
+// limit. A second SIGINT forces it, as uvicorn's second Ctrl+C: asgi.Server.Close
+// cancels what still runs (a running HTTP request is answered 500) and skips the
+// lifespan shutdown, and once asgi's Shutdown has returned, http.Server.Close cuts the
+// connections http.Server.Shutdown still drains. A SIGTERM never forces: a terminal's Ctrl+C reaches the -processes workers
+// both directly (SIGINT) and from the supervisor (SIGTERM), which must count once. The
+// supervisor itself ignores a second signal, as uvicorn's does; it kills the workers
+// still running 30 s after its first (workers.Options.Grace).
+//
 // PYRUN_ENV=dir uses a venv-like environment (Config.Environment). The native image and
 // stdlib come from the test image, .work/testimage (built with GOWORK=.work/go.work).
 package main
@@ -20,8 +31,10 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/signal"
 	"runtime/pprof"
 	"strconv"
+	"sync/atomic"
 	"time"
 
 	"github.com/moriyoshi/pythago/asgi"
@@ -91,8 +104,19 @@ func main() {
 	hs := &http.Server{Handler: srv, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 2 * time.Minute}
 	ctx, stop := workers.NotifyContext(context.Background()) // SIGINT, SIGTERM, or Spawn's stop pipe (Windows)
 	defer stop()
+	var forced atomic.Bool
 	go func() {
 		<-ctx.Done()
+		// Only a SIGINT that comes after the stop request forces (see the package doc).
+		again := make(chan os.Signal, 1)
+		signal.Notify(again, os.Interrupt)
+		go func() {
+			<-again
+			log.Print("asgiserve: second interrupt: forcing the shutdown")
+			forced.Store(true)
+			srv.Close() // forces the Shutdown below, which returns with it
+		}()
+		log.Print("asgiserve: shutting down (interrupt again to force)")
 		hs.Shutdown(context.Background())
 	}()
 	serve := func() error { return hs.Serve(l) }
@@ -102,8 +126,14 @@ func main() {
 	if err := serve(); err != nil && err != http.ErrServerClosed {
 		log.Fatal(err)
 	}
-	if err := srv.Close(context.Background()); err != nil {
+	if err := srv.Shutdown(context.Background()); err != nil {
 		log.Print(err)
+	}
+	if forced.Load() {
+		// What hs.Shutdown still drains: the tasks have ended, and each request was
+		// answered (500 for a cancelled one); a response still being written is cut.
+		// Not before: the 500s would be cut too.
+		hs.Close()
 	}
 	if err := py.Finalize(); err != nil {
 		log.Print(err)

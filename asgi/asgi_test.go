@@ -29,7 +29,7 @@ const testapp = `
 import asyncio, gc, json, threading, time, weakref
 
 disconnects = []
-slow_teardown = 0.0  # TestCloseJoinsWorkers: seconds each worker thread's teardown takes
+slow_teardown = 0.0  # TestShutdownJoinsWorkers: seconds each worker thread's teardown takes
 _worker_local = threading.local()
 
 async def wait_unreferenced():
@@ -237,21 +237,22 @@ var srv *asgi.Server
 
 func config() py.Config {
 	cfg := py.Config{Files: fstest.MapFS{
-		"testapp.py":    {Data: []byte("from trailerapp import trailer_routes\nfrom wsapp import ws_routes, ws_errors\n" + testapp)},
-		"trailerapp.py": {Data: []byte(trailerapp)},
-		"wsapp.py":      {Data: []byte(wsapp)},
-		"inlineapp.py":  {Data: []byte(inlineapp)},
-		"ioapp.py":      {Data: []byte(ioapp)},
-		"allocapp.py":   {Data: []byte(allocapp)},
-		"heldbody.py":   {Data: []byte(heldbody)},
-		"uploadecho.py": {Data: []byte(uploadecho)},
-		"fusedecho.py":  {Data: []byte(fusedecho)},
-		"dropapp.py":    {Data: []byte(dropapp)},
-		"sharedapp.py":  {Data: []byte(sharedapp)},
-		"recycleapp.py": {Data: []byte(recycleapp)},
-		"wheelsapp.py":  {Data: []byte(wheelsapp)},
-		"closeapp.py":   {Data: []byte(closeapp)},
-		"restartapp.py": {Data: []byte(restartapp)},
+		"testapp.py":     {Data: []byte("from trailerapp import trailer_routes\nfrom wsapp import ws_routes, ws_errors\n" + testapp)},
+		"trailerapp.py":  {Data: []byte(trailerapp)},
+		"wsapp.py":       {Data: []byte(wsapp)},
+		"inlineapp.py":   {Data: []byte(inlineapp)},
+		"ioapp.py":       {Data: []byte(ioapp)},
+		"allocapp.py":    {Data: []byte(allocapp)},
+		"heldbody.py":    {Data: []byte(heldbody)},
+		"uploadecho.py":  {Data: []byte(uploadecho)},
+		"fusedecho.py":   {Data: []byte(fusedecho)},
+		"dropapp.py":     {Data: []byte(dropapp)},
+		"sharedapp.py":   {Data: []byte(sharedapp)},
+		"recycleapp.py":  {Data: []byte(recycleapp)},
+		"wheelsapp.py":   {Data: []byte(wheelsapp)},
+		"closeapp.py":    {Data: []byte(closeapp)},
+		"restartapp.py":  {Data: []byte(restartapp)},
+		"shutdownapp.py": {Data: []byte(shutdownapp)},
 	}}
 	asgi.Configure(&cfg)
 	// PYTHAGO_TEST_FUSION=1 runs the tests with the fusion on (Config.FusedBytes, 16 MiB).
@@ -299,9 +300,9 @@ func TestMain(m *testing.M) {
 	}
 	disarm()
 	code := m.Run()
-	testwatch.Arm("Close and py.Finalize") // armed through os.Exit
-	if err := srv.Close(context.Background()); err != nil {
-		fmt.Println("Close:", err)
+	testwatch.Arm("Shutdown and py.Finalize") // armed through os.Exit
+	if err := srv.Shutdown(context.Background()); err != nil {
+		fmt.Println("Shutdown:", err)
 		code = 1
 	}
 	if err := py.Finalize(); err != nil {
@@ -509,11 +510,11 @@ func TestConcurrent(t *testing.T) {
 	}
 }
 
-// TestCloseJoinsWorkers: when Close returns, the server's worker threads have exited,
+// TestShutdownJoinsWorkers: when Shutdown returns, the server's worker threads have exited,
 // CPython's teardown of their thread states included. A worker still tearing down when
 // Py_FinalizeEx runs can have its thread state cleared twice (3.14t crashed in
 // _Py_brc_remove_thread at finalization on darwin).
-func TestCloseJoinsWorkers(t *testing.T) {
+func TestShutdownJoinsWorkers(t *testing.T) {
 	for _, loopThread := range []bool{false, true} {
 		// The server's own Thread objects, as pythago_asgi.start recorded them: the entry
 		// New adds to _threads (names prove nothing; any thread may take any name).
@@ -522,7 +523,7 @@ func TestCloseJoinsWorkers(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
-		// Each worker's teardown takes 0.2 s, so a Close that does not wait for it is seen.
+		// Each worker's teardown takes 0.2 s, so a Shutdown that does not wait for it is seen.
 		setSlow := func(d string) {
 			if err := py.Do(func() error { return py.Exec("import testapp\ntestapp.slow_teardown = " + d) }); err != nil {
 				t.Fatal(err)
@@ -562,7 +563,7 @@ _close_join = list(pythago_asgi._threads[_close_new[0]]) if len(_close_new) == 1
 			}
 		}
 		ts.Close()
-		if err := s.Close(context.Background()); err != nil {
+		if err := s.Shutdown(context.Background()); err != nil {
 			t.Fatal(err)
 		}
 		var alive int64
@@ -578,17 +579,17 @@ _close_join = list(pythago_asgi._threads[_close_new[0]]) if len(_close_new) == 1
 			t.Fatal(err)
 		}
 		if alive != 0 {
-			t.Errorf("LoopThread %v: %d worker threads still running when Close returned", loopThread, alive)
+			t.Errorf("LoopThread %v: %d worker threads still running when Shutdown returned", loopThread, alive)
 		}
 	}
 }
 
-// TestCloseReleasesWorkers: once Close returns, nothing in Go keeps a worker's Python
+// TestShutdownReleasesWorkers: once Shutdown returns, nothing in Go keeps a worker's Python
 // state alive. Inline, attach hands Go the worker's serve_inline (a bound method, which
 // holds the _Worker and through it the application, the loop and the requests' map);
 // detach must close it. The Server stays reachable throughout, as a caller's would: the
-// garbage collector's cleanup of the reference must not stand in for Close.
-func TestCloseReleasesWorkers(t *testing.T) {
+// garbage collector's cleanup of the reference must not stand in for Shutdown.
+func TestShutdownReleasesWorkers(t *testing.T) {
 	for _, loopThread := range []bool{false, true} {
 		if err := py.Do(func() error {
 			return py.Exec("import pythago_asgi\n_rel_before = set(pythago_asgi._threads)")
@@ -632,7 +633,7 @@ _rel_workers = [weakref.ref(o) for o in gc.get_objects()
 			resp.Body.Close()
 		}
 		ts.Close()
-		if err := s.Close(context.Background()); err != nil {
+		if err := s.Shutdown(context.Background()); err != nil {
 			t.Fatal(err)
 		}
 		var alive string
@@ -650,7 +651,7 @@ _rel_workers = [weakref.ref(o) for o in gc.get_objects()
 			t.Fatal(err)
 		}
 		if alive != "" {
-			t.Errorf("LoopThread %v: after Close, %s", loopThread, alive)
+			t.Errorf("LoopThread %v: after Shutdown, %s", loopThread, alive)
 		}
 		runtime.KeepAlive(s)
 	}

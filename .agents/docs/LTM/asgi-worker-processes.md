@@ -68,7 +68,8 @@ if l == nil && processes > 1 {
 if l == nil { l, err = net.Listen("tcp", addr) }
 py.Init(cfg); srv, err := asgi.New("app:app", opts); http.Serve(l, srv)
 ```
-Workers must shut down on SIGTERM (`http.Server.Shutdown`, then `Server.Close`).
+Workers must shut down on SIGTERM (`http.Server.Shutdown`, then asgi's `Server.Shutdown`
+or wsgi's `Server.Close`).
 
 ### Supervision mechanics
 - `Spawn` requires a listener with `File()`; otherwise

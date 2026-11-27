@@ -20,17 +20,17 @@
 //		return
 //	}
 //	if l == nil { l, err = net.Listen("tcp", addr) }
-//	py.Init(cfg); srv, err := wsgi.New("app:app", opts)
+//	py.Init(cfg); srv, err := asgi.New("app:app", opts)
 //	hs := &http.Server{Handler: srv}
 //	ctx, stop := workers.NotifyContext(context.Background())
 //	defer stop()
-//	go func() { <-ctx.Done(); hs.Shutdown(context.Background()); srv.Close(context.Background()) }()
+//	go func() { <-ctx.Done(); hs.Shutdown(context.Background()); srv.Shutdown(context.Background()) }()
 //	hs.Serve(l)
 //
 // Workers must shut down when NotifyContext's context is done (http.Server.Shutdown,
-// then the server's Close): on SIGTERM, which a worker also gets when the supervisor dies
-// (on Linux from the parent-death signal, on darwin from a watch on the parent that
-// InheritedListener starts). Windows has no SIGTERM to send: there a worker inherits the
+// then the server's own: asgi.Server.Shutdown, wsgi.Server.Close): on SIGTERM, which a
+// worker also gets when the supervisor dies (on Linux from the parent-death signal, on
+// darwin from a watch on the parent that InheritedListener starts). Windows has no SIGTERM to send: there a worker inherits the
 // listening socket and the read end of a pipe that only the supervisor can write, and
 // the pipe's closing (Spawn asks it to stop, or the supervisor exits) is the stop request.
 package workers
@@ -77,7 +77,8 @@ func InheritedListener() (net.Listener, error) {
 // NotifyContext returns a context that is done when this process is asked to stop: on
 // SIGINT or SIGTERM, which Spawn sends its workers, and in a worker on Windows, which has
 // no SIGTERM to send, when Spawn asks it to stop or exits. A worker's main uses it to
-// know when to shut down (http.Server.Shutdown, then the server's Close).
+// know when to shut down (http.Server.Shutdown, then the server's own: asgi's Shutdown,
+// wsgi's Close).
 func NotifyContext(parent context.Context) (context.Context, context.CancelFunc) {
 	ctx, stop := signal.NotifyContext(parent, os.Interrupt, syscall.SIGTERM)
 	go func() {

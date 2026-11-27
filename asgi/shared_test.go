@@ -79,7 +79,7 @@ func testSharedScopeValues(t *testing.T, loopThread bool) {
 		t.Fatal(err)
 	}
 	ts := httptest.NewServer(s)
-	defer s.Close(context.Background())
+	defer s.Shutdown(context.Background())
 	defer ts.Close()
 	_, portStr, _ := net.SplitHostPort(ts.Listener.Addr().String())
 	port, _ := strconv.Atoi(portStr)

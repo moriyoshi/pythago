@@ -5403,3 +5403,337 @@ instead of turning the analyzer off, each conversion goes through one helper.
   15-19 at 20-35%. A 30-minute wait for idle cores ended with them still busy. The user
   asked to commit without it; TODO.md has an item for the A/B. Round 4's comparable
   per-request atomics measured 0.993-1.008.
+
+## 2026-11-27 — tackle-todos round 7: asgi stops as uvicorn does, through an http.Server-style pair: Shutdown(ctx) (WebSocket 1012 and disconnect, a grace, lifespan last) and Close() (the second Ctrl+C)
+
+- **Reading note:** the first three parts below are in the order they were done, and use
+  the names of the time: `Close(ctx)` for what is now `Shutdown(ctx)`, and `Force()` for
+  what is now `Close()`. The last part renames them.
+
+- **Scope** (user's choice of T; I, py allocations, and Q, exact Dropper drops, were not
+  chosen): WebSockets at `Close` got no `websocket.disconnect` first, and the lifespan
+  shutdown of a crashed worker (audit only).
+- **Audit, pythago before:**
+  - `Close` posted `("s",)` to each live worker. `_Worker.main` returned from
+    `await self.stopping` and ran the lifespan shutdown at once, with request and
+    WebSocket tasks still running. `asyncio.run` then cancelled them.
+  - A cancelled WebSocket task logged "Exception in ASGI application" and closed with
+    1012 (`ws.fail`). The application never received `websocket.disconnect`.
+  - So the order was lifespan shutdown, then cancel. Stock is the reverse.
+- **Audit, stock uvicorn 0.54.0** (`~/.cache/pythago-ci/venv-uvicorn`, websockets 17.4, so
+  `websockets_sansio_impl`):
+  - `server.py:281-312` `shutdown()`:
+    1. close the listeners;
+    2. `connection.shutdown()` on each connection;
+    3. `sleep(0.1)`;
+    4. `wait_for(_wait_tasks_to_complete, timeout_graceful_shutdown)`;
+    5. on timeout, log "Cancel N running task(s), timeout graceful shutdown exceeded"
+       and cancel each task without awaiting it;
+    6. lifespan shutdown, unless a second signal set `force_exit`.
+  - `timeout_graceful_shutdown` defaults to None, no limit (`config.py:236`).
+  - WebSocket `shutdown()` (`websockets_sansio_impl.py:177-192`, `wsproto_impl.py:206-220`)
+    queues `websocket.disconnect` with code 1012, sends a 1012 close and closes the
+    transport. `connection_lost` queues a second disconnect, 1005. The older
+    `websockets_impl` uses `fail_connection(1012)` (`:152-155`), and its receive returns
+    1012 while closing (`:384-385`). A handshake not yet complete gets a 500.
+  - HTTP, h11 `shutdown` (`h11_impl.py:336-345`): idle connections close; in-flight ones
+    finish with `Connection: close`.
+  - A run confirmed it (`.agents-workspace/tmp/t-ws/uv/run.sh`, h11, SIGINT, logs
+    `uv-grace1.log`, `uv-nograce.log`, `cli-*.log`). The apps were a polite WebSocket, a
+    rude WebSocket, and HTTP requests sleeping 0.8 s and 3 s.
+    - With `--timeout-graceful-shutdown 1`:
+      - Both clients saw 1012 at once, and both apps got disconnect 1012. The polite one
+        returned, the rude one's next receive got 1005.
+      - The 0.8 s request got 200 with `Connection: close`.
+      - At about 1.1 s, "Cancel 2 running task(s)" was logged. The rude WebSocket and the
+        3 s request were cancelled, each logging "Exception in ASGI application", and
+        the 3 s request got 500.
+      - The lifespan shutdown ran after that.
+    - Without the flag, the 3 s request got 200, then uvicorn waited on "Waiting for
+      background tasks" until killed.
+- **Fix:**
+  - `asgi.Options.ShutdownGrace time.Duration`, uvicorn's `--timeout-graceful-shutdown`.
+    Zero, the default, sets no limit, as uvicorn's default does; a negative grace
+    cancels at once.
+    - **The user's decision:** keep no limit as the default. `Close(context.Background())`
+      used to cancel running tasks at once, and now waits for them.
+    - `asgiserve` calls it that way, so on SIGINT it waits for an application that never
+      returns. uvicorn's way out of that is a second Ctrl+C; asgiserve has none, and got
+      no flag.
+  - `Close` posts `("s", grace)` (`stopMsg`: None, seconds, or 0.0 when negative or cut).
+    If its ctx ends, `cutGrace` posts `("c",)` to each live worker, and `Close` returns
+    `ctx.Err()`; the workers go on with the cancel and the lifespan shutdown on their own.
+    A worker that attaches after the cut gets no grace.
+  - `pythago_asgi.py`:
+    - `main` runs `await self.drain(await self.stopping)`, then the lifespan shutdown.
+    - `drain(grace)`:
+      - It calls `_WebSocket.shutdown()` on each request: a CONNECTED one is closed with
+        `close_quietly(1012)`, which sends the close and makes 1012 the disconnect the
+        application receives, after the messages already queued.
+      - It waits for every running request and WebSocket task, up to the deadline or the
+        cut, and looks again for tasks that came in meanwhile.
+      - Then it logs uvicorn's Cancel message and cancels what is left, with uvicorn's
+        message, without awaiting.
+    - A WebSocket accepted while draining is closed the same way at once.
+    - The grace covers HTTP tasks too, as stock's does.
+  - The per-request path is untouched; the accept path gains one attribute check.
+  - **Deviation:** a handshake still CONNECTING at `Close` gets no 500. The application
+    may still accept it, and it is then closed with 1012 at once. Requests arriving after
+    `Close` begins still get 503.
+  - Also fixed: the `_pythago_asgi` typing stub's `detach` was still
+    `(server, index) -> None` from before round 6, and `ci/typecheck.sh` failed on HEAD
+    because of it.
+  - Docs: the package doc, the `ShutdownGrace` and `Close` comments, and README.md.
+- **Existing tests that relied on the immediate cancel:**
+  - `TestDroppedReceivePost` and `TestWebSocketOutlivesLoop` use `ShutdownGrace: -1`.
+  - `/linger` in closeapp ignores the disconnect and counts its cancellations. The test
+    releases the late handshake at the second one (asyncio.run's), so it still lands
+    during asyncio.run's cancellation. It expects 1012 when `Close` begins.
+  - A probe with a finite default grace showed no other test leaving tasks running at
+    `Close`.
+- **Tests** (`asgi/shutdown_test.go`, app `shutdownapp`):
+  - Each test waits for the application to record disconnect 1012 before reading the
+    client's close. A client that reads echoes the close, and Go's reader then reports
+    1012 to the application on its own, which hid a missing disconnect in the first round
+    of controls.
+  - `TestShutdownPoliteWebSocket` (grace 5 s, an HTTP request sleeping 0.3 s at `Close`):
+    - the application gets disconnect 1012 and returns, and the client sees 1012;
+    - `Close` returns before the grace ends, and the HTTP request gets 200;
+    - the lifespan shutdown comes last;
+    - nothing is cancelled or logged.
+  - `TestShutdownRudeWebSocket` (grace 300 ms): the events are exactly disconnect 1012,
+    cancelled, lifespan shutdown. The client sees 1012. `Close` takes at least the grace
+    and less than grace + 5 s, and the Cancel line and one "Exception in ASGI
+    application" are logged.
+  - `TestShutdownCutByContext` (no limit, ctx 300 ms): `Close` returns `DeadlineExceeded`
+    no earlier than 300 ms. The task is then cancelled, the lifespan shutdown runs, and
+    the worker thread exits.
+  - `TestShutdownLateAccept`: a handshake held until the grace has begun is accepted and
+    closed with 1012 at once, and its application gets disconnect 1012. `Close` keeps
+    waiting for `/stubborn` and returns nil once it is told to finish.
+- **Controls** (scratch copies `.agents-workspace/tmp/t-ws/ctl-*`; scripts
+  `t-ws/ctl/patch.py`, `t-ws/ctl/run.sh`; log `t-ws/ctl/ctl-all.log`), each failing at run
+  time:
+
+  | Control | Message |
+  |---|---|
+  | no shutdown (no close, no disconnect) | all 4 tests: `no "… disconnect 1012" within 5s`, e.g. events `["rude cancelled" "lifespan.shutdown"]` |
+  | no disconnect (close frame only) | all 4: `no "polite disconnect 1012" within 5s; events ["http slept"]` |
+  | no grace (cancel at once) | all 4: `no "… disconnect 1012"`, events `polite cancelled`, `http cancelled` |
+  | 50 ms grace, option ignored | Polite: `the HTTP request running at Close: 500 …; want 200`; Rude: `Close took 51ms, less than the grace (300ms)`; Cut: `Close: <nil> after 51ms; want context.DeadlineExceeded` |
+  | code 1001 | all 4: events `["polite disconnect 1001" …]` |
+  | no limit, option ignored | Rude: `Close did not return within 5.3s: the grace was not bounded` |
+  | `"c"` never posted | Cut: `no "rude cancelled" within 5s; events ["rude disconnect 1012"]` |
+  | no close at a draining accept | LateAccept: `no "polite disconnect 1012" within 5s` |
+  | lifespan shutdown first (the old order) | Polite: `want the lifespan shutdown last`; Rude and Cut: `events ["lifespan.shutdown" "rude disconnect 1012" "rude cancelled"]` |
+  | the grace waits for WebSockets only | Polite: `HTTP request running at Close: 500; want 200` |
+  | Go's 1012 at `actUnavailable` removed | `TestWebSocketOutlivesLoop/accepted`: `… EOF; want close 1012`: the adapted test still reaches the Go detach path |
+- **Force shutdown, as first built as `Force()` (the user's request after the grace's
+  default was decided):**
+  - Stock uvicorn 0.54 (runs: `.agents-workspace/tmp/t-ws/uv/force.sh`, logs `*.uv.log`,
+    `*.cli.log`):
+    - `server.py:351-356` `handle_exit`: only a SIGINT after `should_exit` sets
+      `force_exit`; a second SIGTERM only sets `should_exit` again (`term-term`: still
+      waiting 4 s later).
+    - `server.py:313-330`: the waits end once `force_exit` is set, so no "Cancel N" line
+      is logged; `:310` skips the lifespan shutdown. `asyncio.run`'s teardown cancels the
+      tasks: in `int-int`, the rude WebSocket and the 3 s request log CancelledError, the
+      request gets 500, and the lifespan task logs INFO "ASGI 'lifespan' protocol appears
+      unsupported."
+    - `supervisors/multiprocess.py`: the first signal leaves the loop (`:203`), sends one
+      SIGTERM per child (`:101-112`) and joins with no limit (`:207-208`); a second
+      signal is queued (`:157`) and never handled. Two SIGINTs to the parent pid left the
+      children hanging; two to the process group, as a terminal sends them, forced the
+      children at the second.
+  - `asgi.Server.Force()`:
+    - It makes a Close that is running, or still to come, finish at once: the grace
+      ends, the lifespan shutdown is skipped (or abandoned if begun), and what still
+      runs is cancelled by `asyncio.run`'s teardown. Close still waits for the worker
+      threads and returns nil, so `py.Finalize` can follow.
+    - Go: a `forced` flag; `stopMsg` posts `("s", grace, forced)`; once Close has begun,
+      Force posts `("f",)` to each live worker under `wmu`. Before Close it only marks
+      the server. Twice is a no-op. After Close's ctx cut it still stops the workers,
+      with nothing waiting for them.
+    - Python: `force()` sets `forced` and `cut`; drain returns without cancelling when
+      forced; main skips the lifespan shutdown, or runs it as a task raced against
+      `forced`; a lifespan cancelled at force logs INFO "ASGI lifespan cancelled: forced
+      shutdown".
+    - drain logs INFO "Waiting for N running task(s) to complete" once, uvicorn's line
+      without "(CTRL+C to force quit)", since what forces is the program's choice.
+  - asgiserve:
+    - After the first stop request it logs "shutting down (interrupt again to force)" and
+      watches for a SIGINT. A second SIGINT logs "second interrupt: forcing the shutdown"
+      and calls `srv.Force()`.
+    - Once `srv.Close` returns, it calls `hs.Close()`, which cuts what `hs.Shutdown` still
+      drains. Calling it before Force cut the cancelled request's 500 (the client saw a
+      reset).
+    - A SIGTERM never forces, as in stock. With `-processes`, one terminal Ctrl+C reaches
+      each worker as the terminal's SIGINT and the supervisor's SIGTERM. The
+      serve-any-second control below shows that counting both forces at the first Ctrl+C.
+  - Departures from stock:
+    - Force abandons a lifespan shutdown already running; stock's force doesn't
+      interrupt one.
+    - INFO "forced shutdown" instead of "appears unsupported".
+    - The wait line has no CTRL+C.
+    - Spawn's supervisor ignores a second signal, as uvicorn's does, but SIGKILLs the
+      workers still running after `workers.Options.Grace` (30 s), where uvicorn joins
+      with no limit.
+    - Windows: a console Ctrl+C reaches every process as `os.Interrupt`, but the stop
+      pipe is one-shot (EOF), so a supervisor can't send a second, forcing stop request
+      (TODO).
+  - Tests:
+    - `asgi/shutdown_test.go`:
+      - `TestShutdownForce`: no limit, a rude WebSocket and a running request; Close is
+        still waiting at 200 ms. After Force it returns nil. The request gets 500, both
+        tasks are cancelled, and there is no lifespan shutdown and no "Cancel" line. A
+        second Force is harmless.
+      - `TestShutdownForceFirst`: Force before Close.
+      - `TestShutdownForceReturning`: Force while an app that got the disconnect is
+        still returning.
+      - `TestShutdownForceLifespan`: a hanging lifespan shutdown is abandoned.
+      - `TestShutdownCutThenForce`: after the ctx cut, Force makes the worker stuck in its
+        lifespan shutdown exit.
+    - `asgi/restart_test.go`:
+      - `TestCloseDuringRestart` now asserts 1 lifespan shutdown;
+      - the new `TestForceDuringRestart` asserts 0.
+    - `internal/tools/asgiserve/main_test.go` (not Windows; the test binary re-runs as
+      asgiserve, `-workers 1`, own process group):
+      - `TestForceOnSecondInterrupt`: after the first SIGINT the client sees 1012 and the
+        process keeps running; the second SIGINT gives exit 0, a cancelled WebSocket and
+        HTTP request, a 500 and no lifespan shutdown.
+      - `TestSecondTermDoesNotForce`.
+      - `TestForceWorkersOnSecondCtrlC` (`-processes 2`, group SIGINTs): the first
+        Ctrl+C lets the running request finish with 200, the second ends everything with
+        0.
+    - The log capture ignores records carrying GeneratorExit. At `-count=10`, the pending
+      `run_websocket` tasks left by `TestWebSocketOutlivesLoop`'s closed loops were
+      collected during later tests and logged "Exception in ASGI application"
+      (pre-existing, TODO).
+    - On 3.14t, asgiserve defaults to one loop per core, and the idle loops' lifespan
+      shutdowns interleaved their prints, so the e2e tests pass `-workers 1`.
+  - Controls (`t-ws/ctl/run.sh`, `patch.py`, log `ctl/ctl-force.log`), each failing at
+    run time:
+
+    | Control | Message |
+    |---|---|
+    | drain cancels on force | Force: `logged ["Cancel 2 running task(s)..."]; Force cancels no tasks itself` |
+    | lifespan shutdown runs anyway | Force, ForceFirst, ForceReturning: `…the lifespan shutdown ran; Force skips it`; ForceLifespan: `Close did not return within 5s: Force did not abandon the lifespan shutdown`; CutThenForce: `3 asgi worker threads 5s later; want 2` |
+    | "f" doesn't set `cut` | Force, ForceReturning: `Close did not return within 5s: Force did not end it` |
+    | Go posts no "f" | Force, ForceReturning: `…Force did not end it`; ForceLifespan: `…did not abandon`; CutThenForce: threads still alive |
+    | "s" ignores an earlier Force | ForceDuringRestart: `1 lifespan shutdowns ran; want 0`; ForceFirst: `…want "rude cancelled" and no lifespan shutdown` |
+    | lifespan not abandoned | ForceLifespan: `…did not abandon the lifespan shutdown`; CutThenForce: `3 asgi worker threads 5s later; want 2` |
+    | lifespan cancellation logged as an error | Force: `logged ["Exception in ASGI lifespan"]…`; ForceLifespan: `want the lifespan's cancellation once, at INFO` |
+    | any second signal forces | SecondTerm: `asgiserve exited (<nil>) after two SIGTERMs`; WorkersCtrlC: `the HTTP request running at the first Ctrl+C: "500..."; want 200`, `exited after one Ctrl+C` |
+    | second SIGINT doesn't call Force | all three asgiserve tests: `asgiserve still running 10s after the second SIGINT / Ctrl+C` |
+- **The rename: `Shutdown(ctx)` and `Close()`, as `http.Server`'s pair** (the user rejected
+  `Force()` as a name; `Shutdown()` for the force was declined because net/http's
+  `Shutdown` is the graceful one, and the user chose the net/http-style pair, a breaking
+  change for every `Close(ctx)` caller):
+  - `Shutdown(ctx) error` is the old `Close(ctx)`. If ctx ends, it cuts the grace and
+    returns `ctx.Err()`; the workers go on in the background, and `Close` still stops
+    them. Forced by a `Close`, it returns nil once the threads have exited, as
+    `http.Server.Shutdown` does when `Close` cuts its connections.
+  - `Close() error` is the old `Force()` plus the wait:
+    - With no `Shutdown`, it stops at once: 503 for new requests, 1012 for WebSockets
+      (their disconnect is queued, but the task is cancelled before it can act), no
+      grace and no lifespan shutdown.
+    - During a `Shutdown`, running or cut by its ctx, it ends the grace and skips, or
+      abandons, the lifespan shutdown.
+    - It returns once the threads have exited.
+  - Once the server has stopped, either call returns that stop's result at once (nil, or
+    the error of joining the threads). So `defer srv.Close()` next to `Shutdown` is
+    harmless, as net/http's `Close` after `Shutdown` is (the user's requirement).
+  - No hidden timeout: an application that swallows `CancelledError` holds `Close` with
+    no limit; a `Shutdown` with a deadline alongside it bounds the caller's wait.
+  - Go:
+    - `begin()` starts the stop once, for both, under `wmu`: it sets `closing` (now
+      under `wmu`, so `force` and `begin` agree on "f" or a forced "s"), posts
+      `stopMsg`, closes `stop` and starts `wait(n)`.
+    - `wait(n)` takes the detaches, joins the threads (`pythago_asgi.join`, no
+      deadline), `closeRoots`, `unregister`, sets `doneErr` and closes `done`.
+    - `Shutdown` selects on `done` and ctx (`cutGrace`); `Close` is `force()`,
+      `begin()`, `<-done`.
+    - A change from before: a cut `Close(ctx)` unregistered the server at once, so the
+      workers still running found no server for their calls. Now it is unregistered
+      once the threads have joined.
+    - If `py.Finalize` ran after an ignored cut, `join`'s `py.Do` gives `ErrNotRunning`,
+      which becomes `doneErr`.
+  - `New`'s failure path uses `Shutdown(context.Background())`, so workers whose
+    lifespan startup ran get their lifespan shutdown.
+  - asgiserve:
+    - First signal: `hs.Shutdown`, then `srv.Shutdown(context.Background())`.
+    - Second SIGINT: `srv.Close()`.
+    - `hs.Close()` follows once `srv.Shutdown` has returned.
+  - Docs:
+    - The package, method and field docs, and README.md.
+    - `workers/workers.go`'s doc example. It called `srv.Close(context.Background())` on a
+      `wsgi.Server`, whose `Close` takes no ctx, so it never compiled; it now uses
+      `asgi.New` and `Shutdown`.
+    - LTM `asgi-server-protocol.md` and `asgi-worker-processes.md`.
+  - Tests:
+    - Every graceful `s.Close(ctx)` in the asgi tests is now `s.Shutdown(ctx)`.
+    - Renamed:
+
+      | Old | New |
+      |---|---|
+      | TestCloseJoinsWorkers, TestCloseReleasesWorkers | TestShutdownJoinsWorkers, TestShutdownReleasesWorkers |
+      | TestCloseDuringRestart | TestShutdownDuringRestart |
+      | TestForceDuringRestart | TestCloseDuringRestart |
+      | TestShutdownForce | TestCloseDuringShutdown |
+      | TestShutdownForceFirst | TestCloseWithoutShutdown |
+      | TestShutdownForceReturning | TestCloseWhileReturning |
+      | TestShutdownForceLifespan | TestCloseAbandonsLifespanShutdown |
+      | TestShutdownCutThenForce | TestCloseAfterShutdownCut |
+
+    - What they check:
+      - `TestCloseWithoutShutdown`: a rude WebSocket and a running request. `Close`
+        returns nil with the thread already gone, the client sees 1012, and the request
+        gets 500. No lifespan shutdown and no "Cancel" line. A request afterwards gets
+        503, and `Close` and `Shutdown` again return at once.
+      - `TestCloseAfterShutdown` (new): after `Shutdown` returned nil, `Close`, `Close`
+        and `Shutdown` each return nil within 1 s; the lifespan shutdown ran once.
+      - `TestCloseTwice` (new): two concurrent `Close`s during a `Shutdown`, then a
+        third; each returns nil, and only once the thread has exited.
+      - `TestCloseAfterShutdownCut`: `Close` returns nil with the stuck worker's thread
+        gone, then again at once.
+  - Controls (`t-ws/ctl/run.sh`, `patch.py`, log `ctl/ctl-close.log`), each failing at
+    run time; the force controls above were re-run on the renamed tests too:
+
+    | Control | Message |
+    |---|---|
+    | Close doesn't force a running Shutdown | CloseDuringShutdown, CloseWhileReturning, CloseTwice: `the stop did not return within 5s: Close did not force the Shutdown`; CloseWithoutShutdown: `…Close gave a grace`; CloseDuringRestart: `1 lifespan shutdowns ran; want 0 (Close: true)` |
+    | Close without Shutdown runs the lifespan shutdown | CloseWithoutShutdown: `events ["rude cancelled" "http cancelled" "lifespan.shutdown"]: the lifespan shutdown ran; Close skips it` |
+    | Close returns before the threads exit | CloseDuringShutdown, CloseWithoutShutdown, AfterShutdownCut, CloseTwice: `2 asgi worker threads when Close returned; want 1: it returned before they exited` |
+    | Close of a stopped server returns an error | CloseAfterShutdown: `Close: asgi: server closed after 5.056µs; want nil` |
+    | Close after a ctx cut doesn't force | AfterShutdownCut: `the stop did not return within 5s: Close did not stop the worker Shutdown left` |
+    | a second Close returns at once | CloseTwice: `2 asgi worker threads when a Close returned; want 1: it returned before they exited` |
+    | second SIGINT doesn't call `srv.Close` | all three asgiserve tests: `asgiserve still running 10s after the second SIGINT / Ctrl+C` |
+- **A crashed worker's lifespan shutdown (round 6's leftover), audit only:**
+  - Stock does the same as pythago.
+    - `.agents-workspace/tmp/t-ws/uvcrash/` raised KeyboardInterrupt out of uvicorn's
+      `run_forever`, standing in for a failed poll. `asyncio.run` cancelled `serve`, and
+      `Server._serve` (`server.py:105-109`) has no `try/finally` around `shutdown()`. No
+      `lifespan.shutdown` was sent.
+    - With `--workers 2`, `supervisors/multiprocess.py:214-239` logged "Child process
+      died" and started a new process, which ran the lifespan startup again.
+    - gunicorn 27's arbiter (`arbiter.py:624`, `694`, `778`) replaces a dead
+      UvicornWorker the same way.
+  - A loop whose poll failed can't run a lifespan shutdown reliably anyway. Kept, and
+    the TODO is closed.
+- **A/B:** not run. The change is on the shutdown path only, and the host is still
+  saturated by other sessions' jobs.
+- **Gate:**
+  - The agent ran on 3.13 and 3.14t:
+    - `gofmt`, `go vet ./asgi ./internal/tools/asgiserve` and `ci/typecheck.sh`;
+    - the asgi suite inline, with `PYTHAGO_ASGI_LOOP_THREAD=1`, with
+      `PYTHAGO_TEST_FUSION=1`, and with fusion plus the loop thread;
+    - the new and changed tests `-count=10` inline, with the loop thread, at
+      `GOMAXPROCS=1` (both modes) and with fusion;
+    - asgiserve `-count=10`, also at `GOMAXPROCS=1`; `go test ./workers`.
+  - Superseded tier runs: `ci/unit.sh ft` passed on the tree before Force, and `ft` and
+    `gil` on the `Force()` tree; those runs were stopped and repeated on the final tree.
+  - On the final tree, `ci/unit.sh ft` and `gil`, `ci/windows-wine.sh ft` and `gil`, and
+    `ci/typecheck.sh` passed. Logs: `.agents-workspace/tmp/r7-*.log`. The Wine logs show
+    "Task was destroyed but it is pending" for `run_websocket`: `TestWebSocketOutlivesLoop`'s
+    late task, as in round 5.
+  - `-race` was not run: it needs cgo.

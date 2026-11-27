@@ -68,7 +68,7 @@ func (s *Server) openInRoots(path string, flags int) (*os.File, error) {
 	return nil, fmt.Errorf("pathsend: %s is outside the allowed roots", path)
 }
 
-// closeRoots closes the PathSendRoots directories (Close). An open directory cannot be
+// closeRoots closes the PathSendRoots directories (once the server has stopped: Server.wait). An open directory cannot be
 // removed on Windows.
 func (s *Server) closeRoots() {
 	for _, r := range s.roots {

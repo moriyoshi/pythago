@@ -107,7 +107,7 @@ def join(server: int, timeout: float | None) -> bool:
 
 def _thread(server: int, index: int, spec: str, root_path: str, lifespan: LifespanMode) -> None:
     # Go's detach decides whether this thread runs a new worker: it restarts one that
-    # stopped without Server.Close (a failed poll ends asyncio.run), after a backoff.
+    # stopped without Server.Shutdown or Close (a failed poll ends asyncio.run), after a backoff.
     restart = True
     while restart:
         worker = _Worker(server, index, root_path, lifespan)
@@ -125,7 +125,9 @@ class _Worker:
     # Set by main.
     loop: goaio.GoEventLoop
     app: Application
-    stopping: asyncio.Future[None]
+    stopping: asyncio.Future[float | None]  # the stop's "s": the shutdown grace (drain)
+    cut: asyncio.Future[None]  # Shutdown's "c": its ctx ended, the grace is over
+    forced: asyncio.Future[None]  # Close's "f" (force)
 
     def __init__(self, server: int, index: int, root_path: str, lifespan: LifespanMode) -> None:
         # What every request's scope shares is immutable and immortal on free-threaded
@@ -135,6 +137,8 @@ class _Worker:
         self.root_path = sys.intern(root_path)
         self.asgi = dict(_ASGI)
         self.attached = False
+        self.draining = False  # in drain: a WebSocket accepted now is closed at once
+        self.forcing = False  # Server.Close (force): no grace, no lifespan shutdown
         self.requests: dict[int, _Request | _WebSocket] = {}
         self.state: dict[str, Any] = {}
 
@@ -153,13 +157,87 @@ class _Worker:
             if not ok:
                 _g.failed(self.server, self.index, life.message or "lifespan startup failed")
                 return
-        self.stopping = loop.create_future()
+        self.stopping, self.cut = loop.create_future(), loop.create_future()
+        self.forced = loop.create_future()
         token = loop._token(self.on_event)
         _g.attach(self.server, self.index, loop._id, token, self.serve_inline)
         self.attached = True
-        await self.stopping
-        if life is not None:
-            await life.shutdown()
+        await self.drain(await self.stopping)
+        if life is not None and not self.forcing:
+            # Abandoned if Close comes meanwhile: a shutdown handler that never returns
+            # would hold the stop as an application task can.
+            shut = loop.create_task(life.shutdown())
+            await asyncio.wait((shut, self.forced), return_when=asyncio.FIRST_COMPLETED)
+
+    def force(self) -> None:
+        """Server.Close, as uvicorn's force_exit (a second Ctrl+C): the grace ends, and
+        neither drain nor main waits any more; the tasks still running are cancelled by
+        asyncio.run as the worker stops, and the lifespan shutdown is skipped."""
+        self.forcing = True
+        for fut in (self.forced, self.cut):
+            if not fut.done():
+                fut.set_result(None)
+
+    async def drain(self, grace: float | None) -> None:
+        """The stop's shutdown (Server.Shutdown, Close), as uvicorn's (Server.shutdown):
+        each open WebSocket is closed with 1012 and its application receives
+        websocket.disconnect (1012); the tasks of
+        running requests and WebSockets get grace seconds (None: no limit) to return, or
+        until Shutdown's ctx ends (cut); those left are cancelled. The lifespan shutdown
+        follows without waiting for their cancellation, as uvicorn's does. Forced (force),
+        it returns at once and cancels nothing: asyncio.run does."""
+        loop = self.loop
+        self.draining = True
+        try:
+            for r in list(self.requests.values()):
+                if type(r) is _WebSocket:
+                    r.shutdown()
+            deadline = None if grace is None else loop.time() + grace
+            if (n := len(self.tasks())) and not self.cut.done():
+                # uvicorn's "Waiting for background tasks to complete. (CTRL+C to force
+                # quit)", less the key: what forces is the program's (Server.Close).
+                logger.info("Waiting for %d running task(s) to complete", n)
+            while True:
+                tasks = self.tasks()
+                if not tasks or self.cut.done():
+                    break
+                timeout = None if deadline is None else deadline - loop.time()
+                if timeout is not None and timeout <= 0:
+                    break
+                # All of them, or the grace's end; then look again, for the tasks of
+                # requests that reached the loop meanwhile.
+                idle = loop.create_future()
+                left = len(tasks)
+
+                def one(_: object) -> None:
+                    nonlocal left
+                    left -= 1
+                    if left == 0 and not idle.done():
+                        idle.set_result(None)
+
+                for t in tasks:
+                    t.add_done_callback(one)
+                try:
+                    await asyncio.wait((idle, self.cut), timeout=timeout,
+                                       return_when=asyncio.FIRST_COMPLETED)
+                finally:
+                    for t in tasks:
+                        t.remove_done_callback(one)
+            if self.forcing:
+                return  # left to asyncio.run, as uvicorn leaves them on force_exit
+            tasks = self.tasks()
+            if tasks:
+                logger.error("Cancel %d running task(s), timeout graceful shutdown exceeded",
+                             len(tasks))
+                for t in tasks:
+                    t.cancel(msg="Task cancelled, timeout graceful shutdown exceeded")
+        finally:
+            self.draining = False
+
+    def tasks(self) -> list[asyncio.Task[None]]:
+        """The tasks of the requests and WebSockets running on this worker."""
+        return [r.task for r in list(self.requests.values())
+                if r.task is not None and not r.task.done()]
 
     def on_event(self, kind: int, msg: tuple[Any, ...], _: object) -> None:
         tag = msg[0]
@@ -169,7 +247,14 @@ class _Worker:
             self.on_websocket(msg)
         elif tag == "s":
             if not self.stopping.done():
-                self.stopping.set_result(None)
+                self.stopping.set_result(msg[1])
+            if msg[2]:  # Close came first
+                self.force()
+        elif tag == "c":
+            if not self.cut.done():
+                self.cut.set_result(None)
+        elif tag == "f":
+            self.force()
         else:
             req = self.requests.get(msg[1])
             if req is None:
@@ -264,10 +349,11 @@ class _Worker:
             await self.app(scope, ws.receive, ws.send)
         except BaseException as exc:
             logger.error("Exception in ASGI application", exc_info=exc)
-            # Cancelled once the worker stops (asyncio.run cancels what is left): the
-            # server is going away, not failing. 1012 (Service Restart), as uvicorn's
-            # shutdown closes an open WebSocket, and as Go closes one whose task the
-            # loop never ended (serveWebSocket).
+            # Cancelled once the worker stops (drain, at the grace's end, or asyncio.run,
+            # which cancels what is left): the server is going away, not failing. 1012
+            # (Service Restart), as uvicorn's shutdown closes an open WebSocket (drain
+            # closed one open then already), and as Go closes one whose task the loop
+            # never ended (serveWebSocket).
             stopping = isinstance(exc, asyncio.CancelledError) and self.stopping.done()
             ws.fail(1012 if stopping else 1011)
         else:
@@ -503,7 +589,10 @@ class _Lifespan:
                     logger.debug("ASGI lifespan not supported: %r", exc)
                     self.started.set_result(None)
             else:
-                logger.error("Exception in ASGI lifespan", exc_info=exc)
+                if isinstance(exc, asyncio.CancelledError) and self.worker.forcing:
+                    logger.info("ASGI lifespan cancelled: forced shutdown")
+                else:
+                    logger.error("Exception in ASGI lifespan", exc_info=exc)
         finally:
             if not self.started.done():
                 self.started.set_result(None)
@@ -612,6 +701,8 @@ class _WebSocket:
             packed, count = _pack(message.get("headers", ()))
             _g.ws_accept(server, h, message.get("subprotocol") or "", packed, count)
             self.state = _CONNECTED
+            if self.worker.draining:  # accepted during the stop's grace
+                self.shutdown()
         elif kind == "websocket.close":
             if self.state == _CLOSED:
                 return
@@ -649,6 +740,13 @@ class _WebSocket:
     def closed(self, code: int, reason: str) -> None:
         self.state = _CLOSED
         self.on_disconnect(code, reason)
+
+    def shutdown(self) -> None:
+        """The stop's (drain): an open connection is closed with 1012 (Service Restart), and the
+        application receives websocket.disconnect (1012), after the messages already
+        queued, as uvicorn's shutdown does (its WebSocket protocols' shutdown)."""
+        if self.state == _CONNECTED:
+            self.close_quietly(1012)
 
     def finish(self) -> None:
         """The application returned: close an open connection normally; a handshake it

@@ -19,6 +19,18 @@
 //
 // Set http.Server timeouts: without ReadHeaderTimeout a client can hold a connection
 // open forever by sending its headers slowly.
+//
+// A Server stops as an http.Server does, and as uvicorn does. Shutdown is the graceful
+// stop: after the http.Server's Shutdown (which drains HTTP requests), it closes each
+// open WebSocket with 1012 and delivers websocket.disconnect (code 1012) to its
+// application, lets running tasks return on their own for Options.ShutdownGrace (no
+// limit by default, as uvicorn's --timeout-graceful-shutdown) or until its ctx ends,
+// cancels those that have not, and runs the lifespan shutdown. Close is the immediate
+// stop, uvicorn's second Ctrl+C: on its own or while a Shutdown runs, it ends the wait,
+// skips the lifespan shutdown and leaves what still runs to be cancelled as the workers
+// stop. Both return once the workers' threads have exited, so py.Finalize may follow,
+// and both may be called again, in any order (defer srv.Close() next to an explicit
+// Shutdown is fine).
 package asgi
 
 import (
@@ -100,11 +112,17 @@ type Options struct {
 	// gives each worker's requests one thread, at a cost (on one core, CPython 3.13:
 	// 46.5k req/s against 58.5k inline). WebSockets always go through the loop thread.
 	LoopThread bool
+	// ShutdownGrace is how long Shutdown lets the tasks of running requests and WebSockets
+	// return on their own before it cancels them, as uvicorn's
+	// --timeout-graceful-shutdown. Zero, the default, sets no limit, as uvicorn's default
+	// does: Shutdown waits for them until its ctx ends. A negative grace cancels them at
+	// once (open WebSockets still get their 1012 close and websocket.disconnect first).
+	ShutdownGrace time.Duration
 }
 
 // Server serves an ASGI application. It is an http.Handler.
 //
-// A worker whose loop stops without Close (its poll failed: a value posted to it could
+// A worker whose loop stops on its own (its poll failed: a value posted to it could
 // not be converted, or Python ran out of memory) is restarted, on the same Python thread
 // with a new loop and its own lifespan startup, after a backoff that grows while restarts
 // keep failing (restartDelay). Requests are routed around it meanwhile; one that finds no
@@ -117,11 +135,15 @@ type Server struct {
 	attach  chan error // each slot's first attach, or its failure to start (New)
 	detach  chan int   // each slot that ever attached, once, when its thread stops for good
 	closing atomic.Bool
+	cut     atomic.Bool   // Shutdown's ctx ended: the shutdown grace is over (cutGrace)
+	forced  atomic.Bool   // Close was called
+	done    chan struct{} // closed once the workers' threads have exited (begin's waiter)
+	doneErr error         // set before done is closed
 
-	// wmu guards the slots' lifecycle against Close: a slot's attach, its stop and its
-	// restart decision, and Close's count of the slots it waits for.
+	// wmu guards the slots' lifecycle against the stop (begin): a slot's attach, its stop
+	// and its restart decision, and begin's count of the slots it waits for.
 	wmu     sync.Mutex
-	stop    chan struct{} // closed by Close (under wmu): restart backoffs and waiting requests end
+	stop    chan struct{} // closed by begin (under wmu): restart backoffs and waiting requests end
 	changed chan struct{} // closed and replaced (under wmu) when a worker attaches or a restart fails
 	fails   int64         // restarts that failed to start a worker (under wmu)
 
@@ -239,7 +261,7 @@ func (w *worker) closeDone() (late []*request) {
 
 // detachWorker is detach's, on w's loop thread once its loop has closed: every request
 // passed to w that its loop never took is answered as lost (Server.lost: 503 as one that
-// arrives during shutdown, or 500 when the worker stopped without Close), as is every
+// arrives during shutdown, or 500 when the worker stopped on its own), as is every
 // request passed to it from now on (detached: submit, and ServeHTTP before it posts).
 // Requests that arrive later go to another worker, or to this slot's restarted one
 // (pick, reassign).
@@ -284,8 +306,8 @@ func (s *Server) detachWorker(w *worker) {
 }
 
 // lost is the answer to a request a worker's loop never took or never ended: 503 as one
-// that arrives during shutdown while Close is in progress (actUnavailable), otherwise 500
-// (actFailed): the worker stopped without Close, which only a failed poll does (dropped
+// that arrives during shutdown while a stop is in progress (actUnavailable), otherwise 500
+// (actFailed): the worker stopped on its own, which only a failed poll does (dropped
 // says why that is a server error and not a shutdown).
 func (s *Server) lost() actionKind {
 	if s.closing.Load() {
@@ -717,7 +739,7 @@ func New(app string, opts Options) (*Server, error) {
 	}
 	s := &Server{opts: opts, slots: make([]slot, opts.Workers), reqs: map[int64]*request{},
 		attach: make(chan error, opts.Workers), detach: make(chan int, opts.Workers), roots: roots,
-		stop: make(chan struct{}), changed: make(chan struct{})}
+		stop: make(chan struct{}), changed: make(chan struct{}), done: make(chan struct{})}
 	serversMu.Lock()
 	serverSeq++
 	s.id = serverSeq
@@ -747,7 +769,7 @@ func New(app string, opts Options) (*Server, error) {
 		}
 	}
 	if first != nil {
-		s.Close(context.Background())
+		s.Shutdown(context.Background()) // the lifespan shutdown of the workers that started
 		return nil, first
 	}
 	return s, nil
@@ -759,24 +781,84 @@ func (s *Server) unregister() {
 	serversMu.Unlock()
 }
 
-// Close stops accepting requests, runs each worker's lifespan shutdown and stops the
-// workers, and returns once their threads have exited (CPython's teardown of their
-// thread states included), so py.Finalize may follow at once. Requests still running are
-// left to finish or fail on their own; stop the http.Server first (Shutdown) to drain
-// them. Their tasks are cancelled when a worker stops, and an open WebSocket is closed
-// with 1012 (Service Restart), as uvicorn's shutdown closes it. Requests that arrive once
-// Close has begun, or that reach a worker after its loop closed (still reading their
-// first body chunk, or queued behind it), are answered 503.
+// Shutdown stops the server gracefully, as uvicorn's shutdown does, and returns once the
+// workers' threads have exited (CPython's teardown of their thread states included), so
+// py.Finalize may follow at once:
+//
+//   - Requests that arrive once Shutdown has begun, or that reach a worker after its loop
+//     closed (still reading their first body chunk, or queued behind it), are answered
+//     503.
+//   - Each open WebSocket is closed with 1012 (Service Restart), and its application
+//     receives websocket.disconnect with code 1012; one accepted during the grace that
+//     follows is closed so at once.
+//   - The tasks of running requests and WebSockets are given Options.ShutdownGrace (no
+//     limit by default) to return on their own; those still running then, or when ctx
+//     ends, are cancelled. A cancelled request is answered 500 or cut off; stop the
+//     http.Server first (its Shutdown) to drain HTTP requests without one.
+//   - Each worker's lifespan shutdown runs, and the workers stop.
+//
+// If ctx ends first, Shutdown cuts the grace short and returns ctx.Err(); the workers go
+// on with the rest in the background, and Close still stops them. Close, called while
+// Shutdown runs, forces it (no more waiting, no lifespan shutdown), and Shutdown then
+// returns nil once the threads have exited, as http.Server.Shutdown does when its
+// connections are closed under it. Once the server has stopped, by either, Shutdown
+// returns at once what the stop returned (nil, or the error of joining the threads).
 //
 // A worker that is restarting stops too: in its backoff, it starts no new loop; a new
-// loop that attaches once Close has begun is stopped at once (attach), and one that fails
-// to start stops its thread (detach). Each slot's thread is waited for once.
-func (s *Server) Close(ctx context.Context) error {
-	if s.closing.Swap(true) {
-		return nil
+// loop that attaches once the stop has begun is stopped at once (attach), and one that
+// fails to start stops its thread (detach). Each slot's thread is waited for once.
+func (s *Server) Shutdown(ctx context.Context) error {
+	s.begin()
+	select {
+	case <-s.done:
+		return s.doneErr
+	case <-ctx.Done():
+		s.cutGrace()
+		return ctx.Err()
 	}
-	n := 0
+}
+
+// Close stops the server at once, as uvicorn's second Ctrl+C does, and returns once the
+// workers' threads have exited, so py.Finalize may follow. With no Shutdown begun, it
+// stops accepting requests (503) and closes each open WebSocket with 1012, as Shutdown
+// does (websocket.disconnect, 1012, is queued for its application, whose task is
+// cancelled before it can act on it), but gives no grace and skips the lifespan
+// shutdown. During a Shutdown (one in progress, or one whose ctx
+// ended), it ends that Shutdown's grace at once and skips, or abandons if it has begun,
+// the lifespan shutdown. Either way the tasks still running are cancelled as the workers
+// stop (asyncio.run's teardown), which answers a running HTTP request 500 or cuts it
+// off and logs each.
+//
+// Close returns nil, or the error of joining the threads; once the server has stopped
+// (a Shutdown that returned nil, or an earlier Close), it returns that at once, so
+// defer srv.Close() next to Shutdown is harmless. It takes no ctx: an application task
+// that suppresses its cancellation and keeps running holds its worker, and so Close,
+// with no limit. To bound that wait, call Shutdown with a deadline as well (on another
+// goroutine, or after Close was started on one): it returns ctx.Err() when the deadline
+// passes, while the stop goes on.
+//
+// Close does not cut HTTP connections: http.Server.Close does, best once Close (or
+// Shutdown) has returned, so that the requests it cancelled are answered 500 first.
+func (s *Server) Close() error {
+	s.force()
+	s.begin()
+	<-s.done
+	return s.doneErr
+}
+
+// begin starts the stop, once: Shutdown's and Close's. It posts each live worker's stop
+// (stopMsg: with no grace if Close came first), ends the restart backoffs, and starts the
+// waiter, which closes s.done once every slot's thread has stopped and joined. Each slot
+// that ever attached is counted under wmu, so a restart that attaches later is stopped
+// as it attaches (attached).
+func (s *Server) begin() {
 	s.wmu.Lock()
+	if s.closing.Load() {
+		s.wmu.Unlock()
+		return
+	}
+	s.closing.Store(true)
+	n := 0
 	for i := range s.slots {
 		sl := &s.slots[i]
 		if !sl.ever { // its thread failed to start a worker and stopped (New)
@@ -786,57 +868,95 @@ func (s *Server) Close(ctx context.Context) error {
 		if w := sl.w.Load(); !w.detached.Load() {
 			// Live, or its poll failed and its loop is closing: the post is delivered
 			// or dropped, and its detach, seeing closing, stops the thread either way.
-			w.loop.Post(w.token, py.Tuple{"s"})
+			w.loop.Post(w.token, s.stopMsg())
 		}
 	}
 	close(s.stop)
 	s.wmu.Unlock()
-	defer s.unregister()
-	defer s.closeRoots()
+	go s.wait(n)
+}
+
+// wait is begin's waiter: it waits for the n slots' threads to stop, then for CPython's
+// teardown of their thread states (a worker still tearing down when Py_FinalizeEx runs
+// can have its thread state cleared twice: pythago_asgi.join), and only then
+// unregisters the server, which the workers' last calls still look up.
+func (s *Server) wait(n int) {
 	for range n {
-		select {
-		case <-s.detach:
-		case <-ctx.Done():
-			return ctx.Err()
-		}
+		<-s.detach
 	}
-	// The workers have detached, but their threads still run CPython's teardown of their
-	// thread states. Wait for that too: a worker still tearing down when Py_FinalizeEx
-	// runs can have its thread state cleared twice (pythago_asgi.join).
-	var timeout any // None: no deadline
-	if d, ok := ctx.Deadline(); ok {
-		timeout = max(0, time.Until(d).Seconds())
-	}
-	joined := false
 	err := py.Do(func() error {
 		m, err := py.Import("pythago_asgi")
 		if err != nil {
 			return err
 		}
 		defer m.Close()
-		r, err := m.CallMethod("join", s.id, timeout)
+		r, err := m.CallMethod("join", s.id, nil) // None: no deadline
 		if err != nil {
 			return err
 		}
-		defer r.Close()
-		joined, err = r.Truth()
-		return err
+		r.Close()
+		return nil
 	})
+	s.closeRoots()
+	s.unregister()
+	s.doneErr = err
+	close(s.done)
+}
+
+// stopMsg is the post that stops a worker once the stop has begun (begin): ("s", grace,
+// forced). grace is the seconds _Worker.drain gives its tasks (Options.ShutdownGrace),
+// None for no limit, or 0 for none: a negative ShutdownGrace, Shutdown's ctx has ended
+// (cutGrace), or Close was called; forced, whether Close was called (force).
+func (s *Server) stopMsg() py.Tuple {
+	var grace any // None: no limit
+	forced := s.forced.Load()
 	switch {
-	case err != nil:
-		return err
-	case !joined && ctx.Err() != nil:
-		return ctx.Err()
-	case !joined:
-		return context.DeadlineExceeded
+	case forced, s.cut.Load(), s.opts.ShutdownGrace < 0:
+		grace = 0.0
+	case s.opts.ShutdownGrace > 0:
+		grace = s.opts.ShutdownGrace.Seconds()
 	}
-	return nil
+	return py.Tuple{"s", grace, forced}
+}
+
+// force is Close's: a stop begun or still to come (begin) skips its grace and its
+// lifespan shutdown. A worker gets ("f",) once the stop has begun, otherwise its stopMsg
+// carries it; closing is set, and the posts made, under wmu, so each worker gets one or
+// the other.
+func (s *Server) force() {
+	if s.forced.Swap(true) {
+		return
+	}
+	s.wmu.Lock()
+	defer s.wmu.Unlock()
+	if !s.closing.Load() {
+		return // begin's stopMsg carries it
+	}
+	for i := range s.slots {
+		if w := s.slots[i].w.Load(); w != nil && !w.detached.Load() {
+			w.loop.Post(w.token, py.Tuple{"f"})
+		}
+	}
+}
+
+// cutGrace ends the shutdown grace of every worker still live, as Shutdown's ctx has ended:
+// ("c",) makes _Worker.drain cancel the tasks it waits for. A worker that attaches later
+// gets no grace (stopMsg).
+func (s *Server) cutGrace() {
+	s.wmu.Lock()
+	defer s.wmu.Unlock()
+	s.cut.Store(true)
+	for i := range s.slots {
+		if w := s.slots[i].w.Load(); w != nil && !w.detached.Load() {
+			w.loop.Post(w.token, py.Tuple{"c"})
+		}
+	}
 }
 
 // attached makes w slot i's worker, on w's loop thread once it serves: requests go to it
-// from now on (pick), and a slot's first attach is New's. One that attaches once Close
-// has begun stops at once: Close did not see it to stop it (and stopped tells Close when
-// its thread is done).
+// from now on (pick), and a slot's first attach is New's. One that attaches once the stop
+// has begun stops at once: begin did not see it to stop it (and stopped tells begin's
+// waiter when its thread is done).
 func (s *Server) attached(i int, w *worker) {
 	s.wmu.Lock()
 	sl := &s.slots[i]
@@ -844,7 +964,7 @@ func (s *Server) attached(i int, w *worker) {
 	sl.ever, sl.since = true, time.Now()
 	sl.w.Store(w)
 	if s.closing.Load() {
-		w.loop.Post(w.token, py.Tuple{"s"})
+		w.loop.Post(w.token, s.stopMsg())
 	}
 	close(s.changed) // wakes the requests waiting for a worker (pick)
 	s.changed = make(chan struct{})
@@ -877,11 +997,12 @@ func restartDelay(crashes int) time.Duration {
 
 // stopped is detach's decision, on slot i's thread once its worker stopped (its loop
 // closed, after it attached, or a restart failed before it did): whether the thread
-// starts a new worker. It does, after a backoff (restartDelay), unless Close has begun
-// or begins during it; the thread then stops, and tells Close (s.detach), once for the
-// slot. A slot that never attached stops without telling: New reported it (failed).
+// starts a new worker. It does, after a backoff (restartDelay), unless the stop has begun
+// or begins during it; the thread then stops, and tells the stop's waiter (s.detach),
+// once for the slot. A slot that never attached stops without telling: New reported it
+// (failed).
 //
-// A worker stops without Close only when its poll failed (aio's OnPollFailed): the
+// A worker stops on its own only when its poll failed (aio's OnPollFailed): the
 // exception leaves its loop's select() and ends asyncio.run, so the loop is gone, with the
 // completions that poll lost. Its requests were answered (Python's own end for those it
 // ran, 500 for the rest: dropped, detachWorker), and later ones go to the other workers
@@ -911,7 +1032,7 @@ func (s *Server) stopped(i int, attached bool) bool {
 	delay := restartDelay(sl.crashes)
 	sl.crashes++
 	s.wmu.Unlock()
-	log.Printf("asgi: worker %d stopped without Close; restarting in %v", i, delay)
+	log.Printf("asgi: worker %d stopped without Shutdown or Close; restarting in %v", i, delay)
 	if s.onRestart != nil {
 		s.onRestart(i, delay)
 	}
@@ -1123,15 +1244,15 @@ func (s *Server) lendHead(l *headLease, sc py.Tuple) {
 // it is still served. It runs on the loop thread (a failed poll, close_loop) or on the
 // goroutine that posted after the loop closed, and does not block.
 //
-// The status says why aio dropped it. During Close, the loop closed before it took the
-// post: the shutdown's 503, as detachWorker answers such requests. Otherwise the loop's
-// poll failed to convert its batch, which is a server error, not a shutdown: 500, as
-// Python answers an application that fails before it responds (respond_error), and as
-// uvicorn and gunicorn answer a request that fails in the server. The failure ends the
-// worker (the exception leaves the loop's select, and asyncio.run with it; the slot then
-// restarts: stopped), and the posts still queued when its loop closes are dropped for the
-// same failure: 500 too. A 503 would tell the client that the server is going away and to
-// retry later.
+// The status says why aio dropped it. During a stop (Shutdown, Close), the loop closed
+// before it took the post: the shutdown's 503, as detachWorker answers such requests.
+// Otherwise the loop's poll failed to convert its batch, which is a server error, not a
+// shutdown: 500, as Python answers an application that fails before it responds
+// (respond_error), and as uvicorn and gunicorn answer a request that fails in the
+// server. The failure ends the worker (the exception leaves the loop's select, and
+// asyncio.run with it; the slot then restarts: stopped), and the posts still queued when
+// its loop closes are dropped for the same failure: 500 too. A 503 would tell the client
+// that the server is going away and to retry later.
 func (s *Server) dropped(h int64) {
 	q := s.acquire(h)
 	if q == nil { // it finished: nothing to answer
@@ -1238,9 +1359,9 @@ var (
 )
 
 // pick returns a worker to pass a request to: the next one in turn if it is up, or else
-// the first one up after it. When none is (each stopped without Close, its slot
+// the first one up after it. When none is (each stopped on its own, its slot
 // restarting), it waits for one to attach, and fails with errNoWorker if a restart fails
-// first (none may be coming), errClosing once Close begins, or ctx's error.
+// first (none may be coming), errClosing once the stop begins, or ctx's error.
 func (s *Server) pick(ctx context.Context) (*worker, error) {
 	n := uint64(len(s.slots))
 	i := s.next.Add(1)
@@ -1359,7 +1480,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	// The next worker in turn; one that is down is replaced before the request is passed
 	// to it (reassign), once it is registered (newRequest): it waits there for one that
-	// is up, and Close and HoldPass see it.
+	// is up, and the stop and HoldPass see it.
 	wk := s.slots[s.next.Add(1)%uint64(len(s.slots))].w.Load()
 	q := s.newRequest(wk, offerTrailers(r), !ws)
 	defer s.finish(q)
@@ -1630,13 +1751,13 @@ func unavailable(w http.ResponseWriter) {
 	http.Error(w, "server is shutting down", http.StatusServiceUnavailable)
 }
 
-// noWorker answers a request no worker serves: they all stopped without Close (a failed
+// noWorker answers a request no worker serves: they all stopped on their own (a failed
 // poll), and a restart failed while it waited for one (pick).
 func noWorker(w http.ResponseWriter) {
 	http.Error(w, "no worker is available", http.StatusServiceUnavailable)
 }
 
-// refused answers a request pick or reassign found no worker for (err): Close began,
+// refused answers a request pick or reassign found no worker for (err): the stop began,
 // none is left, or the client went away (nothing to answer).
 func refused(w http.ResponseWriter, err error) {
 	switch err {

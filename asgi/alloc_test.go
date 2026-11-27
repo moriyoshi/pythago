@@ -81,7 +81,7 @@ func TestInlineAllocs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer s.Close(context.Background())
+	defer s.Shutdown(context.Background())
 	r := allocRequest()
 	w := &discardWriter{h: http.Header{}}
 	for range 100 { // warm: the pool, the address cache, map buckets
@@ -103,7 +103,7 @@ func BenchmarkInlineRequest(b *testing.B) {
 	if err != nil {
 		b.Fatal(err)
 	}
-	defer s.Close(context.Background())
+	defer s.Shutdown(context.Background())
 	r := allocRequest()
 	w := &discardWriter{h: http.Header{}}
 	serveAlloc(b, s, r, w)

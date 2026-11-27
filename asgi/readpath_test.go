@@ -54,7 +54,7 @@ func uploadBytes(t *testing.T, loopThread bool, size int) uint64 {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer s.Close(context.Background())
+	defer s.Shutdown(context.Background())
 	payload := bytes.Repeat([]byte("x"), size)
 	want := fmt.Sprint(size)
 	r := allocRequest()

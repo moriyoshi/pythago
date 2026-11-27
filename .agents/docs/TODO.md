@@ -239,8 +239,11 @@ Added by good-sleep on 2026-11-17 (journal Work summary, 2026-11-14 to 11-17):
     500. Tests: `TestRestartAfterFailedPoll`, `TestRestartBackoff`,
     `TestCloseDuringRestart`, `TestFailedPollUnderLoad`. The loop itself can't survive a
     failed poll: it loses every completion of the batch (journal 2026-11-27, round 6).
-    Left: a crashed worker's lifespan shutdown never runs (asyncio.run cancels main), while
-    its restart runs lifespan startup again.
+    A crashed worker's lifespan shutdown never runs (asyncio.run cancels main), while its
+    restart runs lifespan startup again: kept, as stock does the same (uvicorn's
+    `Server._serve` has no `finally` around `shutdown()`, and its multiprocess supervisor
+    and gunicorn's arbiter start a replacement that runs startup; journal 2026-11-27,
+    round 7).
   - [x] **asgi logs "Exception in ASGI application" with the `CancelledError` traceback
     for every task cancelled at shutdown** (HTTP and WebSocket; found 2026-11-27). Closed
     2026-11-27 (round 6), as stock does the same, by the user's decision. uvicorn 0.54's
@@ -249,11 +252,35 @@ Added by good-sleep on 2026-11-17 (journal Work summary, 2026-11-14 to 11-17):
     summary, "Cancel N running task(s), timeout graceful shutdown exceeded"
     (`server.py:302-305`). A quieter variant (one WARNING, the tracebacks at DEBUG) was
     written and dropped.
-  - [ ] **WebSockets at Close get no `websocket.disconnect` first (found 2026-11-27):**
-    uvicorn's shutdown sends close 1012 and queues `websocket.disconnect` (1012) for each
-    open WebSocket, then waits for `timeout_graceful_shutdown` before it cancels, so a
-    well-behaved app returns on its own (`wsproto_impl.py:206-216`,
-    `websockets_impl.py:152-155`). pythago cancels the task outright.
+  - [x] **WebSockets at Close get no `websocket.disconnect` first (found 2026-11-27):**
+    done 2026-11-27 (round 7). `Shutdown` stops as uvicorn 0.54's does: each open
+    WebSocket is closed with 1012 and its application receives `websocket.disconnect`
+    (1012); running tasks get `Options.ShutdownGrace` (no limit by default, as
+    `--timeout-graceful-shutdown`; Close's ctx cuts it), the rest are cancelled, and the
+    lifespan shutdown runs last. Tests: `TestShutdownPoliteWebSocket`,
+    `TestShutdownRudeWebSocket`, `TestShutdownCutByContext`, `TestShutdownLateAccept`,
+    `TestClose*`. By the user's decision the default stays no limit, so `asgiserve` waits on SIGINT for
+    an application that never returns (uvicorn's way out is a second Ctrl+C; asgiserve
+    has none). The graceful stop is now `Server.Shutdown(ctx)`, and `Server.Close()` is
+    the way out, as uvicorn's second Ctrl+C: it ends the grace, skips the lifespan
+    shutdown and lets `asyncio.run` cancel what still runs, alone or during a Shutdown,
+    and is safe after one; asgiserve calls it on a second SIGINT (a SIGTERM never
+    forces, as in stock). Left, a
+    deviation: a handshake still CONNECTING at `Close` gets no 500; the application may
+    accept it, and it is closed with 1012 at once.
+  - [ ] **A forced stop for Windows workers (2026-11-27):** a console Ctrl+C reaches every
+    process as `os.Interrupt`, so a second one forces, but Spawn's stop pipe is one-shot
+    (EOF): a supervisor can't send a second, forcing stop request. It would take a
+    protocol on the pipe (e.g. a byte meaning "force" before the close) and a reader in
+    the worker that tells the two apart. Spawn's supervisor ignores a second signal on
+    every OS, as uvicorn's does, and SIGKILLs workers still running after
+    `workers.Options.Grace`.
+  - [ ] **A `run_websocket` task collected while pending logs "Exception in ASGI
+    application" (2026-11-27):** a loop closed with WebSocket tasks still pending
+    (`TestWebSocketOutlivesLoop` does so on purpose) leaves them to the garbage collector,
+    whose `GeneratorExit` the `except BaseException` in `run_websocket` logs as an
+    application error and answers with `ws.fail`. The shutdown tests' log capture
+    ignores such records. Check what stock does with a WebSocket task collected that way.
   - [ ] **A/B round 6's worker restart (2026-11-27):** committed without one, as the host
     was saturated by another session's pinned jobs. The hot path gained one atomic pointer
     load, one atomic load and one atomic store per request. Run

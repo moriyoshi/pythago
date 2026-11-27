@@ -21,10 +21,10 @@ import (
 // must return, and nothing may keep a reference to the request.
 //
 //   - unregistered: the request is held right past the shutdown check, and registered
-//     and passed to its worker once Close has returned (the worker detached);
-//   - registered: it is registered before Close, and passed to its worker after Close
+//     and passed to its worker once Shutdown has returned (the worker detached);
+//   - registered: it is registered before Shutdown, and passed to its worker after Shutdown
 //     returned;
-//   - queued: registered before Close, and passed while the loop thread is in detach,
+//   - queued: registered before Shutdown, and passed while the loop thread is in detach,
 //     its loop closed but the worker not yet detached: inline, it queues in pending,
 //     which the loop thread holds and never runs again; posted, aio discards the post
 //     (and drops its lease);
@@ -57,7 +57,7 @@ func TestLateRequest(t *testing.T) {
 			}
 			ts := httptest.NewServer(s)
 			client := &http.Client{Transport: &http.Transport{}}
-			t.Cleanup(func() { s.Close(context.Background()) })
+			t.Cleanup(func() { s.Shutdown(context.Background()) })
 			t.Cleanup(ts.Close)
 			t.Cleanup(client.CloseIdleConnections)
 			t.Cleanup(detach) // first: nothing stays held when a check fails
@@ -122,7 +122,7 @@ func TestLateRequest(t *testing.T) {
 			}
 
 			closed := make(chan error, 1)
-			go func() { closed <- s.Close(context.Background()) }()
+			go func() { closed <- s.Shutdown(context.Background()) }()
 			if tc.queued {
 				wait("the worker to detach", detaching)
 				pass()
@@ -137,10 +137,10 @@ func TestLateRequest(t *testing.T) {
 			select {
 			case err := <-closed:
 				if err != nil {
-					t.Fatalf("Close: %v", err)
+					t.Fatalf("Shutdown: %v", err)
 				}
 			case <-time.After(lostAfter):
-				t.Fatalf("Close did not return within %v", lostAfter)
+				t.Fatalf("Shutdown did not return within %v", lostAfter)
 			}
 			if !tc.queued {
 				pass()

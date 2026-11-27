@@ -152,7 +152,7 @@ async def app(scope, receive, send):
 // exchanges on the workers' GoEventLoop.
 func TestWheelsUnderLoad(t *testing.T) {
 	testwheels.Skip(t)
-	// The workers import wheelsapp, and they exit at Close. mimalloc (in pyreqwest) takes
+	// The workers import wheelsapp, and they exit at Shutdown. mimalloc (in pyreqwest) takes
 	// the thread it is first used on as its main thread, by thread pointer, and a thread
 	// started later on that thread's cached stack then shares its heap: stock CPython
 	// crashes the same way when pyreqwest is first imported on a thread that exits. Import
@@ -167,7 +167,7 @@ func TestWheelsUnderLoad(t *testing.T) {
 		t.Fatal(err)
 	}
 	ts := httptest.NewServer(s)
-	defer s.Close(context.Background())
+	defer s.Shutdown(context.Background())
 	defer ts.Close()
 	client := &http.Client{Transport: &http.Transport{MaxIdleConnsPerHost: 64}, Timeout: 3 * time.Minute}
 	defer client.CloseIdleConnections()

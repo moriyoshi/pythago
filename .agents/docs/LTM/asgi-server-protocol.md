@@ -249,12 +249,12 @@ natively and under qemu, inline and again with `PYTHAGO_ASGI_LOOP_THREAD=1`. `Te
     relative path `data.bin` did not exist; the test now uses `pathsend_test.go`.
 
 ## Pitfalls
-- **The worker threads are daemon threads; `Close` must join them.** After a worker
+- **The worker threads are daemon threads; the stop (`Shutdown`, `Close`) must join them.** After a worker
   detaches it still runs CPython's teardown of its thread state. If `Py_FinalizeEx`
   starts meanwhile, a worker past `_Py_brc_remove_thread` that detaches on a contended
   lock is cleared a second time (3.14t SIGSEGV in `llist_remove`, seen on darwin/amd64).
-  `Close` calls `pythago_asgi.join` (Thread.join returns after the thread state is
-  deleted); `TestCloseJoinsWorkers` slows each worker's teardown by 0.2 s to see it.
+  The stop calls `pythago_asgi.join` (Thread.join returns after the thread state is
+  deleted); `TestShutdownJoinsWorkers` slows each worker's teardown by 0.2 s to see it.
 - **Packing values into a delimited format reopens injection.** Send a count and
   validate values independently.
 - **net/http drops trailers silently** when it computes a Content-Length for a single

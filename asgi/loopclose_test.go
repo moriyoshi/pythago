@@ -12,10 +12,12 @@ import (
 	"github.com/coder/websocket"
 
 	"github.com/moriyoshi/pythago/asgi"
+	"github.com/moriyoshi/pythago/py"
 )
 
-// closeapp serves the loop-close tests. /linger accepts a WebSocket and waits; cancelled
-// (asyncio.run cancelling the loop's tasks once the worker stops), it tells its client
+// closeapp serves the loop-close tests. /linger accepts a WebSocket and waits, ignoring
+// websocket.disconnect; cancelled (by Shutdown's drain, then by asyncio.run cancelling the
+// loop's tasks once the worker stops), it counts the cancellations in state["cancels"]
 // and keeps the loop open until a late handshake's task has answered (state["late"]),
 // then lets the cancellation through. /late-accept accepts and waits, /late-deny starts
 // a denial response (its head and a first body chunk reach Go, which holds them in its
@@ -49,14 +51,19 @@ async def app(scope, receive, send):
     path = scope["path"]
     if path == "/linger":
         late = state["late"] = asyncio.Event()
+        state["cancels"] = 0
         await send({"type": "websocket.accept"})
         try:
-            while (await receive())["type"] != "websocket.disconnect":
-                pass
+            await asyncio.Event().wait()
         except asyncio.CancelledError:
-            await send({"type": "websocket.send", "text": "cancelled"})
-            await late.wait()
-            raise
+            pass
+        state["cancels"] = 1
+        while not late.is_set():
+            try:
+                await late.wait()
+            except asyncio.CancelledError:
+                state["cancels"] += 1
+        raise asyncio.CancelledError
     elif path == "/late-accept":
         await send({"type": "websocket.accept"})
         state["late"].set()
@@ -71,9 +78,10 @@ async def app(scope, receive, send):
 
 // TestWebSocketOutlivesLoop closes a server while a WebSocket's task outlives its loop:
 // asyncio.run cancels the tasks it finds once the worker stops, and the loop delivers a
-// handshake while it does (held at its post, past the shutdown check, until /linger's
-// cancellation has begun), so the task the handshake starts is never cancelled and is
-// still pending when the loop closes. Python never ends that connection:
+// handshake while it does (held at its post, past the shutdown check, until asyncio.run
+// has cancelled /linger, the second time: Shutdown's drain, with no grace, cancelled it
+// first), so the task the handshake starts is never cancelled and is still pending when
+// the loop closes. Python never ends that connection:
 //
 //   - accepted: Go must close it with 1012 (Service Restart) at detach, as uvicorn's
 //     shutdown does, and the handler must return;
@@ -82,7 +90,7 @@ async def app(scope, receive, send):
 //     head of a denial until its first body, so one that sent only its start has sent
 //     Go nothing, and is answered 503 as a handshake the loop never took.
 //
-// /linger, cancelled at shutdown, must be closed by Python with 1012 too.
+// /linger must be closed by Python with 1012 too, when Shutdown begins (drain).
 func TestWebSocketOutlivesLoop(t *testing.T) {
 	for _, tc := range []struct {
 		name, path string
@@ -92,13 +100,13 @@ func TestWebSocketOutlivesLoop(t *testing.T) {
 		{"denied", "/late-deny", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			s, err := asgi.New("closeapp:app", asgi.Options{Workers: 1, LoopThread: loopThreadMode()})
+			s, err := asgi.New("closeapp:app", asgi.Options{Workers: 1, LoopThread: loopThreadMode(), ShutdownGrace: -1})
 			if err != nil {
 				t.Fatal(err)
 			}
 			hold := asgi.HoldPass(s, false) // the first request: the late handshake
 			ts := httptest.NewServer(s)
-			t.Cleanup(func() { s.Close(context.Background()) })
+			t.Cleanup(func() { s.Shutdown(context.Background()) })
 			t.Cleanup(ts.Close)
 			t.Cleanup(hold.Release) // nothing stays held when a check fails
 			ctx, cancel := context.WithTimeout(context.Background(), lostAfter)
@@ -130,15 +138,18 @@ func TestWebSocketOutlivesLoop(t *testing.T) {
 			defer linger.CloseNow()
 
 			closed := make(chan error, 1)
-			go func() { closed <- s.Close(context.Background()) }()
-			if typ, data, err := linger.Read(ctx); err != nil || typ != websocket.MessageText || string(data) != "cancelled" {
-				t.Fatalf("/linger: %v %q %v; want the text \"cancelled\" once Close cancels its task", typ, data, err)
+			go func() { closed <- s.Shutdown(context.Background()) }()
+			if _, _, err := linger.Read(ctx); websocket.CloseStatus(err) != websocket.StatusServiceRestart {
+				t.Errorf("/linger, at shutdown: %v; want close 1012 (Service Restart)", err)
+			}
+			for closeappCancels(t) < 2 { // asyncio.run's cancellation has begun
+				if ctx.Err() != nil {
+					t.Fatalf("/linger was cancelled %d times within %v; want 2 (drain, asyncio.run)", closeappCancels(t), lostAfter)
+				}
+				time.Sleep(100 * time.Microsecond)
 			}
 			hold.Release() // its task starts while asyncio.run cancels the others
 			wait("the late handshake to be posted", hold.Passed)
-			if _, _, err := linger.Read(ctx); websocket.CloseStatus(err) != websocket.StatusServiceRestart {
-				t.Errorf("/linger, cancelled at shutdown: %v; want close 1012 (Service Restart)", err)
-			}
 
 			d := <-late // bounded: ctx
 			if tc.accepted {
@@ -168,20 +179,41 @@ func TestWebSocketOutlivesLoop(t *testing.T) {
 			select {
 			case err := <-closed:
 				if err != nil {
-					t.Fatalf("Close: %v", err)
+					t.Fatalf("Shutdown: %v", err)
 				}
 			case <-time.After(lostAfter):
-				t.Fatalf("Close did not return within %v", lostAfter)
+				t.Fatalf("Shutdown did not return within %v", lostAfter)
 			}
 			deadline := time.Now().Add(lostAfter)
 			for asgi.Requests(s) != 0 {
 				if time.Now().After(deadline) {
-					t.Fatalf("%d requests still served %v after Close: a WebSocket handler did not return", asgi.Requests(s), lostAfter)
+					t.Fatalf("%d requests still served %v after Shutdown: a WebSocket handler did not return", asgi.Requests(s), lostAfter)
 				}
 				time.Sleep(100 * time.Microsecond)
 			}
 		})
 	}
+}
+
+// closeappCancels returns closeapp's state["cancels"]: how many times /linger was
+// cancelled.
+func closeappCancels(t *testing.T) int {
+	t.Helper()
+	n := -1
+	err := py.Do(func() error {
+		r, err := py.Eval(`__import__("closeapp").state.get("cancels", 0)`)
+		if err != nil {
+			return err
+		}
+		defer r.Close()
+		v, err := r.Int64()
+		n = int(v)
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return n
 }
 
 // TestDroppedPost makes the poll that takes a request's post to its loop thread fail to
@@ -220,7 +252,7 @@ func TestDroppedPost(t *testing.T) {
 			detaching, detach := asgi.HoldDetach(s)
 			ts := httptest.NewServer(s)
 			client := &http.Client{Transport: &http.Transport{}}
-			t.Cleanup(func() { s.Close(context.Background()) })
+			t.Cleanup(func() { s.Shutdown(context.Background()) })
 			t.Cleanup(ts.Close)
 			t.Cleanup(client.CloseIdleConnections)
 			t.Cleanup(detach)
@@ -294,14 +326,14 @@ func TestDroppedPost(t *testing.T) {
 			}
 			detach()
 			closed := make(chan error, 1)
-			go func() { closed <- s.Close(context.Background()) }()
+			go func() { closed <- s.Shutdown(context.Background()) }()
 			select {
 			case err := <-closed:
 				if err != nil {
-					t.Fatalf("Close: %v", err)
+					t.Fatalf("Shutdown: %v", err)
 				}
 			case <-time.After(lostAfter):
-				t.Fatalf("Close did not return within %v", lostAfter)
+				t.Fatalf("Shutdown did not return within %v", lostAfter)
 			}
 		})
 	}

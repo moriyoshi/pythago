@@ -122,7 +122,7 @@ func TestPathSendRoots(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer confined.Close(context.Background())
+	defer confined.Shutdown(context.Background())
 	ts := httptest.NewServer(confined)
 	defer ts.Close()
 	if resp, body := get(t, ts, pathURL(ts, f.file, "")[len(ts.URL):]); resp.StatusCode != 200 || len(body) != len(f.content) {

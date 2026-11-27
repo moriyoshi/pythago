@@ -14,8 +14,9 @@ def attach(server: int, index: int, loop_id: int, token: int, serve_inline: Call
 def failed(server: int, index: int, message: str, /) -> None:
     """The worker could not start."""
 
-def detach(server: int, index: int, /) -> None:
-    """The worker stopped."""
+def detach(server: int, index: int, attached: bool, /) -> bool:
+    """The worker stopped (attached: it had attached). Returns whether its thread starts
+    a new worker (a restart: it stopped without Server.Shutdown or Close)."""
 
 def start(server: int, h: int, status: int, headers: Buffer, count: int, trailers: bool, /) -> None:
     """The response head alone (http.response.start)."""

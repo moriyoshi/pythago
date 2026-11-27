@@ -542,7 +542,7 @@ func ioServer(t *testing.T) (*httptest.Server, *http.Client) {
 	t.Cleanup(func() {
 		c.CloseIdleConnections()
 		ts.Close()
-		s.Close(context.Background())
+		s.Shutdown(context.Background())
 	})
 	return ts, c
 }

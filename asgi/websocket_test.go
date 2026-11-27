@@ -237,7 +237,7 @@ func TestWebSocketOrigin(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer trusted.Close(context.Background())
+	defer trusted.Shutdown(context.Background())
 	ts2 := httptest.NewServer(trusted)
 	defer ts2.Close()
 	h.Set("Origin", "https://app.trusted.example")
@@ -271,7 +271,7 @@ func TestWebSocketProtocolErrors(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer small.Close(context.Background())
+	defer small.Shutdown(context.Background())
 	ts2 := httptest.NewServer(small)
 	defer ts2.Close()
 	c, _, err = dial(t, ts2, "/ws/echo", nil)

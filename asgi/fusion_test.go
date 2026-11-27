@@ -110,7 +110,7 @@ func TestFusedBodies(t *testing.T) {
 			}
 		}
 		asgi.WaitIdle(s, 10*time.Second)
-		if err := s.Close(context.Background()); err != nil {
+		if err := s.Shutdown(context.Background()); err != nil {
 			t.Fatal(err)
 		}
 		deadline := time.Now().Add(5 * time.Second)
@@ -229,7 +229,7 @@ func (b *gatedBody) Close() error { return b.r.Close() }
 // on the request (the fusion off) must be released all the same, by aio's Drop
 // (aio.Dropper): at close_loop, or at once. The request is held in ServeHTTP, reading its body, while the
 // server closes; its body is let through as the loop thread is in loop.close() (gate),
-// or once Close has returned.
+// or once Shutdown has returned.
 func TestDroppedBodyPost(t *testing.T) {
 	t.Logf("fusion on: %v", fusion.On())
 	for _, after := range []bool{false, true} {
@@ -288,7 +288,7 @@ func testDroppedBodyPost(t *testing.T, after bool) {
 		t.Fatalf("%d requests registered, want 1", asgi.Requests(s))
 	}
 	closed := make(chan error, 1)
-	go func() { closed <- s.Close(context.Background()) }()
+	go func() { closed <- s.Shutdown(context.Background()) }()
 	if after {
 		if err := <-closed; err != nil {
 			t.Fatal(err)
@@ -342,7 +342,9 @@ func testDroppedBodyPost(t *testing.T, after bool) {
 // of a *fusion.Bytes) or its receive buffer's lease (readPosted) must be released all the
 // same. A BodyChunk above fusion.MaxCap makes the
 // chunk a lease with the fusion on too. The request is held in ServeHTTP reading its
-// second chunk, which the application waits for, while the server closes.
+// second chunk, which the application waits for, while the server closes; with no
+// shutdown grace (ShutdownGrace -1), Shutdown cancels it at once, so that the loop closes
+// before the chunk arrives.
 func TestDroppedReceivePost(t *testing.T) {
 	t.Logf("fusion on: %v", fusion.On())
 	for _, chunk := range []int{4 << 10, 2 * fusion.MaxCap} {
@@ -365,7 +367,7 @@ func TestDroppedReceivePost(t *testing.T) {
 func testDroppedReceivePost(t *testing.T, chunk int, fused, after bool) {
 	const wait = 10 * time.Second
 	live := liveSlots()
-	s, err := asgi.New("dropapp:app", asgi.Options{Workers: 1, BodyChunk: chunk})
+	s, err := asgi.New("dropapp:app", asgi.Options{Workers: 1, BodyChunk: chunk, ShutdownGrace: -1})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -408,7 +410,7 @@ func testDroppedReceivePost(t *testing.T, chunk int, fused, after bool) {
 		t.Fatalf("%d requests registered, want 1", asgi.Requests(s))
 	}
 	closed := make(chan error, 1)
-	go func() { closed <- s.Close(context.Background()) }()
+	go func() { closed <- s.Shutdown(context.Background()) }()
 	if after {
 		if err := <-closed; err != nil {
 			t.Fatal(err)
@@ -495,7 +497,7 @@ func bodyRefs(t *testing.T) int64 {
 
 // A response body written from the Python object itself holds a reference to it until
 // ServeHTTP has written it, which the worker's Python thread then drops (worker.release).
-// A write that ends after the server closed (Close does not wait for requests) must
+// A write that ends after the server closed (Shutdown does not wait for requests) must
 // still drop it: no poll (LoopThread) and no holder (inline) comes to do it any more.
 func TestReleaseAfterClose(t *testing.T) {
 	for _, loopThread := range []bool{false, true} {
@@ -529,7 +531,7 @@ func TestReleaseAfterClose(t *testing.T) {
 				close(w.proceed)
 				t.Fatalf("%d references to the body while it is written, want %d", got, base+1)
 			}
-			if err := s.Close(context.Background()); err != nil {
+			if err := s.Shutdown(context.Background()); err != nil {
 				close(w.proceed)
 				t.Fatal(err)
 			}

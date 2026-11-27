@@ -69,7 +69,7 @@ func TestRecycleNoCrossTalk(t *testing.T) {
 		t.Fatal(err)
 	}
 	ts := httptest.NewServer(s)
-	defer s.Close(context.Background())
+	defer s.Shutdown(context.Background())
 	defer ts.Close()
 	client := &http.Client{Transport: &http.Transport{MaxIdleConnsPerHost: 64}}
 	defer client.CloseIdleConnections()
@@ -235,7 +235,7 @@ func newHeldServer(t *testing.T, loopThread bool) *heldServer {
 	ts := httptest.NewServer(s)
 	h.url = ts.URL
 	h.client = &http.Client{Transport: &http.Transport{}}
-	t.Cleanup(func() { s.Close(context.Background()) })
+	t.Cleanup(func() { s.Shutdown(context.Background()) })
 	t.Cleanup(ts.Close)
 	t.Cleanup(h.client.CloseIdleConnections)
 	t.Cleanup(func() { h.release() }) // first: nothing stays held when a check fails

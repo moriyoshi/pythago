@@ -448,7 +448,15 @@ its UTF-8 copying behavior. Outside channels, `Object.Unicode()` and
 The `asgi` package serves an ASGI application as a Go `http.Handler`. Call
 `asgi.Configure(&cfg)` before initializing Python, then create a server with
 `asgi.New("module:app", asgi.Options{})`. It supports ASGI lifespan, HTTP and
-WebSockets; use its `Close` method during shutdown. An HTTP request runs on the
+WebSockets. It stops as an `http.Server` does: call its `Shutdown(ctx)` after the
+`http.Server`'s `Shutdown`. As uvicorn's shutdown, it closes open WebSockets with 1012
+and delivers `websocket.disconnect` (code 1012), waits for running tasks to return
+(`Options.ShutdownGrace`, no limit by default, as `--timeout-graceful-shutdown`; its ctx
+cuts the wait), cancels the rest, then runs the lifespan shutdown. `Close()`, as
+uvicorn's second Ctrl+C, stops at once, or forces a `Shutdown` in progress: no more
+waiting, no lifespan shutdown, what still runs is cancelled. Both return once the
+workers have exited, and either may follow the other (`defer srv.Close()` is fine). An
+HTTP request runs on the
 goroutine that serves it, as an eager task on its worker's event loop, and requests that
 arrive meanwhile run in the same batch; a request that awaits real I/O continues on the
 worker's loop thread. Application code therefore runs on whichever thread served the

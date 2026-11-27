@@ -20,12 +20,12 @@ import (
 // restartapp serves the restart tests. Each lifespan startup numbers its worker (the
 // lifespan state, which every request's scope copies), or fails while fail_starts is
 // set; while start_delay is set, it first counts itself in in_start and sleeps that
-// long. HTTP requests are answered "ok <body> w<worker>"; a WebSocket at /echo echoes
-// each message.
+// long. Each lifespan shutdown counts itself in shutdowns. HTTP requests are answered
+// "ok <body> w<worker>"; a WebSocket at /echo echoes each message.
 const restartapp = `
 import asyncio
 
-state = {"starts": 0, "fail_starts": False, "start_delay": 0, "in_start": 0}
+state = {"starts": 0, "fail_starts": False, "start_delay": 0, "in_start": 0, "shutdowns": 0}
 
 async def app(scope, receive, send):
     if scope["type"] == "lifespan":
@@ -42,6 +42,7 @@ async def app(scope, receive, send):
                 scope["state"]["worker"] = state["starts"]
                 await send({"type": "lifespan.startup.complete"})
             else:
+                state["shutdowns"] += 1
                 await send({"type": "lifespan.shutdown.complete"})
                 return
     if scope["type"] == "http":
@@ -175,27 +176,34 @@ func failPoll(t *testing.T, s *asgi.Server, client *http.Client, ts *httptest.Se
 	}
 }
 
-// closeBounded is a test's last Close, bounded by lostAfter: a worker thread that never
-// stops fails the test (closeWithin) rather than hanging it.
+// closeBounded is a test's last Shutdown, bounded by lostAfter: a worker thread that
+// never stops fails the test (closeWithin) rather than hanging it.
 func closeBounded(s *asgi.Server) {
 	ctx, cancel := context.WithTimeout(context.Background(), lostAfter)
 	defer cancel()
-	s.Close(ctx)
+	s.Shutdown(ctx)
 }
 
-// closeWithin closes s and fails unless Close returns nil within d.
+// closeWithin shuts s down and fails unless Shutdown returns nil within d.
 func closeWithin(t *testing.T, s *asgi.Server, d time.Duration) time.Duration {
+	t.Helper()
+	return stopWithin(t, "Shutdown", func() error { return s.Shutdown(context.Background()) }, d)
+}
+
+// stopWithin runs stop (Shutdown or Close, named what) and fails unless it returns nil
+// within d; it returns how long it took.
+func stopWithin(t *testing.T, what string, stop func() error, d time.Duration) time.Duration {
 	t.Helper()
 	start := time.Now()
 	closed := make(chan error, 1)
-	go func() { closed <- s.Close(context.Background()) }()
+	go func() { closed <- stop() }()
 	select {
 	case err := <-closed:
 		if err != nil {
-			t.Fatalf("Close: %v", err)
+			t.Fatalf("%s: %v", what, err)
 		}
 	case <-time.After(d):
-		t.Fatalf("Close did not return within %v", d)
+		t.Fatalf("%s did not return within %v", what, d)
 	}
 	return time.Since(start)
 }
@@ -207,7 +215,7 @@ func closeWithin(t *testing.T, s *asgi.Server, d time.Duration) time.Duration {
 // (none 503: the crashed worker's slot is not shutting down), and the restarted worker
 // must serve: with one worker, every request after the failure; with two, the
 // restarted one and the survivor both, once it is back. A WebSocket must work
-// afterwards, and Close must return with every worker thread gone.
+// afterwards, and Shutdown must return with every worker thread gone.
 func TestRestartAfterFailedPoll(t *testing.T) {
 	loopThread := loopThreadMode()
 	const sequentialRequests = 20
@@ -312,7 +320,7 @@ func TestRestartAfterFailedPoll(t *testing.T) {
 			client.CloseIdleConnections()
 			closeWithin(t, s, lostAfter)
 			if n := workerThreads(t); n != threads {
-				t.Fatalf("%d asgi worker threads alive after Close; want %d, as before New", n, threads)
+				t.Fatalf("%d asgi worker threads alive after Shutdown; want %d, as before New", n, threads)
 			}
 		})
 	}
@@ -322,7 +330,7 @@ func TestRestartAfterFailedPoll(t *testing.T) {
 // failed poll ended the only worker. The slot must not spin: each restart waits twice as
 // long as the last. A request meanwhile, with no worker serving, must get 503 without
 // the shutdown's text once a restart fails. Once startups succeed again, the next
-// restart serves, and a request waiting for it gets 200. Close, in a long backoff, must
+// restart serves, and a request waiting for it gets 200. Shutdown, in a long backoff, must
 // return at once, with the slot's thread gone.
 func TestRestartBackoff(t *testing.T) {
 	loopThread := loopThreadMode()
@@ -408,7 +416,7 @@ func TestRestartBackoff(t *testing.T) {
 		<-waiting
 	}
 
-	// Fail again, into a long backoff; Close must not wait it out.
+	// Fail again, into a long backoff; Shutdown must not wait it out.
 	restartappSet(t, `fail_starts=True`)
 	failPoll(t, s, client, ts, true)
 	var long time.Duration
@@ -417,20 +425,27 @@ func TestRestartBackoff(t *testing.T) {
 	}
 	client.CloseIdleConnections()
 	if took := closeWithin(t, s, lostAfter); took >= long {
-		t.Fatalf("Close took %v during a restart backoff of %v: it waited the backoff out", took, long)
+		t.Fatalf("Shutdown took %v during a restart backoff of %v: it waited the backoff out", took, long)
 	}
 	if n := workerThreads(t); n != threads {
-		t.Fatalf("%d asgi worker threads alive after Close; want %d, as before New", n, threads)
+		t.Fatalf("%d asgi worker threads alive after Shutdown; want %d, as before New", n, threads)
 	}
 }
 
-// TestCloseDuringRestart begins Close while a crashed worker's restart runs its lifespan
-// startup: Close cannot stop that worker (it has not attached), so it must stop as it
-// attaches, run its lifespan shutdown, and Close must return with its thread gone.
-func TestCloseDuringRestart(t *testing.T) {
+// TestShutdownDuringRestart begins Shutdown while a crashed worker's restart runs its
+// lifespan startup: Shutdown cannot stop that worker (it has not attached), so it must
+// stop as it attaches, run its lifespan shutdown, and Shutdown must return with its
+// thread gone.
+func TestShutdownDuringRestart(t *testing.T) { testStopDuringRestart(t, false) }
+
+// TestCloseDuringRestart is TestShutdownDuringRestart with Close: the worker that
+// attaches during it must stop at once, without its lifespan shutdown.
+func TestCloseDuringRestart(t *testing.T) { testStopDuringRestart(t, true) }
+
+func testStopDuringRestart(t *testing.T, force bool) {
 	loopThread := loopThreadMode()
 	threads := workerThreads(t)
-	restartappSet(t, `starts=0, fail_starts=False, start_delay=0, in_start=0`)
+	restartappSet(t, `starts=0, fail_starts=False, start_delay=0, in_start=0, shutdowns=0`)
 	t.Cleanup(func() { restartappSet(t, `start_delay=0`) })
 	s, err := asgi.New("restartapp:app", asgi.Options{Workers: 1, LoopThread: loopThread})
 	if err != nil {
@@ -452,20 +467,30 @@ func TestCloseDuringRestart(t *testing.T) {
 		time.Sleep(time.Millisecond)
 	}
 	client.CloseIdleConnections()
-	took := closeWithin(t, s, lostAfter)
+	var took time.Duration
+	if force {
+		took = stopWithin(t, "Close", s.Close, lostAfter)
+	} else {
+		took = closeWithin(t, s, lostAfter)
+	}
+	// The crashed worker's lifespan shutdown never runs (asyncio.run cancelled it, as
+	// uvicorn's crashed process does); the restarted one's runs unless forced.
+	if n, want := restartappGet(t, "shutdowns"), map[bool]int{false: 1, true: 0}[force]; n != want {
+		t.Fatalf("%d lifespan shutdowns ran; want %d (Close: %v)", n, want, force)
+	}
 	if n := restartappGet(t, "starts"); n != 2 {
-		t.Fatalf("%d lifespan startups completed; want 2 (New's and the restart's, which Close let finish)", n)
+		t.Fatalf("%d lifespan startups completed; want 2 (New's and the restart's, which the stop let finish)", n)
 	}
 	if took < 200*time.Millisecond {
-		t.Fatalf("Close returned after %v, before the restart's startup (0.3 s) could have finished", took)
+		t.Fatalf("the stop returned after %v, before the restart's startup (0.3 s) could have finished", took)
 	}
 	if n := workerThreads(t); n != threads {
-		t.Fatalf("%d asgi worker threads alive after Close; want %d, as before New", n, threads)
+		t.Fatalf("%d asgi worker threads alive after the stop; want %d, as before New", n, threads)
 	}
 }
 
 // TestFailedPollUnderLoad makes a worker's poll fail while clients keep sending requests
-// to two workers: none may hang or get 503 (Close never began). A request the crashed
+// to two workers: none may hang or get 503 (no stop began). A request the crashed
 // worker had taken may get 500 (its task cancelled, or its post dropped); every other one
 // gets 200 from the survivor, or from the restarted worker once it is back.
 func TestFailedPollUnderLoad(t *testing.T) {
