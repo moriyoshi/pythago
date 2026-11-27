@@ -44,6 +44,14 @@ func selfSigned(t *testing.T) tls.Certificate {
 // client is done with once the handshake is: the peer never reads after it.
 func abortPair(t *testing.T, l *aioLoop, tlsOn bool) (h int64, raw, peer net.Conn) {
 	t.Helper()
+	h, raw, peer, _ = peerPair(t, l, tlsOn)
+	return h, raw, peer
+}
+
+// peerPair is abortPair that also returns the peer's end as an application reads it:
+// its TLS client when tlsOn, else peer itself.
+func peerPair(t *testing.T, l *aioLoop, tlsOn bool) (h int64, raw, peer, app net.Conn) {
+	t.Helper()
 	ln := testListener(t)
 	accepted := make(chan net.Conn, 1)
 	go func() {
@@ -63,7 +71,7 @@ func abortPair(t *testing.T, l *aioLoop, tlsOn bool) (h int64, raw, peer net.Con
 		t.Fatal("accept failed")
 	}
 	if !tlsOn {
-		return newConn(l, raw), raw, peer
+		return newConn(l, raw), raw, peer, peer
 	}
 	srv := tls.Server(newNBConn(raw), &tls.Config{Certificates: []tls.Certificate{selfSigned(t)}})
 	cli := tls.Client(peer, &tls.Config{InsecureSkipVerify: true})
@@ -75,7 +83,7 @@ func abortPair(t *testing.T, l *aioLoop, tlsOn bool) (h int64, raw, peer net.Con
 	if err := <-done; err != nil {
 		t.Fatal("client handshake:", err)
 	}
-	return newConn(l, srv), raw, peer
+	return newConn(l, srv), raw, peer, cli
 }
 
 // fillSendBuffer writes to raw, the socket itself (under TLS, past the tls.Conn), until

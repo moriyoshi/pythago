@@ -28,7 +28,7 @@ import (
 //     its loop closed but the worker not yet detached: inline, it queues in pending,
 //     which the loop thread holds and never runs again; posted, aio discards the post
 //     (and drops its lease);
-//   - websocket-*: a handshake (always posted), unregistered or registered.
+//   - websocket-*: a handshake (always posted), unregistered, registered or queued.
 func TestLateRequest(t *testing.T) {
 	loopThread := loopThreadMode()
 	for _, tc := range []struct {
@@ -42,6 +42,7 @@ func TestLateRequest(t *testing.T) {
 		{name: "queued", queued: true},
 		{name: "websocket-unregistered", early: true, ws: true},
 		{name: "websocket-registered", ws: true},
+		{name: "websocket-queued", queued: true, ws: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s, err := asgi.New("recycleapp:app", asgi.Options{Workers: 1, LoopThread: loopThread})

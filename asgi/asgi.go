@@ -128,6 +128,9 @@ type Server struct {
 	// onDetach, when set (tests only: export_test.go), runs in detach on the worker's loop
 	// thread, after its loop closed and before the worker detaches (detachWorker).
 	onDetach func()
+	// onPost, when set (tests only: export_test.go), sees each request's post to its loop
+	// thread ("r", "w") right before ServeHTTP posts it, and may change its values.
+	onPost func(py.Tuple)
 }
 
 type worker struct {
@@ -205,13 +208,18 @@ func (w *worker) closeDone() (late []*request) {
 // ServeHTTP before it posts).
 //
 // Inline, those queued (closeDone's late) are refused, which drops the queue's
-// reference. Posted ones (LoopThread, WebSockets) were discarded by aio, which dropped
-// their leases: nothing tells which, so each request of w that is still registered is
-// told (actUnavailable). That reaches only those Python never saw: the loop's tasks have
-// all ended (asyncio.run cancels what is left), so a request Python started has had its
-// last action queued before this one (a response, respond_error, or abort), and
-// ServeHTTP returns at it. A request registered after the walk finds w detached:
-// closeDone set it before the walk took s.mu, which newRequest takes after.
+// reference. Posted ones (LoopThread, WebSockets) were discarded by aio, whose Drop of
+// their headLease answered them already (dropped); each request of w that is still
+// registered is told (actUnavailable) all the same, and ServeHTTP answers at the first
+// it finds. That reaches those Python never saw, and those whose task never ended:
+// asyncio.run cancels the tasks it finds, so the task of a request Python started has
+// queued its last action before this one (a response, respond_error, abort, or a
+// WebSocket's close), and ServeHTTP returns at it, unless the task was created while
+// asyncio.run was cancelling the others (a request delivered then). asyncio.run does not
+// cancel that one, and the loop closes with it pending: ServeHTTP cuts off the response
+// it started, answers one it did not with 503, and closes its WebSocket with 1012
+// (serveWebSocket). A request registered after the walk finds w detached: closeDone set
+// it before the walk took s.mu, which newRequest takes after.
 func (s *Server) detachWorker(w *worker) {
 	late := w.closeDone()
 	for i, q := range late {
@@ -701,8 +709,10 @@ func (s *Server) unregister() {
 // workers, and returns once their threads have exited (CPython's teardown of their
 // thread states included), so py.Finalize may follow at once. Requests still running are
 // left to finish or fail on their own; stop the http.Server first (Shutdown) to drain
-// them. Requests that arrive once Close has begun, or that reach a worker after its loop
-// closed (still reading their first body chunk, or queued behind it), are answered 503.
+// them. Their tasks are cancelled when a worker stops, and an open WebSocket is closed
+// with 1012 (Service Restart), as uvicorn's shutdown closes it. Requests that arrive once
+// Close has begun, or that reach a worker after its loop closed (still reading their
+// first body chunk, or queued behind it), are answered 503.
 func (s *Server) Close(ctx context.Context) error {
 	if s.closing.Swap(true) {
 		return nil
@@ -777,6 +787,7 @@ const (
 	actWSClose
 	actPathSend
 	actUnavailable // the worker's loop closed before it took the request (detachWorker)
+	actFailed      // the loop's poll failed to convert the request's post (dropped)
 )
 
 type action struct {
@@ -896,10 +907,71 @@ func (l *bodyLease) release() {
 }
 
 // requestPost is a request's post to its loop thread ("r", scope): its values, with
-// room for the body's, and its body's lease (lend), in one allocation.
+// room for the body's, its body's lease (lend) and its headers' (lendHead), in one
+// allocation.
 type requestPost struct {
 	vals  [14]any
 	lease bodyLease
+	head  headLease
+}
+
+// headLease lends the packed headers of a request's post to its loop thread ("r", or a
+// WebSocket's "w"; lendHead), so that every such post carries an aio.Dropper, whatever
+// its body: none, the request's memory (a bodyLease) or a fused slot. py copies them as
+// it copies a []byte. Its Drop answers the request (dropped): the loop will never deliver
+// the post, and otherwise nothing would answer until detach's walk, once the loop has
+// closed.
+//
+// Unlike a bodyLease, it acts on a Drop that comes after its conversion: aio drops each
+// Dropper of a failed poll's values, none of which reaches its callback, so a Drop
+// always means that Python never saw the request. It holds no reference to the request:
+// dropped finds it by its handle, which no other request ever has, so a Drop for one
+// that has finished (and been recycled since) finds nothing. The headers are the post's
+// own memory (scope), which the garbage collector reclaims; a lease is new with each
+// post (aio.Dropper).
+type headLease struct {
+	s *Server
+	h int64
+	b []byte
+}
+
+func (l *headLease) LeasedBytes() []byte { return l.b }
+
+// ReleaseLease is the conversion's: the headers are the post's, nothing is released.
+func (l *headLease) ReleaseLease() {}
+
+// Drop is aio's: the post is never delivered.
+func (l *headLease) Drop() { l.s.dropped(l.h) }
+
+// lendHead puts sc's packed headers (scope) under l, for request sc[1].
+func (s *Server) lendHead(l *headLease, sc py.Tuple) {
+	*l = headLease{s: s, h: sc[1].(int64), b: sc[8].([]byte)}
+	sc[8] = l
+}
+
+// dropped answers request h, whose post to its loop thread aio dropped (headLease), if
+// it is still served. It runs on the loop thread (a failed poll, close_loop) or on the
+// goroutine that posted after the loop closed, and does not block.
+//
+// The status says why aio dropped it. During Close, the loop closed before it took the
+// post: the shutdown's 503, as detachWorker answers such requests. Otherwise the loop's
+// poll failed to convert its batch, which is a server error, not a shutdown: 500, as
+// Python answers an application that fails before it responds (respond_error), and as
+// uvicorn and gunicorn answer a request that fails in the server. The failure ends the
+// worker (the exception leaves the loop's select, and asyncio.run with it), and the
+// posts still queued when its loop closes are dropped for the same failure: 500 too. A
+// 503 would tell the client that the server is going away and to retry later.
+func (s *Server) dropped(h int64) {
+	q := s.acquire(h)
+	if q == nil { // it finished: nothing to answer
+		return
+	}
+	kind := actFailed
+	if s.closing.Load() {
+		kind = actUnavailable
+	}
+	q.push(action{kind: kind}) // ServeHTTP answers once: at the first of this and the walk's
+	q.unref()
 }
 
 // chunkPost is a receive() chunk's post ("b"): its values and its lease (readPosted), in
@@ -1081,7 +1153,12 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			unavailable(w)
 			return
 		}
-		wk.loop.Post(wk.token, append(sc, q.subprotocols))
+		s.lendHead(new(headLease), sc)
+		sc = append(sc, q.subprotocols)
+		if s.onPost != nil {
+			s.onPost(sc)
+		}
+		wk.loop.Post(wk.token, sc)
 		if s.onServe != nil {
 			s.onServe(2, q)
 		}
@@ -1130,13 +1207,18 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		p := new(requestPost)
 		sc := scope(p.vals[:0], r, hlen)
 		sc[1] = q.h
+		s.lendHead(&p.head, sc) // answers the request if the loop never delivers the post
 		// A fused body's slot is not the request's memory: it needs no lease. Either is
 		// released by aio if the loop never delivers the post (aio.Dropper).
 		var b any = fused
 		if fused == nil {
 			b = q.lend(&p.lease, body, false)
 		}
-		wk.loop.Post(wk.token, append(sc, b, more, q.offered))
+		sc = append(sc, b, more, q.offered)
+		if s.onPost != nil {
+			s.onPost(sc)
+		}
+		wk.loop.Post(wk.token, sc)
 	}
 	if s.onServe != nil {
 		s.onServe(2, q)
@@ -1270,14 +1352,19 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			case actAbort:
 				releaseRest(wk, acts[i+1:])
 				panic(http.ErrAbortHandler)
-			case actUnavailable:
-				// The loop never took the request. Only a response Python started and
-				// never ended (it could not queue its end) precedes this: cut it off.
+			case actUnavailable, actFailed:
+				// The loop never took the request (or, actUnavailable, its task never
+				// ended: detachWorker). Only a response Python started and never ended
+				// (it could not queue its end) precedes this: cut it off.
 				releaseRest(wk, acts[i+1:])
 				if started {
 					panic(http.ErrAbortHandler)
 				}
-				unavailable(w)
+				if a.kind == actFailed {
+					failed(w)
+				} else {
+					unavailable(w)
+				}
 				return
 			}
 		}
@@ -1294,6 +1381,11 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // unavailable answers a request the server does not serve because it is shutting down.
 func unavailable(w http.ResponseWriter) {
 	http.Error(w, "server is shutting down", http.StatusServiceUnavailable)
+}
+
+// failed answers a request the server could not pass to the application (dropped).
+func failed(w http.ResponseWriter) {
+	http.Error(w, "Internal Server Error", http.StatusInternalServerError)
 }
 
 func releaseRest(wk *worker, acts []action) {

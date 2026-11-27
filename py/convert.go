@@ -324,6 +324,16 @@ func setValue(pv *pyValue, v any, arena *[]byte) error {
 		}
 		*pv = pyValue{tag: pvBytes, a: uint64(len(*arena)), b: uint64(len(v))}
 		*arena = append(*arena, v...)
+	case lease.Bytes:
+		// As a []byte: a small one is copied into the arena, so the lease ends here, the
+		// copy made; a larger one is converted on its own (fromRaw), which ends it.
+		b := v.LeasedBytes()
+		if len(b) > maxInline {
+			return setObject(pv, v)
+		}
+		*pv = pyValue{tag: pvBytes, a: uint64(len(*arena)), b: uint64(len(b))}
+		*arena = append(*arena, b...)
+		v.ReleaseLease()
 	case *Object:
 		if v == nil || v.p == 0 {
 			return setObject(pv, v)

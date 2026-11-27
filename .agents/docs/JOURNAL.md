@@ -5141,3 +5141,155 @@ instead of turning the analyzer off, each conversion goes through one helper.
     nothing may wait for the peer.
   - Shutdown races are best tested by holding each side at a hook. A hang becomes a
     bounded failure with a message.
+
+## 2026-11-27 — tackle-todos round 5: a closed connection's flush is bounded at loop close; asgi answers what the loop never delivers
+
+- **Scope** (user's choice of O and P; I, py allocations, and Q, exact Dropper drops, were
+  not chosen):
+  - O, asgi: an accepted WebSocket left open at loop close, and a LoopThread request whose
+    post a failed poll dropped;
+  - P, aio: a closed connection's writer blocked forever after loop close.
+- **P, aio. Audit:**
+  - goaio `close` unregisters the handle, but the writer keeps it tracked until it exits.
+    `closeOwned` looked each tracked handle up, found nil for a closed connection and did
+    nothing. If its peer never read, the writer blocked in `bufs.WriteTo` with no deadline,
+    for good.
+  - Go 1.26.11's `tls.Conn.closeNotify` sets its own 5 s write deadline over any the
+    connection had, and the alert write doesn't check the stored write error. So a write
+    deadline can't bound close_notify started after close_loop. Control C2 below shows it.
+  - Stock 3.13.15: `BaseSelectorEventLoop.close` closes the selector, so nothing flushes
+    any more. A `close()`d transport with data pending only loses its reader, and its
+    socket is closed when the transport is collected.
+    - Reproducer: `.agents-workspace/tmp/p-aio/stock_repro.py`, 16 MiB written, then
+      `close()` and `loop.close()`.
+    - Over TCP the peer got 270,848 B and over TLS 294,912 B, whether it read at once or
+      late. The stream stayed open until `del tr; gc.collect()`, then EOF.
+  - Two leaks on the same path:
+    - A failed write left what Python queued behind the batch in flight unreleased.
+    - `_goaio.write` after the writer exited (a reset on an open loop) took a reference
+      nobody released.
+- **P's fix:**
+  - `track(h, v)` records the object, so `closeOwned` reaches a connection that is closed
+    and unregistered.
+  - It calls `abortConn(h)`, then `flushBy(flushGrace)`. Each is a no-op where the other
+    applies.
+  - `flushBy` arms `time.AfterFunc(5 s, closeNow)`, measured from close_loop. A peer that
+    reads still gets the rest. One that doesn't makes the writer fail, release what is
+    left and exit. Over TLS, close_notify then fails at once on the closed socket.
+  - The writer sets `finished`, stops the timer and releases its leftovers. `write`
+    queues nothing once `finished` is set.
+  - The full flush for a reading peer is kept, unlike stock, because round 3 decided it
+    (`TestLoopCloseAbortsOpen` delivers 16 MiB).
+- **P's tests** (`aio/flush_internal_test.go`):
+  - `TestLoopCloseBoundsFlush`, {tcp, tls} × {peer never reads, peer reads}:
+    - never reads: the writer is still running at half the grace and gone by grace + 2 s,
+      the peer sees the end, and the queued bytes object's refcount is back to its base;
+    - reads: the peer starts after close_loop and gets all 16 MiB, byte for byte.
+  - `TestLoopCloseBoundsCloseNotify`: close_notify starts after close_loop with the send
+    buffer full under TLS, and the writer must still exit within the grace.
+  - `TestWriteAfterWriterFailed`: no reference is taken once the writer has failed.
+- **O, asgi. Audit:**
+  - A WebSocket task cancelled at shutdown already closes from Python, with 1011 through
+    `ws.fail()`.
+  - What leaked is a task `asyncio.run` never cancels. `_cancel_all_tasks` cancels only
+    the tasks that exist when it starts, so a "w" post delivered meanwhile starts a task
+    left pending when the loop closes.
+  - detachWorker's `actUnavailable` then hit `continue`, because `conn != nil`. The same
+    happened for a started denial. The connection stayed hijacked until its client left.
+  - A failed poll's `RuntimeError` leaves `select()` and ends `asyncio.run`, so the
+    worker detaches, and its walk answered the dropped request 503 in about 3 ms. "Waits
+    until its client leaves" held only when that teardown stalled.
+  - The "r" post had a Dropper only through its body, and a GET has none. The "w" post
+    had none at all.
+- **O's fix:**
+  - `serveWebSocket` handles `actUnavailable` and the new `actFailed` with nothing more to
+    wait for:
+    - accepted: closes with 1012 (Service Restart), as uvicorn's shutdown does;
+    - a started denial: aborts;
+    - otherwise: answers 500 or 503.
+  - `pythago_asgi.py`: a WebSocket task cancelled while the worker stops closes with 1012
+    instead of 1011.
+  - Every "r" and "w" post lends its packed headers through a `headLease`. Its Drop answers
+    the request through `dropped(h)`, which looks it up by handle (handles are never
+    reused). The answer is 503 during `Close`, otherwise 500: a failed poll is a server
+    error, not a shutdown.
+  - ServeHTTP returns at the first action, so the Drop and the detach walk never answer a
+    request twice.
+- **O's tests** (`asgi/loopclose_test.go`):
+  - `TestWebSocketOutlivesLoop` (accepted, denied): the handshake is held at its post until
+    the other task's cancellation has begun. The client must see 1012, or a cut
+    connection for the denial. The cancelled task must close with 1012, and `Close` must
+    return.
+  - `TestDroppedPost`: request-early and request-late in LoopThread mode, websocket-early
+    and websocket-late in both modes.
+    - `BreakPost` makes the post unconvertible before or after its leases.
+    - `HoldDetach` holds the crashed worker's detach, so the walk can't answer.
+    - The client must get 500 at once.
+  - `TestLateRequest` gains websocket-queued.
+- **The headLease's cost, and a py fix for it:**
+  - The first A/B (`r5-ab.jsonl`) put LoopThread hello at 0.991 (0.986-0.999), with all 6
+    pairs lower. Inline in the same runs read 1.004 (1.001-1.006).
+  - The cause: py copied a `[]byte` of 256 B or less into the call's arena, but sent a
+    `lease.Bytes` through `setObject`, one C call each. The headers had gone from the
+    first kind to the second.
+  - Fix: `py/convert.go` `setValue` treats a lease of 256 B or less as a `[]byte`. It
+    copies it into the arena, then releases the lease. The copy is made, as the
+    `lease.Bytes` contract requires. Larger leases still take `fromRaw`.
+  - This also applies to small bodyLease bodies.
+  - `TestLeaseCopiedThenReleased` now covers 15, 256, 257 and 4096 B, each through `From`
+    and as a call argument.
+- **Controls** (scratch copies `.agents-workspace/tmp/p-aio/ctl`,
+  `.agents-workspace/tmp/o-asgi/ctl` and `.agents-workspace/tmp/r5-ctl`), each failing at
+  run time:
+
+  | Control | Message |
+  |---|---|
+  | P C1: no `flushBy` | "the writer was still flushing 2.30159853s after close_loop, with a grace of 300ms: a peer that never reads holds it" (tcp, tls), and the close_notify test "still sending close_notify 3.002284021s after close_loop, with a grace of 1s" |
+  | P C2: `SetWriteDeadline` instead of closing the socket | only the close_notify test fails: "still sending close_notify 3.002616125s …: tls.Conn.Close's 5 s came on top" |
+  | P C3: `flushBy(0)` (stock-like) | "the writer exited 146.288µs after close_loop, before the grace of 300ms", "the peer read 270848 of 16777216 bytes" |
+  | P C4: leftovers not released | "2 references to B after the writer exited, want 1: what it never sent leaked" |
+  | P C5: no `finished` check in write | "2 references to a bytes object written after the writer exited, want 1" |
+  | O C1: accepted → `continue` | "no close within 5s: the WebSocket whose task outlived its loop is left open" |
+  | O C2: denied → `continue` | "no answer within 5s: the denial whose task outlived its loop is left hanging" |
+  | O C3: Python `fail(1011)` | "/linger, cancelled at shutdown: … StatusInternalError …; want close 1012" |
+  | O C4: `headLease.Drop` does nothing | every `TestDroppedPost` subtest: "no answer within 5s while the failed worker's detach is held" |
+  | O C5/C6: `dropped` always 503 / always 500 | "status 503 … want 500", or `TestLateRequest` queued "status 500 … want 503" |
+  | O C7: Drop ignored after conversion | only the -late subtests fail, which confirms the early/late split |
+  | py: `ReleaseLease` before the arena copy | "15 bytes via tuple: the bytes object holds \"XXXXXXXXXXXXXXX\"…: the lease was released before the copy", and the same for 256 B; 257 and 4096 B pass, which confirms that small leases take the new path |
+  | py: released twice | "15 bytes via call: released 2 times, want 1", and the same for 256 B |
+- **A/B** (`.agents-workspace/tmp/bench-ab/ab.sh`; results `r5-ab.jsonl` before the py fix,
+  `r5b-ab.jsonl` after):
+  - Setup: base `git archive` 00d6962 against the working tree. CPython 3.13 image,
+    go1.26.11 builds, server core 5 (the other session's qemu jobs were allowed on 0-4 and
+    6-11), load 15-18, 6 interleaved rounds of 5 s.
+  - All 144 runs of each file were valid: `foreign_cpu_pct` 0, no SYN retransmits, no
+    errors.
+  - The meta line's `go` field says go1.27.4: the script reads the shell's default `go`.
+    The binaries were built with go1.26.11.
+  - New/base medians after the py fix:
+
+    | Mode | hello c64 | 16 KiB c64 | 256 KiB c16 |
+    |---|---|---|---|
+    | inline | 0.997 | 0.997 | 0.996 |
+    | inline fused | 1.001 | 0.998 | 1.003 |
+    | LoopThread | 1.000 (0.996-1.005) | 0.999 | 0.995 |
+    | LoopThread fused | 1.004 | 1.002 | 1.002 |
+  - No cost left. p99 moved by under 0.4 ms in both directions (LoopThread 16 KiB 4.05 →
+    4.40, hello 2.01 → 1.85).
+- **Found, not fixed** (TODO.md):
+  - A failed poll kills its asgi worker for good. The server keeps routing to it, and those
+    requests get 503 "server is shutting down".
+  - Every task cancelled at shutdown logs "Exception in ASGI application" with its
+    traceback.
+- **Gate:**
+  - The agents ran focused tests on 3.13: aio, plus the new tests `-count=10`, also at
+    `GOMAXPROCS=1`; asgi in both modes, plus `PYTHAGO_TEST_FUSION=1`, and the new tests
+    `-count=20`.
+  - `-race` was not run: it needs cgo.
+  - Before the py fix, `ci/unit.sh gil` and `ft`, and `ci/windows-wine.sh ft` and `gil`,
+    passed.
+  - With the py fix, all four tiers passed again: `ci/unit.sh gil` and `ft`, and
+    `ci/windows-wine.sh ft` and `gil`. Logs: `.agents-workspace/tmp/r5b-*.log`.
+  - The Wine logs show asyncio's "Task was destroyed but it is pending" for
+    `run_websocket`. That is `TestWebSocketOutlivesLoop`'s late task, which `asyncio.run`
+    never cancels; it is expected.

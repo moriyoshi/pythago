@@ -261,12 +261,28 @@ func (s *Server) serveWebSocket(w http.ResponseWriter, r *http.Request, q *reque
 					return
 				}
 				panic(http.ErrAbortHandler)
-			case actUnavailable: // the loop never took the handshake (detachWorker)
-				if conn != nil || denied { // Python did: its own end follows, or came
-					continue
-				}
+			case actUnavailable, actFailed:
+				// The loop closed (detachWorker), or never delivered the handshake
+				// (dropped). Python's own end, had it queued one, came before: the task
+				// of a handshake Python took has ended by then (asyncio.run cancels it,
+				// and it closes), unless asyncio.run never cancelled it, having started
+				// cancelling the others before the loop delivered the handshake. Such a
+				// task is left pending when the loop closes, and nothing follows.
 				releaseRest(wk, acts[i+1:])
-				unavailable(w)
+				switch {
+				case conn != nil:
+					// Accepted: close as a server going away. 1012 (Service Restart) is
+					// what uvicorn's shutdown sends, and what Python sends for a task
+					// cancelled at shutdown (_WebSocket.fail). The reader ends with the
+					// connection (cancel); what it posts then is discarded with the loop.
+					conn.Close(websocket.StatusServiceRestart, "")
+				case denied: // a denial response started, and cannot be completed
+					panic(http.ErrAbortHandler)
+				case a.kind == actFailed:
+					failed(w)
+				default:
+					unavailable(w)
+				}
 				return
 			}
 		}

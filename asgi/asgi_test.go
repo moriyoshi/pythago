@@ -250,6 +250,7 @@ func config() py.Config {
 		"sharedapp.py":  {Data: []byte(sharedapp)},
 		"recycleapp.py": {Data: []byte(recycleapp)},
 		"wheelsapp.py":  {Data: []byte(wheelsapp)},
+		"closeapp.py":   {Data: []byte(closeapp)},
 	}}
 	asgi.Configure(&cfg)
 	// PYTHAGO_TEST_FUSION=1 runs the tests with the fusion on (Config.FusedBytes, 16 MiB).

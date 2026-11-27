@@ -261,7 +261,12 @@ class _Worker:
             await self.app(scope, ws.receive, ws.send)
         except BaseException as exc:
             logger.error("Exception in ASGI application", exc_info=exc)
-            ws.fail()
+            # Cancelled once the worker stops (asyncio.run cancels what is left): the
+            # server is going away, not failing. 1012 (Service Restart), as uvicorn's
+            # shutdown closes an open WebSocket, and as Go closes one whose task the
+            # loop never ended (serveWebSocket).
+            stopping = isinstance(exc, asyncio.CancelledError) and self.stopping.done()
+            ws.fail(1012 if stopping else 1011)
         else:
             ws.finish()
         finally:
@@ -653,9 +658,11 @@ class _WebSocket:
         elif self.state == _RESPONDING:
             _g.abort(self.worker.server, self.h)
 
-    def fail(self) -> None:
+    def fail(self, code: int = 1011) -> None:
+        """The application raised: close an open connection with code (1011, internal
+        error, unless the worker is stopping); a handshake it never answered gets a 500."""
         if self.state == _CONNECTED:
-            self.close_quietly(1011)  # internal error
+            self.close_quietly(code)
         elif self.state == _CONNECTING:
             self.respond_error()
         elif self.state == _RESPONDING:

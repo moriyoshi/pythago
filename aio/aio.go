@@ -398,8 +398,8 @@ type aioLoop struct {
 	doneClosed bool                   // close_loop closed done: release closes at once
 	handed     []selEvent             // readiness the last poll returned (evReady), re-armed by the next
 	ownMu      sync.Mutex
-	owned      map[int64]struct{} // handles of the loop's connections and listeners (track)
-	ownClosed  bool               // close_loop closed them: track tracks nothing more
+	owned      map[int64]any // the loop's connections and listeners by handle (track)
+	ownClosed  bool          // close_loop closed them: track tracks nothing more
 }
 
 // shutdown is close_loop, on the loop thread, after its pending operations have been
@@ -412,16 +412,17 @@ func (l *aioLoop) shutdown() {
 	l.closeDone(true)
 }
 
-// track records handle h, a connection or a listener of l, for close_loop to close if
-// Python leaves it open; untrack forgets it once it is closed. They run once per
-// connection, at its open and at its close.
-func (l *aioLoop) track(h int64) {
+// track records v, a connection or a listener of l, by its handle h, for close_loop to
+// close if Python leaves it open or to bound its flush if Python closed it (its handle is
+// unregistered then); untrack forgets it once it is closed. They run once per connection,
+// at its open and at its close.
+func (l *aioLoop) track(h int64, v any) {
 	l.ownMu.Lock()
 	if !l.ownClosed { // else a completion close_loop discards (and aborts) carries h
 		if l.owned == nil {
-			l.owned = map[int64]struct{}{}
+			l.owned = map[int64]any{}
 		}
-		l.owned[h] = struct{}{}
+		l.owned[h] = v
 	}
 	l.ownMu.Unlock()
 }
@@ -435,21 +436,48 @@ func (l *aioLoop) untrack(h int64) {
 // closeOwned aborts the connections and closes the listeners of l that are still
 // registered: those Python neither closed nor aborted. A connection Python closed
 // (close) is unregistered but still tracked while its writer flushes what Python wrote
-// before; it is left to finish. Their handles are unregistered, so later calls on them
-// from Python are no-ops, and what their goroutines post the closed batch discards.
+// before; it gets flushGrace to finish (flushBy), then its socket is closed. Their
+// handles are unregistered, so later calls on them from Python are no-ops, and what
+// their goroutines post the closed batch discards.
 func (l *aioLoop) closeOwned() {
 	l.ownMu.Lock()
 	hs := l.owned
 	l.owned, l.ownClosed = nil, true
 	l.ownMu.Unlock()
-	for h := range hs {
-		switch lookup[any](h).(type) {
+	for h, v := range hs {
+		switch v := v.(type) {
 		case *aioConn:
-			abortConn(h)
+			abortConn(h)          // a no-op if Python closed it: unregistered
+			v.flushBy(flushGrace) // a no-op if it is aborted (just now, or before)
 		case *aioListener:
 			closeListener(h)
 		}
 	}
+}
+
+// flushGrace is how long a connection Python closed (close) before close_loop may go on
+// flushing what it wrote before the close. Stock asyncio flushes nothing after
+// loop.close(): the selector is closed, and the buffered data is dropped when the
+// transport is collected. Delivering the rest to a peer that reads is a courtesy, so the
+// bound is hard (from close_loop, not from the last progress: a peer reading a byte at a
+// time cannot hold the socket and the writer), and it is the 5 s that tls.Conn.Close
+// already gives close_notify to a peer that does not read, which it bounds too. An
+// application that needs the whole flush waits for connection_lost before it closes the
+// loop, as with stock asyncio. A variable so that tests can shorten it.
+var flushGrace = 5 * time.Second
+
+// flushBy closes ac's socket after grace unless its writer is done by then (close_loop,
+// for a connection Python closed). The writer, blocked on a peer that does not read, then
+// fails, releases what is left and exits; over TLS, close_notify fails at once on the
+// closed socket. A write deadline would not bound it: tls.Conn.Close sets its own, 5 s,
+// over any the connection had. The writer stops the timer when it is done.
+func (ac *aioConn) flushBy(grace time.Duration) {
+	ac.mu.Lock()
+	defer ac.mu.Unlock()
+	if ac.finished || ac.aborted.Load() || ac.flushTimer != nil {
+		return
+	}
+	ac.flushTimer = time.AfterFunc(grace, func() { ac.closeNow() })
 }
 
 // post queues c for the loop thread; once the loop has closed, it discards c instead.
@@ -622,6 +650,8 @@ type aioConn struct {
 	low        int64
 	closing    bool
 	eofWanted  bool
+	finished   bool        // the writer is done: nothing more is queued (under mu)
+	flushTimer *time.Timer // close_loop's bound on the flush of a closed connection (flushBy; under mu)
 	wake       chan struct{}
 	aborted    atomic.Bool
 	paused     atomic.Bool
@@ -643,7 +673,7 @@ func newConn(l *aioLoop, c net.Conn) int64 {
 	ac.coalescing()
 	h := register(ac)
 	ac.h = h
-	l.track(h)
+	l.track(h, ac)
 	go ac.writer()
 	return h
 }
@@ -677,7 +707,7 @@ func (ac *aioConn) writer() {
 			after, low := ac.queued, ac.low
 			ac.mu.Unlock()
 			if err != nil {
-				if !ac.aborted.Load() {
+				if !ac.aborted.Load() { // after close_loop's flushBy, discarded by the closed batch
 					errno, msg := errnoOf(err)
 					ac.loop.post(completion{token: ac.token.Load(), kind: evError, n: errno, msg: msg})
 				}
@@ -702,7 +732,22 @@ func (ac *aioConn) writer() {
 	if ac.aborted.Load() {
 		ac.closeNow() // closed by abortConn already: no close_notify after it
 	} else {
-		ac.c.Close() // TLS: close_notify, here on the writer, waiting at most 5 s for room
+		// TLS: close_notify, here on the writer, waiting at most 5 s for room, or less
+		// after close_loop: flushBy closes the socket under it, and the alert fails at once.
+		ac.c.Close()
+	}
+	// What Python queued after the batch that failed, and nothing from now on: write
+	// queues nothing once the writer is done.
+	ac.mu.Lock()
+	ac.finished = true
+	objs, t := ac.objs, ac.flushTimer
+	ac.queue, ac.objs = nil, nil
+	ac.mu.Unlock()
+	if t != nil {
+		t.Stop()
+	}
+	if len(objs) > 0 {
+		releaseObjects(ac.loop, objs)
 	}
 	ac.loop.untrack(ac.h)
 	close(ac.stop) // a paused reader, or one waiting for a buffer or a credit, stops too
@@ -726,8 +771,9 @@ type aioListener struct {
 // newListener registers ln as a listener of l and accepts on it until it is closed,
 // handing each connection to serve.
 func newListener(l *aioLoop, ln net.Listener, serve func(net.Conn)) int64 {
-	h := register(&aioListener{ln, l})
-	l.track(h)
+	al := &aioListener{ln, l}
+	h := register(al)
+	l.track(h, al)
 	go func() {
 		for {
 			c, err := ln.Accept()
@@ -1073,8 +1119,13 @@ func module() map[string]any {
 		if err != nil {
 			panic(err)
 		}
-		obj := a[1].NewRef() // the writer sends from the immutable bytes object
 		ac.mu.Lock()
+		if ac.finished { // the writer exited (a failed write): nobody would send or release it
+			q := ac.queued
+			ac.mu.Unlock()
+			return q
+		}
+		obj := a[1].NewRef() // the writer sends from the immutable bytes object
 		ac.objs = append(ac.objs, obj)
 		ac.queue = append(ac.queue, data)
 		ac.queued += int64(len(data))

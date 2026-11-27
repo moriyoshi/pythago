@@ -211,18 +211,32 @@ Added by good-sleep on 2026-11-17 (journal Work summary, 2026-11-14 to 11-17):
     (`TestLoopCloseAbortsOpen`, `TestLoopCloseOpenTransportsPython`), and detach closes
     the inline `worker.serve` reference (`TestCloseReleasesWorkers`). Left:
     `closeAttached` attaches to the main interpreter (wrong for a loop in a
-    subinterpreter, which nothing runs today); a connection Python closed before
-    `loop.close()` is left to flush, so one whose peer never reads keeps its writer
-    blocked (as on an open loop; after the flush its close_notify waits up to 5 s, on the
-    writer); an accepted WebSocket whose task Python did not close is left open at loop
-    close (the reader's posts are discarded); a LoopThread request whose "r" post a
-    failed poll conversion dropped waits until its client leaves (detach's walk answers
-    such requests only at shutdown). Done 2026-11-26 (round 4): an abort (goaio `abort`,
+    subinterpreter, which nothing runs today). Done 2026-11-26 (round 4): an abort (goaio `abort`,
     `close_loop`) closes a TLS connection's socket under the `tls.Conn`, without
     close_notify, as asyncio's SSL transport aborts, so it never waits for the network on
     the loop thread (`TestAbortFullSendBuffer`, `TestCloseFullSendBufferTLS`); requests
     that reach a worker after its loop closed (inline queued or submitted later,
     LoopThread and WebSocket posts) are answered 503 and released (`TestLateRequest`).
+    Done 2026-11-27 (round 5): a connection Python closed before `loop.close()` gets
+    `flushGrace` (5 s, from close_loop) to finish its flush, then its socket is closed,
+    close_notify included (`TestLoopCloseBoundsFlush`, `TestLoopCloseBoundsCloseNotify`;
+    stock asyncio flushes nothing after `loop.close()`), and the writer releases what it
+    never sent (`TestWriteAfterWriterFailed`); a WebSocket whose task outlived its loop
+    (created while `asyncio.run` was cancelling the others, so never cancelled) is closed
+    with 1012, a started denial is cut off, and a task cancelled at shutdown closes with
+    1012 instead of 1011 (`TestWebSocketOutlivesLoop`); every "r" and "w" post carries a
+    `headLease` whose Drop answers its request at once: 500 after a failed poll, 503
+    during Close (`TestDroppedPost`). py copies a lease of 256 B or less into the call's
+    arena, as a `[]byte`, which took the headLease's cost on LoopThread hello from 0.991
+    to 1.000 (`TestLeaseCopiedThenReleased`).
+  - [ ] **A failed poll kills its asgi worker for good (found 2026-11-27, round 5):** the
+    conversion's `RuntimeError` leaves the loop's `select()` and ends `asyncio.run`; the
+    worker detaches and is never restarted, and the server keeps routing 1/N of requests
+    to it, which get 503 "server is shutting down" although `Close` was never called.
+    Restart the worker or route around it, with a status that does not say shutdown.
+  - [ ] **asgi logs "Exception in ASGI application" with the `CancelledError` traceback
+    for every task cancelled at shutdown** (HTTP and WebSocket; found 2026-11-27). Check
+    what uvicorn logs for a task cancelled at shutdown and match it.
   - [x] **Who releases a value `Loop.Post` never converts (user question 2026-11-26):**
     done 2026-11-26, `aio.Dropper` (aio/drop.go): aio calls `Drop` once on each Dropper
     of a value never delivered; asgi's tracking list is gone. Journal 2026-11-26, "aio

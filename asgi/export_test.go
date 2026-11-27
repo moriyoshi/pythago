@@ -5,6 +5,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/moriyoshi/pythago/py"
 )
 
 // WaitIdle waits until no one holds any of s's workers: each loop thread waits for
@@ -183,4 +185,24 @@ func HoldDetach(s *Server) (held <-chan struct{}, release func()) {
 	}
 	var once sync.Once
 	return stopped, func() { once.Do(func() { close(gate) }) }
+}
+
+// BreakPost makes the next post of a request to its loop thread ("r" with
+// Options.LoopThread, a WebSocket's "w") hold a value py.From cannot convert, so that the
+// poll that takes it fails: early puts it before the packed headers (headLease), where
+// the conversion stops before it reaches any lease; otherwise it is the post's last
+// value, which the conversion reaches after every lease. Call it before s serves.
+func BreakPost(s *Server, early bool) {
+	var armed atomic.Bool
+	armed.Store(true)
+	s.onPost = func(sc py.Tuple) {
+		if !armed.CompareAndSwap(true, false) {
+			return
+		}
+		if early {
+			sc[2] = struct{}{} // the method
+		} else {
+			sc[len(sc)-1] = struct{}{}
+		}
+	}
 }
