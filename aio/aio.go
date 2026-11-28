@@ -261,9 +261,17 @@ type batch[T any] struct {
 	items  []T
 	closed bool  // close was called: nobody takes items any more
 	hooks  Hooks // set once, on the loop thread (Loop.SetHooks)
+	// The loop thread's alone (wait, recycle): the array of the items it took last, which
+	// the next wait hands to the producers, and its timer.
+	spare []T
+	timer *time.Timer
 }
 
 const maxBatch = 1 << 16
+
+// keepBatch is the largest array (in items) a batch keeps for reuse (recycle); a larger
+// one, from a burst, is left to the garbage collector.
+const keepBatch = 256
 
 func newBatch[T any]() *batch[T] {
 	b := &batch[T]{wake: make(chan struct{}, 1)}
@@ -310,13 +318,26 @@ func (b *batch[T]) close() []T {
 	return items
 }
 
-func (b *batch[T]) take() []T {
+func (b *batch[T]) take() []T { return b.swap(nil) }
+
+// swap takes the queued items and makes spare, empty, the queue's array.
+func (b *batch[T]) swap(spare []T) []T {
 	b.mu.Lock()
 	items := b.items
-	b.items = nil
+	b.items = spare
 	b.cond.Broadcast()
 	b.mu.Unlock()
 	return items
+}
+
+// recycle hands back the items the last wait returned, once the loop thread is done with
+// them: the next wait queues into their array instead of the producers growing a new one
+// from nothing. It clears them first, so that the array keeps nothing they held alive.
+func (b *batch[T]) recycle(items []T) {
+	clear(items)
+	if cap(items) <= keepBatch {
+		b.spare = items[:0]
+	}
 }
 
 // wait drains the batch, waiting up to timeout (forever if negative) with the thread
@@ -333,7 +354,10 @@ func (b *batch[T]) wait(timeout time.Duration) []T {
 	if h != nil {
 		h.Serve()
 	}
-	if items := b.take(); len(items) > 0 || timeout == 0 {
+	spare := b.spare
+	b.spare = nil
+	items := b.swap(spare)
+	if len(items) > 0 || timeout == 0 {
 		return items
 	}
 	if h != nil {
@@ -349,14 +373,21 @@ func (b *batch[T]) wait(timeout time.Duration) []T {
 			<-b.wake
 			return
 		}
-		t := time.NewTimer(timeout)
+		// One timer for every wait: since Go 1.23, Stop and Reset leave no stale tick.
+		t := b.timer
+		if t == nil {
+			t = time.NewTimer(timeout)
+			b.timer = t
+		} else {
+			t.Reset(timeout)
+		}
 		select {
 		case <-b.wake:
 		case <-t.C:
 		}
 		t.Stop()
 	})
-	return b.take()
+	return b.swap(items) // empty: its array becomes the queue's
 }
 
 // ---- proactor loop (GoEventLoop) ----
@@ -398,6 +429,7 @@ type aioLoop struct {
 	doneClosed bool                   // close_loop closed done: release closes at once
 	handed     []selEvent             // readiness the last poll returned (evReady), re-armed by the next
 	pollFailed func()                 // Loop.OnPollFailed's, set and called on the loop thread
+	pollState                         // poll's, reused from one poll to the next
 	ownMu      sync.Mutex
 	owned      map[int64]any // the loop's connections and listeners by handle (track)
 	ownClosed  bool          // close_loop closed them: track tracks nothing more
@@ -549,10 +581,26 @@ func closeAttached(objs []interface{ Close() }) {
 	})
 }
 
+// pollState is what poll reuses, on the loop thread, so that a poll allocates nothing of
+// its own: the list it returns (py.ListResult: no *py.Object and GC cleanup per poll),
+// the flat items of that list, the read buffers and credits to hand back, and the
+// channel results' objects to close.
+type pollState struct {
+	res     py.ListResult
+	out     []any
+	pools   []*[]byte
+	helds   []chan struct{}
+	closers []*py.Object
+}
+
+// keepPoll is the largest item array poll keeps for the next (4 items a completion).
+const keepPoll = 4 * keepBatch
+
 // poll returns the completions queued for the loop thread, converted for Python, waiting
-// up to timeout (goaio poll; GoEventLoop's select). A conversion that fails raises, by a
-// panic, once Loop.OnPollFailed's function has run and the Droppers of the posted values
-// it took are dropped.
+// up to timeout (goaio poll; GoEventLoop's select). The list is flat, 4 items per
+// completion: token, kind, a, b, which saves a tuple (and its Go boxing) per completion.
+// A conversion that fails raises, by a panic, once Loop.OnPollFailed's function has run
+// and the Droppers of the posted values it took are dropped.
 func (l *aioLoop) poll(timeout time.Duration) *py.Object {
 	for _, e := range l.handed {
 		kick(e.w.rearm[e.dir]) // their callbacks ran: re-check their level
@@ -560,9 +608,7 @@ func (l *aioLoop) poll(timeout time.Duration) *py.Object {
 	l.handed = l.handed[:0]
 	evs := l.wait(timeout)
 	l.closeDone(false)
-	out := make([]any, 0, len(evs))
-	var pools []*[]byte
-	var helds []chan struct{}
+	out, pools, helds, closers := l.out[:0], l.pools[:0], l.helds[:0], l.closers[:0]
 	for _, c := range evs {
 		var x, y any
 		switch c.kind {
@@ -582,9 +628,9 @@ func (l *aioLoop) poll(timeout time.Duration) *py.Object {
 		case evGo:
 			x = c.val
 			if r, ok := c.val.(channelResult); ok {
-				x = r.python()
-				if o, ok := x.(*py.Object); ok {
-					defer o.Close()
+				var o *py.Object
+				if x, y, o = r.python(); o != nil {
+					closers = append(closers, o)
 				}
 			}
 		case evResolved:
@@ -592,15 +638,26 @@ func (l *aioLoop) poll(timeout time.Duration) *py.Object {
 		default:
 			x = c.n
 		}
-		out = append(out, py.Tuple{c.token, c.kind, x, y})
+		out = append(out, c.token, c.kind, x, y)
 	}
-	res, err := py.From(out)
+	res, err := l.res.Build(out)
+	for _, o := range closers { // the list holds their references now, or nothing does
+		o.Close()
+	}
 	for _, p := range pools {
 		readBufs.Put(p)
 	}
 	for _, h := range helds { // copied out: those readers may read again
 		<-h
 	}
+	clear(out) // keep nothing alive until the next poll
+	clear(pools)
+	clear(helds)
+	clear(closers)
+	if cap(out) > keepPoll {
+		out, pools, helds, closers = nil, nil, nil, nil
+	}
+	l.out, l.pools, l.helds, l.closers = out, pools, helds, closers
 	if err != nil {
 		// Nothing this poll took reaches its callback. Release what the completions hold,
 		// as discard does, except what the loop above released already: the read buffers
@@ -624,6 +681,7 @@ func (l *aioLoop) poll(timeout time.Duration) *py.Object {
 		}
 		panic(err)
 	}
+	l.recycle(evs)
 	return res
 }
 

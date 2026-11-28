@@ -6243,3 +6243,142 @@ instead of turning the analyzer off, each conversion goes through one helper.
   - the 1-2% upload cost;
   - aio's 4 allocs per loop iteration;
   - the `.pyc` loader doesn't read `opt-N` pycs or `sys.pycache_prefix`.
+
+## 2026-11-28 — tackle-todos round 9: aio's poll allocates nothing per iteration; py's escaping C out-parameters and setValue's re-box are gone
+
+- **Setup:**
+  - The user picked two units:
+    - P: aio's per-iteration poll allocations, the TODO item from the SSE fixes;
+    - A: the py allocations from wsgi's audit (round 2, 2026-11-26).
+  - Two agents ran in parallel:
+    - P in `aio/`, plus a new `py/list_result.go`;
+    - A in `py/convert.go`, `py/capi.go`, `py/thread.go` and `wsgi/`.
+  - Both tested against the gil (CPython 3.13) image and did not regenerate it.
+  - Benchmarks were pinned with `taskset`: P on cores 17-19, A on 8-9.
+  - Base: e67858d.
+  - Scratch:
+    - `.agents-workspace/tmp/aiopoll/`: `base/`, `ctl-c1..c6`, `bench.sh`, `bench.txt`;
+    - `.agents-workspace/tmp/pyalloc/`: `base/`, `ctl-*`, `bench1.txt`.
+- **P: aio's poll.**
+  - **Audit:** HEAD, `-memprofilerate 1`, `BenchmarkStreamEvents` paced and a new `BenchmarkPollIteration`.
+    - An empty poll made 4 allocations, about 104 B:
+      - the `out` slice boxed into `any` for `py.From` (24 B);
+      - `py.own`'s `&Object{}` (48 B);
+      - two from `runtime.AddCleanup` (16 B each).
+      - The return to Python is free: `returnValue` steals the reference.
+    - Each completion added:
+      - its `py.Tuple` (the `[4]any` backing, 64 B), the tuple's box (24 B) and the token's box (8 B for tokens of 256 or more);
+      - `batch.take` set `items = nil`, so the posters grew a new `[]completion` after every poll;
+      - a waiting poll made a `time.NewTimer` each time;
+      - a pending channel result ran a second `py.From` of a `(status, value)` tuple.
+  - **Change:**
+    - `py.ListResult` (new `py/list_result.go`):
+      - `Build(items []any)` builds a list into an `Object` it keeps, with no cleanup;
+      - the Func's return steals it (`steal` zeroes `p`), and a list neither returned nor closed is released by the next Build.
+    - poll's list is flat: token, kind, a, b per completion.
+      - `goaio.py`'s `_process_events` reads it with `zip(it, it, it, it)`.
+      - The stub's `_Event` is gone.
+      - Cosmetic: asyncio's debug-mode slow-poll log now counts 4 per completion.
+    - Reuse:
+      - `pollState` reuses the item, pool, credit and closer slices, cleared after each poll and dropped above 1024 items;
+      - the batch hands the last poll's array back to the posters (`swap`, `recycle`; cleared, up to 256 items);
+      - one timer is reused with `Reset` and `Stop` (Go 1.23+ semantics).
+    - `channelResult.python()` returns `(status, value, o)`. poll closes `o` after the build; the Python handler builds the `(status, result)` tuple itself.
+    - The failure path is unchanged: OnPollFailed, aborts, drops, then panic.
+  - **Numbers:** linux/arm64, 3.13, cores 17-19, 3 interleaved rounds. Base is HEAD; new carries this change only.
+
+    | benchmark | base | new |
+    |---|---|---|
+    | PollIteration empty | 4 allocs, 104 B, 368-415 ns | 0, 0 B, 165-186 ns |
+    | PollIteration empty, waits 1 µs | 8 allocs, 356 B | 1 alloc, 4 B (0 with A's `Release`) |
+    | PollIteration 1 event | 9 allocs, 344 B, 776-997 ns | 1, 8 B, 266-273 ns |
+    | PollIteration 8 events | 33 allocs, 2873 B, 3.87-3.96 µs | 8, 64 B, 830-856 ns |
+    | StreamEvents paced inline | 4 allocs, 124-142 B, 2337-2525 ns | 0, 0-23 B, 2144-2190 ns |
+    | StreamEvents paced loop thread | 4 allocs, 131-163 B, 2188-2314 ns | 0, 10-25 B, 1908-2070 ns |
+    | ChannelBridge GoToPython Cap0 W1 Int64 | 12 allocs, 454 B, 5.8-6.1 µs | 7, 256 B, 5.4-5.6 µs |
+    | ChannelBridge GoToPython Cap0 W32 Bytes4096 | 15 allocs, 870 B, 3.4-3.6 µs | 11, 445 B, 2.5-3.1 µs |
+
+  - **Tests:**
+    - `aio/poll_alloc_internal_test.go` `TestPollAllocs`: empty, empty waiting, 1 and 8 events; at most 1 allocation per posted value (the token's box), and a bound on bytes.
+    - `aio/poll_channel_test.go` `TestChannelPendingResultReleased`: 100 pending receives of one object, and its refcount must not grow.
+    - I tightened `asgi/alloc_test.go`'s paced `maxEventAllocs` from 4.1 to 0.1.
+  - **Controls** (scratch copies, all failed at run time):
+
+    | # | break | failure |
+    |---|---|---|
+    | c1 | `py.From` instead of `l.res.Build` | empty 3.00 allocs, want 0; 1 event 5.00 |
+    | c2 | no `recycle` | 1 event 2.00, 136 B; 8 events 12.00 |
+    | c3 | a new timer per wait | waiting 3.00, want 0 |
+    | c4 | a new item array per poll | 1 event 2.00; 8 events 9.00 |
+    | c5 | channel-result objects not closed | "100 references to the value leaked in 100 receives" |
+    | c6 | `complete` swaps status and value | existing channel tests fail (TypeError, AssertionError) |
+    | mine | asgi's new 0.1 bound run in c1's copy | "an event allocates 4.004 times, want at most 0.1", both loop modes |
+
+- **A: py allocations.**
+  - **Audit:** each new test was run on the unchanged tree first, and all four allocations were real:
+    - `setValue` boxed a type-switched `string` or `[]byte` over 256 B again: 1 allocation (16 B) per value;
+    - `Release`'s `var slot int32` escaped through the `uintptrescapes` `call1`: 1 allocation (4 B) per call;
+    - `Int64`'s and `Go`'s `overflow` escaped the same way: 1 each;
+    - wsgi's `serve.Call` boxed the packed environ `[]byte` and the handle `h`: 2 per request.
+  - **Change:**
+    - `py/capi.go` `intCells`: a `sync.Pool` of `*int32` heap cells.
+      - It is used by `Release` (`py/thread.go`) and the new `longAsInt64` (`py/convert.go`), which serves `Go` and `Int64`.
+      - The cells are Go heap memory, which doesn't move, and they stay referenced across the call. There is no `cptr`, so unsafeptr stays clean, and no glue or ABI change.
+    - `setValue` switches on `x` and passes the original `x` to `setObject`.
+    - wsgi lends the packed environ through `&q.mem.packed`, a pointer-receiver `lease.Bytes` in the request's memory.
+    - The overflow behaviour is unchanged: "py: int does not fit in int64", and `Go` still returns a `*big.Int`.
+  - **Numbers:** cores 8-9, 4 interleaved runs, `-benchtime 2s`, medians:
+
+    | benchmark | base | new |
+    |---|---|---|
+    | `Release` | 206.4 ns, 1 alloc | 202.6 ns, 0 |
+    | `Int64C` | 44.3 ns, 1 alloc | 42.5 ns, 0 |
+    | `SetValueLarge` (1 KiB) | 180.5 ns, 1 alloc | 158.6 ns, 0 |
+
+    wsgi allocations per request: `/hello` 4 → 3, `/list?n=4` 9 → 7, `/stream?n=2` 7 → 3.
+  - **Tests:**
+    - `py/noescape_internal_test.go`: `TestSetValueLargeNoRebox`, `TestLargeValuesRoundTrip` (0 to 1 MiB, around 256, through a tuple, a dict and a call), `TestReleaseNoAlloc`, `TestReleaseDetaches`, `TestInt64CPathNoAlloc`, `TestInt64Overflow`, and benchmarks.
+    - `wsgi/alloc_test.go`: tightened budgets, and `TestEnvironLent`.
+  - **Controls** (all failed at run time):
+
+    | control | break | failure |
+    |---|---|---|
+    | setvalue | `setObject(pv, v)` restored | "1 allocations, want 0" |
+    | release | the local slot restored | "Release: 1 allocations per call"; wsgi `/stream` 5 > 3 |
+    | int64 | the local overflow restored | "Int64: 1 allocations"; "Go of an int: 2, want 1" |
+    | packed | packed passed as `[]byte` | wsgi `/hello` 4 > 3 |
+    | int64-behav | overflow ignored | "Int64(2**63) = -1, <nil>; want the error" |
+    | packed-stale | lease set once, release a no-op | "X-Long of 8192 bytes came back as 0 bytes" |
+    | setvalue-behav | a large str passed as `[]byte` | "a 257-byte str came back as []uint8" |
+    | release-order | the cell read before the C call | "1 slots held inside Release, want 0" |
+
+  - With the setValue fix undone, wsgi's budgets still pass, because the environ now takes the lease path. `TestSetValueLargeNoRebox` alone pins that fix.
+  - **Left (TODO):**
+    - wsgi's boxed `h` needs a py call-surface change, which is the user's decision;
+    - the same escape in `GoString`'s C fallback, `Bytes` and `py/errors.go:108`.
+  - `PYTHAGO_TEST_CHECK_BORROWS=1 go test ./py` fails `TestDispatchAllocs` identically on the base copy. That predates this round, and `ci/` doesn't use the mode.
+- **Interaction:** `TestPollAllocs`' waiting case needs A's `Release` fix, so the two land together.
+- **HTTP A/B, the working tree against e67858d:**
+  - **Setup:**
+    - Script: `.agents-workspace/tmp/bench-ab/ab-r9.sh`.
+    - Binaries: `asgiserve-r9base`, built from a `git archive` of HEAD, and `asgiserve-r9`, the working tree. Both go1.26.11, CPython 3.13 image.
+    - Environment: `BENCH_SERVER_CPU=6 BENCH_LOAD_CPUS=5,7,15,16`, 6 rounds of 5 s each after a 2 s warm-up, builds alternated per round.
+    - No run was excluded.
+  - **Results, new/base req/s median (min-max):**
+
+    | mode | hello c64 | 16 KiB c64 | 256 KiB c16 |
+    |---|---|---|---|
+    | inline | 0.974 (0.928-1.022) | 0.985 (0.940-1.030) | 1.017 |
+    | inline fused | 1.009 | 1.001 | 1.023 |
+    | loopthread | 1.023 (0.972-1.063) | 1.018 (0.999-1.078) | 1.023 |
+    | loopthread fused | 1.025 (1.013-1.104) | 1.014 | 1.028 (1.017-1.071) |
+
+  - **Inline rerun:** a 10-round rerun of the two low inline cells (`ab-r9-inline.sh`, `ab-r9-inline.jsonl`) gave:
+    - hello 0.996 (0.912-1.081), 5 of 10 pairs below 1;
+    - 16 KiB 0.999 (0.967-1.045).
+  - **Reading:** inline is at parity, and the first run's low cells were noise. The loop thread gains 1.4-2.8%, which is aio's poll, the one on its hot path.
+- **Gate, on the final tree:**
+  - `ci/unit.sh ft` and `ci/unit.sh gil` passed: arm64 native, amd64 under qemu. This is the first ft run of both changes; the agents had the gil image only.
+  - `ci/windows-wine.sh ft` and `ci/windows-wine.sh gil` passed.
+  - `ci/typecheck.sh` passed.
+  - Logs: `.agents-workspace/tmp/r9-{unit,wine}-{ft,gil}.log`, `r9-typecheck.log`.

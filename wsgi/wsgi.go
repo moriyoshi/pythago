@@ -158,7 +158,17 @@ type requestMem struct {
 	// writeOut is the request's writeOut, bound once: a closure per detached write would
 	// be an allocation per chunk of a streamed body.
 	writeOut func()
+	// packed is serve's packed environ argument: as a pointer, it boxes for free, where
+	// the []byte would be boxed on every request.
+	packed packedEnviron
 }
+
+// packedEnviron lends the packed environ, which lives in the request's memory until the
+// request ends, to serve's call: py copies it into a bytes object (lease.Bytes).
+type packedEnviron struct{ b []byte }
+
+func (p *packedEnviron) LeasedBytes() []byte { return p.b }
+func (p *packedEnviron) ReleaseLease()       { p.b = nil }
 
 func newRequestMem() *requestMem {
 	m := new(requestMem)
@@ -516,7 +526,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if s.serve != nil {
 		err = py.Do(func() error {
 			s.closeWritten()
-			res, err := s.serve.Call(s.app, s.base, h, packed, body)
+			q.mem.packed.b = packed
+			res, err := s.serve.Call(s.app, s.base, h, &q.mem.packed, body)
 			if err != nil {
 				return err
 			}

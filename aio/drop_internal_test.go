@@ -70,6 +70,7 @@ func pollOnce(l *aioLoop) (n int, err error) {
 		res := l.poll(0)
 		defer res.Close()
 		n, err = res.Len()
+		n /= 4 // flat: token, kind, a, b
 		return err
 	})
 	return n, perr

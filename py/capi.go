@@ -2,6 +2,7 @@ package py
 
 import (
 	"fmt"
+	"sync"
 	"sync/atomic"
 	"unsafe"
 
@@ -214,6 +215,18 @@ func goString(p *byte) string {
 	}
 	return string(unsafe.Slice(p, n))
 }
+
+// intCells are the cells a C call writes an int out-parameter to (Release's admission
+// slot, PyLong_AsLongLongAndOverflow's overflow). A local passed as
+// uintptr(unsafe.Pointer(&x)) moves to the heap on every call (call* are
+// uintptrescapes, so that C never writes to a goroutine stack a Go callback may move);
+// a pooled cell is heap memory already, which the collector does not move. Take one
+// with getIntCell and give it back with putIntCell once its value is read.
+var intCells = sync.Pool{New: func() any { return new(int32) }}
+
+func getIntCell() *int32 { return intCells.Get().(*int32) }
+
+func putIntCell(c *int32) { intCells.Put(c) }
 
 func incRef(p uintptr) { call1(cIncRef, p) }
 func decRef(p uintptr) { call1(cDecRef, p) }

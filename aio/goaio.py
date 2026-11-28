@@ -41,7 +41,7 @@ if TYPE_CHECKING:
 
     from _typeshed import FileDescriptorLike
 
-    from _goaio import _Event, _Failure, _TLSSpec
+    from _goaio import _Failure, _TLSSpec
 
     _T = TypeVar("_T")
     _Ts = TypeVarTuple("_Ts")
@@ -117,11 +117,11 @@ def _channel_start(handle: int, send: bool, value: Any) -> tuple[GoEventLoop, in
     try:
         fut = loop.create_future()
 
-        def complete(kind: int, result: Any, unused: Any) -> None:
+        def complete(kind: int, status: int, result: Any) -> None:
             loop._channel_ops.pop(token, None)
             loop._handlers.pop(token, None)
             if not fut.done():
-                fut.set_result(result)
+                fut.set_result((status, result))
 
         loop._handlers[token] = complete
         loop._channel_ops[token] = operation
@@ -147,7 +147,8 @@ class _GoProactor:
     def __init__(self, loop_id: int) -> None:
         self._id = loop_id
 
-    def select(self, timeout: float | None = None) -> list[_Event]:
+    def select(self, timeout: float | None = None) -> list[Any]:
+        # Flat: token, kind, a, b for each completion (_process_events).
         return _goaio.poll(self._id, timeout)
 
     def close(self) -> None:
@@ -236,8 +237,11 @@ class GoEventLoop(base_events.BaseEventLoop):
     def _write_to_self(self) -> None:
         _goaio.wakeup(self._id)
 
-    def _process_events(self, event_list: list[_Event]) -> None:
-        for token, kind, a, b in event_list:
+    def _process_events(self, event_list: list[Any]) -> None:
+        # poll's list is flat, 4 items per completion: zip over one iterator takes them
+        # 4 at a time.
+        it = iter(event_list)
+        for token, kind, a, b in zip(it, it, it, it):
             handler = self._handlers.get(token)
             if handler is not None:
                 handler(kind, a, b)

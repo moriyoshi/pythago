@@ -276,9 +276,11 @@ func callValues(callable uintptr, args []any, kwargs uintptr) (uintptr, error) {
 	return r, nil
 }
 
-// setValue describes v for pythago_py_build.
-func setValue(pv *pyValue, v any, arena *[]byte) error {
-	switch v := v.(type) {
+// setValue describes v for pythago_py_build. A value converted on its own is passed to
+// setObject as the interface it came in: the type-switched string or []byte would be
+// boxed again (2026-11-28).
+func setValue(pv *pyValue, x any, arena *[]byte) error {
+	switch v := x.(type) {
 	case nil:
 		*pv = pyValue{tag: pvNone}
 	case bool:
@@ -314,13 +316,13 @@ func setValue(pv *pyValue, v any, arena *[]byte) error {
 		*pv = pyValue{tag: pvFloat, a: math.Float64bits(float64(v))}
 	case string:
 		if len(v) > maxInline {
-			return setObject(pv, v)
+			return setObject(pv, x)
 		}
 		*pv = pyValue{tag: pvStr, a: uint64(len(*arena)), b: uint64(len(v))}
 		*arena = append(*arena, v...)
 	case []byte:
 		if len(v) > maxInline {
-			return setObject(pv, v)
+			return setObject(pv, x)
 		}
 		*pv = pyValue{tag: pvBytes, a: uint64(len(*arena)), b: uint64(len(v))}
 		*arena = append(*arena, v...)
@@ -329,18 +331,18 @@ func setValue(pv *pyValue, v any, arena *[]byte) error {
 		// copy made; a larger one is converted on its own (fromRaw), which ends it.
 		b := v.LeasedBytes()
 		if len(b) > maxInline {
-			return setObject(pv, v)
+			return setObject(pv, x)
 		}
 		*pv = pyValue{tag: pvBytes, a: uint64(len(*arena)), b: uint64(len(b))}
 		*arena = append(*arena, b...)
 		v.ReleaseLease()
 	case *Object:
 		if v == nil || v.p == 0 {
-			return setObject(pv, v)
+			return setObject(pv, x)
 		}
 		*pv = pyValue{tag: pvBorrowed, a: uint64(v.p)}
 	default:
-		return setObject(pv, v)
+		return setObject(pv, x)
 	}
 	return nil
 }
@@ -391,9 +393,8 @@ func (o *Object) Go() (any, error) {
 	case kindBool:
 		return o.p == cTrue, nil
 	case kindInt:
-		var overflow int32
-		n := int64(call2(cLongAsLongLongAndOverflow, o.p, uintptr(unsafe.Pointer(&overflow))))
-		if overflow == 0 {
+		n, overflow := longAsInt64(o.p)
+		if !overflow {
 			if n == -1 && call0(cErrOccurred) != 0 {
 				return nil, fetchError()
 			}
@@ -477,15 +478,25 @@ func (o *Object) Int64() (int64, error) {
 			return 0, nil
 		}
 	}
-	var overflow int32
-	n := int64(call2(cLongAsLongLongAndOverflow, o.p, uintptr(unsafe.Pointer(&overflow))))
-	if overflow != 0 {
+	n, overflow := longAsInt64(o.p)
+	if overflow {
 		return 0, errors.New("py: int does not fit in int64")
 	}
 	if n == -1 && call0(cErrOccurred) != 0 {
 		return 0, fetchError()
 	}
 	return n, nil
+}
+
+// longAsInt64 is PyLong_AsLongLongAndOverflow(p): overflow reports an int that does not
+// fit (n is then -1, with no exception set); otherwise n == -1 may be an error, which
+// the caller checks.
+func longAsInt64(p uintptr) (n int64, overflow bool) {
+	cell := getIntCell() // a local would escape on every call
+	n = int64(call2(cLongAsLongLongAndOverflow, p, uintptr(unsafe.Pointer(cell))))
+	overflow = *cell != 0
+	putIntCell(cell)
+	return n, overflow
 }
 
 // Float64 returns float(o) for a float or int.

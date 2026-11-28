@@ -67,8 +67,10 @@ func enter(fn func() error, slot uintptr) error {
 // read, is not queued behind new ones. While both wait, goroutines entering Do still get
 // at least one of every five slots that come free.
 func Release(fn func()) {
-	var slot int32
-	ts := call1(cPyRelease, uintptr(unsafe.Pointer(&slot)))
+	cell := getIntCell() // a local would escape on every call
+	ts := call1(cPyRelease, uintptr(unsafe.Pointer(cell)))
+	slot := *cell
+	putIntCell(cell)
 	if slot != 0 {
 		putSlot()
 	}

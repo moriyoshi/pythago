@@ -283,9 +283,12 @@ Added by good-sleep on 2026-11-17 (journal Work summary, 2026-11-14 to 11-17):
     uploads, about 1.00 on hello. Keeping the queue arrays across recycling did not
     change it. Not identified; bisect round 8 and G1-G4 with an in-process upload
     benchmark.
-  - [ ] **aio's per-iteration poll allocates 4 objects (2026-11-28):** the `py.From`
-    result, a cleanup and a list per loop iteration, which is all a paced SSE event
-    still allocates after G4 (`BenchmarkStreamEvents`, about 110 B).
+  - [x] **aio's per-iteration poll allocates 4 objects (2026-11-28):** done 2026-11-28
+    (round 9). poll builds a flat list (token, kind, a, b per completion) into a reused
+    `py.ListResult` (no `*py.Object` and cleanup per poll), reuses its slices, the
+    batch's array and its timer: an empty poll 4 → 0 allocations, 8 events 33 → 8, a
+    paced SSE event 4 → 0. Left: the token's box (8 B per completion with a token of 256
+    or more), and `sel_poll` (GoSelector) still allocates its list and a tuple per event.
   - [x] **`Config.Files` imports trust a `.pyc` by its magic number alone (2026-11-28):**
     `get_code` validates the header as `SourceLoader.get_code` does (timestamp with
     the source's mtime and size from an Init-time table, hash per
@@ -431,13 +434,19 @@ Added by good-sleep on 2026-11-17 (journal Work summary, 2026-11-14 to 11-17):
 - [ ] **Embedded wheels extracted to a cache directory** as an extension site source; deferred in PLAN M3 until there is demand. — *source: "Spike conclusions" / Decided*
 - [ ] **`py` thread start+join gap:** about 25–45 µs over stock on 3.13, noisy on 3.14t with blocked threads; explicitly not chased further. Low priority. — *source: "`py` thread start/join handshake moved to C, plus spare threads"*
 - [ ] **Only if VTs are revived**, in addition to the list above: SimpleQueue's single oldest-first wake to a pinned getter; finalizers in pool-mode `tstate_free` running carrier-blocking; "fast" pinned versus "safe" forwarded Go callbacks. — *source: "PyMutex handoff audit", "deferred-VT lock residual"*
-- [ ] **py allocations wsgi's audit found (2026-11-26):**
-  - `convert.go` `setValue` passes the type-switched `string`/`[]byte` over `maxInline` (256 B) to
-    `setObject`, which boxes it again: 1 allocation per environ over 256 B, most real requests
-    (keep the original interface value);
-  - `thread.go` `Release`'s `var slot int32` escapes through the `uintptrescapes` `call1`, 1 per
-    detached write, read or sendfile;
-  - `Object.Int64`'s `overflow` escapes the same way on its C path;
-  - the two boxes left in wsgi's `serve.Call` (packed `[]byte`, `h`) need a call API without
-    `...any`.
-  — *source: journal 2026-11-26, tackle-todos round 2*
+- [ ] **`PYTHAGO_TEST_CHECK_BORROWS=1 go test ./py` fails `TestDispatchAllocs` (2026-11-28):**
+  found in round 9, identical on e67858d; `ci/` doesn't run that mode. Either the
+  borrow checker's own allocations need excluding from the count, or the test skips
+  under it.
+- [x] **py allocations wsgi's audit found (2026-11-26):** done 2026-11-28 (round 9):
+  `setValue` passes the original interface to `setObject` (no re-box over 256 B);
+  `Release` and `Object.Int64`/`Go` write their C out-parameter to a pooled heap cell
+  (`py/capi.go` `intCells`); wsgi lends the packed environ through a `lease.Bytes` in the
+  request's memory. wsgi `/hello` 4 → 3 allocations, `/list?n=4` 9 → 7, `/stream?n=2`
+  7 → 3. Left:
+  - the handle `h` in wsgi's `serve.Call` is still boxed (1 per request): it needs an
+    internal leased-int interface `setValue` recognises, or a call API without `...any`
+    (user decision: either changes py's call surface);
+  - the same escape in `GoString`'s C fallback, both `Bytes` paths and `py/errors.go:108`
+    (1-2 allocations each, besides their copies); a two-word cell would cover them.
+  — *source: journal 2026-11-26, tackle-todos round 2; journal 2026-11-28, round 9*

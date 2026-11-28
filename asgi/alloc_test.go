@@ -239,10 +239,10 @@ func streamEvents(t testing.TB, s *asgi.Server, n int, burst bool, w *flushWrite
 
 // maxEventAllocs is what one small more_body event of a stream allocates in Go, by
 // burst, as measured. In a burst, nothing: the chunk is copied into the request's chunk
-// ring (it was 1, the chunk's copy). Paced, the 4 are the loop iteration's that
-// each suspension costs, not the event's: aio's poll converts its result (py.From: the
-// object, its cleanup, and the list) whether or not it holds events.
-var maxEventAllocs = map[bool]float64{false: 4.1, true: 0.1}
+// ring (it was 1, the chunk's copy). Paced, nothing either: each suspension's loop
+// iteration cost 4 (aio's poll converted its result with py.From: the object, its
+// cleanup, and the list) until poll built it into a py.ListResult (2026-11-28).
+var maxEventAllocs = map[bool]float64{false: 0.1, true: 0.1}
 
 // maxEventBytes bounds the bytes allocated per event in a burst (of 100000 events: the
 // queue's two arrays and the chunk ring grow once per response, to about 1.3 MB),

@@ -1,8 +1,11 @@
 package wsgi_test
 
 import (
+	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -21,12 +24,12 @@ func (w *discardWriter) Write(b []byte) (int, error) { w.n += len(b); return len
 func (w *discardWriter) Flush()                      {}
 
 // requestAllocs are the Go allocations of one request of a testapp route (ServeHTTP to
-// the response, the application's Python aside), as measured on 2026-11-26 (3.14t,
-// runtime.MemStats.Mallocs over 3000 requests and memprofile; the counts follow from Go
-// code that 3.13 runs the same way). Every request has 4:
+// the response, the application's Python aside), as measured on 2026-11-28 (3.13,
+// testing.AllocsPerRun; the counts follow from Go code that 3.14t runs the same way).
+// Every request has 3:
 //   - 1 array of the response's header values (start);
-//   - the boxing of the packed environ and of the handle for serve's call (a handle is a
-//     scope ID: IDs below 256 box for free, which the warm-up gets past);
+//   - the boxing of the handle for serve's call (a handle is a scope ID: IDs below 256
+//     box for free, which the warm-up gets past);
 //   - 1 string copy of the packed headers, which the header values share.
 //
 // Before 2026-11-26, /hello made 13 in steady state (12 when the test ran first: its low
@@ -35,22 +38,24 @@ func (w *discardWriter) Flush()                      {}
 // of the empty request body, a value slice per header and write's err, moved to the heap
 // by the detached write's closure. /list?n=4 made 25 (held []segment grew 1-2-4 and the
 // written array was made again after each request), /stream?n=2 18 (a closure and its
-// err per detached write).
+// err per detached write). Until 2026-11-28 every request also boxed the packed environ
+// (now lent through request memory, packedEnviron), py's setValue boxed it a second time
+// when it passed 256 bytes, and each detached write cost py.Release's escaping slot.
 var requestAllocs = []struct {
 	path  string
 	body  int // response bytes
 	max   float64
 	notes string
 }{
-	{"/hello", 13, 4, "the 4 above"},
-	// The query string makes the environ longer than py's inline 256 bytes: py's
-	// setValue boxes it again (1). One held reference (py.own, 3) and the Content-Length
-	// string (1). The held segments come from the request's memory, and the written
-	// array is reused.
-	{"/list?n=4", 4 << 16, 9, "4, environ, Content-Length, one held reference"},
-	// Each detached write costs py.Release's escaping slot (1); the write itself is
-	// bound once per request memory.
-	{"/stream?n=2", 2 << 16, 7, "4, environ, 2 detached writes"},
+	{"/hello", 13, 3, "the 3 above"},
+	// The query string makes the environ longer than py's inline 256 bytes, which py
+	// converts on its own, without another allocation. One held reference (py.own, 3)
+	// and the Content-Length string (1). The held segments come from the request's
+	// memory, and the written array is reused.
+	{"/list?n=4", 4 << 16, 7, "3, Content-Length, one held reference"},
+	// The detached writes allocate nothing: py.Release's slot is a pooled cell, and the
+	// write itself is bound once per request memory.
+	{"/stream?n=2", 2 << 16, 3, "the 3 above; 2 detached writes"},
 }
 
 // TestRequestAllocs pins the Go allocations of one request.
@@ -99,5 +104,42 @@ func TestHeaderValuesShared(t *testing.T) {
 	if w.status != 200 || w.n != 5 || !slices.Equal(h["Set-Cookie"], []string{"a=1", "b=2"}) ||
 		!slices.Equal(h["X-B"], []string{"1", "2"}) || !slices.Equal(h["Content-Length"], []string{"5"}) {
 		t.Errorf("status %d, %d body bytes, headers %v; want 200, 5, Set-Cookie [a=1 b=2], X-B [1 2] and Content-Length [5]", w.status, w.n, h)
+	}
+}
+
+// TestEnvironLent: the packed environ, lent to serve's call from the request's memory
+// (packedEnviron), reaches the application intact on both sides of py's inline 256
+// bytes, request after request on the same memory, a long environ followed by a short
+// one (the short one must not see the long one's tail).
+func TestEnvironLent(t *testing.T) {
+	for i, n := range []int{0, 8 << 10, 1, 200, 64 << 10, 3, 300, 0} {
+		long := strings.Repeat(string(rune('a'+i)), n)
+		r, _ := http.NewRequest("GET", "http://127.0.0.1:8000/env", nil)
+		r.RemoteAddr = "127.0.0.1:40000"
+		r.Host = "127.0.0.1:8000"
+		r.Body = http.NoBody
+		if n > 0 {
+			r.Header.Set("X-Long", long)
+		}
+		w := httptest.NewRecorder()
+		srv.ServeHTTP(w, r)
+		if w.Code != 200 {
+			t.Fatalf("X-Long of %d bytes: status %d: %s", n, w.Code, w.Body)
+		}
+		var env map[string]any
+		if err := json.Unmarshal(w.Body.Bytes(), &env); err != nil {
+			t.Fatalf("X-Long of %d bytes: %v: %s", n, err, w.Body)
+		}
+		got, ok := env["HTTP_X_LONG"]
+		switch {
+		case n == 0 && ok:
+			t.Errorf("no X-Long sent, but HTTP_X_LONG = %.40q", got)
+		case n > 0 && got != long:
+			s, _ := got.(string)
+			t.Errorf("X-Long of %d bytes came back as %d bytes: %.40q", n, len(s), got)
+		}
+		if env["PATH_INFO"] != "/env" || env["HTTP_HOST"] != "127.0.0.1:8000" || env["REQUEST_METHOD"] != "GET" {
+			t.Errorf("X-Long of %d bytes: PATH_INFO %v, HTTP_HOST %v, REQUEST_METHOD %v", n, env["PATH_INFO"], env["HTTP_HOST"], env["REQUEST_METHOD"])
+		}
 	}
 }

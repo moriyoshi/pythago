@@ -248,36 +248,29 @@ type channelResult struct {
 	status int
 }
 
-// Common values go straight into the outer result tuple, without allocating an
-// intermediate owned Object. Complex/custom values retain per-message errors.
-func (r channelResult) python() any {
+// python is the result as poll's a and b: its status and its value, converted. Common
+// values go straight into poll's list, without an intermediate owned Object. Complex and
+// custom values are converted here, so that a value that cannot be converted fails only
+// its operation (channelError), not the poll; o is then that conversion's object (and a
+// lease's, TakeObject's), which the caller closes once poll's list holds it.
+func (r channelResult) python() (status, value any, o *py.Object) {
 	if b, ok := r.value.(channelLease); ok {
 		o, err := b.TakeObject()
 		if err != nil {
-			return py.Tuple{channelError, err.Error()}
+			return channelError, err.Error(), nil
 		}
-		defer o.Close()
-		out, err := py.From(py.Tuple{r.status, o})
-		if err != nil {
-			return py.Tuple{channelError, err.Error()}
-		}
-		return out
+		return r.status, o, o
 	}
 	switch r.value.(type) {
 	case nil, bool, string, []byte, int, int8, int16, int32, int64,
 		uint, uint8, uint16, uint32, uint64, uintptr, float32, float64:
-		return py.Tuple{r.status, r.value}
+		return r.status, r.value, nil
 	}
 	o, err := py.From(r.value)
 	if err != nil {
-		return py.Tuple{channelError, err.Error()}
+		return channelError, err.Error(), nil
 	}
-	defer o.Close()
-	out, err := py.From(py.Tuple{r.status, o})
-	if err != nil {
-		return py.Tuple{channelError, err.Error()}
-	}
-	return out
+	return r.status, o, o
 }
 
 func discardChannelValue(value any) {
@@ -340,8 +333,17 @@ func startChannel(ch channelAdapter, loopID, tokenObject *py.Object, send bool, 
 		discardChannelValue(decoded)
 		return nil, err
 	}
-	if work == nil {
-		return result.python(), nil
+	if work == nil { // (status, value)
+		status, v, o := result.python()
+		if o == nil {
+			return py.Tuple{status, v}, nil
+		}
+		defer o.Close()
+		out, err := py.From(py.Tuple{status, o})
+		if err != nil {
+			return py.Tuple{channelError, err.Error()}, nil
+		}
+		return out, nil
 	}
 	// Ready operations do not need to parse loop/token integers or look up a loop.
 	// Keep ownership of an unsent lease until the pending worker is launched.
