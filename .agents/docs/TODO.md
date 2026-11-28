@@ -294,13 +294,18 @@ Added by good-sleep on 2026-11-17 (journal Work summary, 2026-11-14 to 11-17):
     the source's mtime and size from an Init-time table, hash per
     `--check-hash-based-pycs`) and falls back to the source; a no-mtime fs checks the size
     only (journal "SSE fixes"). Left: `opt-N` pycs and `sys.pycache_prefix` aren't read.
-  - [ ] **A forced stop for Windows workers (2026-11-27):** a console Ctrl+C reaches every
-    process as `os.Interrupt`, so a second one forces, but Spawn's stop pipe is one-shot
-    (EOF): a supervisor can't send a second, forcing stop request. It would take a
-    protocol on the pipe (e.g. a byte meaning "force" before the close) and a reader in
-    the worker that tells the two apart. Spawn's supervisor ignores a second signal on
-    every OS, as uvicorn's does, and SIGKILLs workers still running after
-    `workers.Options.Grace`.
+  - [x] **A forced stop for Windows workers (2026-11-27):** done 2026-11-28 (round 10).
+    `workers.Options.Force` makes Spawn force its workers (a `'f'` byte on each worker's
+    stop pipe, every OS; on Unix also a SIGINT after the SIGTERM), and `workers.Forced()`
+    is closed in the worker, also on a SIGINT after an earlier SIGINT or SIGTERM
+    (`NotifyContext` keeps listening). The stop is an `'s'` byte, EOF a polite stop;
+    the pipe doesn't count as a signal, so a console Ctrl+C reaching a Windows worker both
+    ways can't force. asgiserve's worker Closes at `Forced`; its supervisor still ignores
+    a second signal (uvicorn). wsgiserve's supervisor forwards a SIGINT after its first
+    signal as a force (gunicorn's arbiter), and its worker `hs.Close`s. Left: the Windows
+    console rule is tested only on Linux (shared code); asgiserve and wsgiserve aren't
+    vetted or tested for Windows (no Windows test image); a Spawn worker on Unix sees an
+    extra fd 4.
   - [x] **A `run_websocket` task collected while pending logs "Exception in ASGI
     application" (2026-11-27):** done 2026-11-28 (round 8). Stock uvicorn logs it too
     (GeneratorExit, then an unraisable "Event loop is closed"), but its flow can't leave
@@ -444,9 +449,11 @@ Added by good-sleep on 2026-11-17 (journal Work summary, 2026-11-14 to 11-17):
   (`py/capi.go` `intCells`); wsgi lends the packed environ through a `lease.Bytes` in the
   request's memory. wsgi `/hello` 4 → 3 allocations, `/list?n=4` 9 → 7, `/stream?n=2`
   7 → 3. Left:
-  - the handle `h` in wsgi's `serve.Call` is still boxed (1 per request): it needs an
-    internal leased-int interface `setValue` recognises, or a call API without `...any`
-    (user decision: either changes py's call surface);
+  - (done 2026-11-28, round 10, the user chose a public API) `(*Object).CallArgs` with
+    tagged `py.Arg` values (`Int`, `Float`, `Bool`, `Str`, `Bytes`, `Obj`, `Any`): wsgi's
+    `serve` call boxes nothing, `/hello` 3 → 2 allocations, POST 6 → 4. Not yet: a
+    keyword or method form, asgi's dynamic `Call(args...)` batch, and whether `From` of a
+    nil `*Object` should be None or an error instead of a panic (Obj(nil) matches it);
   - the same escape in `GoString`'s C fallback, both `Bytes` paths and `py/errors.go:108`
     (1-2 allocations each, besides their copies); a two-word cell would cover them.
   — *source: journal 2026-11-26, tackle-todos round 2; journal 2026-11-28, round 9*

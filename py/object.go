@@ -245,7 +245,8 @@ func (o *Object) Repr() (string, error) {
 	return s.GoString()
 }
 
-// Call calls o(*args); each argument is converted with [From].
+// Call calls o(*args); each argument is converted with [From]. [Object.CallArgs] does the
+// same without boxing each argument in an interface.
 func (o *Object) Call(args ...any) (*Object, error) { return o.CallKw(args, nil) }
 
 // CallKw calls o(*args, **kwargs).

@@ -7,6 +7,18 @@
 // in Python at once. With -processes n above 1, the process listens and supervises n
 // copies of itself that serve the listener (workers.Spawn); Python runs only in those.
 //
+// The first SIGINT or SIGTERM (or, in a worker, the supervisor's stop request) shuts
+// down gracefully: http.Server.Shutdown drains the requests, with no limit, then
+// wsgi.Server.Close releases the application. A SIGINT after an earlier SIGINT or
+// SIGTERM forces it, as gunicorn's quick shutdown, and so does, in a worker, a force from
+// its supervisor (workers.Forced): http.Server.Close cuts every connection, so that a
+// response still streaming ends (the application's next write raises), and the
+// shutdown goes on without waiting for the drain. A request still inside Python is not
+// interrupted (WSGI has no cancellation): wsgi.Server.Close waits for it to return. With
+// -processes, the supervisor forwards a SIGINT that follows its first signal to the
+// workers as a force, as gunicorn's arbiter does (a second SIGTERM does not), and kills
+// the workers still running 30 s after its first signal (workers.Options.Grace).
+//
 // PYRUN_ENV=dir uses a venv-like environment (Config.Environment). The native image and
 // stdlib come from the test image, .work/testimage (built with GOWORK=.work/go.work).
 package main
@@ -57,7 +69,11 @@ func main() {
 			log.Fatal(err)
 		}
 		if *processes > 1 { // supervise: Python is never started in this process
-			if err := workers.Spawn(context.Background(), l, *processes); err != nil {
+			// A SIGINT after the first signal forces the workers, as gunicorn's does.
+			ctx, stop := workers.NotifyContext(context.Background())
+			err := workers.Spawn(ctx, l, *processes, workers.Options{Force: workers.Forced()})
+			stop()
+			if err != nil {
 				log.Fatal(err)
 			}
 			return
@@ -85,11 +101,17 @@ func main() {
 	// Header and idle timeouts against slowloris clients; no read or write timeout,
 	// which would cut streaming responses (and WebSockets) short.
 	hs := &http.Server{Handler: srv, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 2 * time.Minute}
-	ctx, stop := workers.NotifyContext(context.Background()) // SIGINT, SIGTERM, or Spawn's stop pipe (Windows)
+	ctx, stop := workers.NotifyContext(context.Background()) // SIGINT, SIGTERM, or Spawn's stop pipe
 	defer stop()
 	go func() {
 		<-ctx.Done()
+		log.Print("wsgiserve: shutting down (interrupt again to force)")
 		hs.Shutdown(context.Background())
+	}()
+	go func() {
+		<-workers.Forced() // a SIGINT after an earlier signal, or the supervisor's force
+		log.Print("wsgiserve: forcing the shutdown")
+		hs.Close() // ends the Shutdown above too
 	}()
 	serve := func() error { return hs.Serve(l) }
 	if *cert != "" {

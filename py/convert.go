@@ -127,13 +127,9 @@ func fromRaw(v any) (uintptr, error) {
 	case float32:
 		return rawResult(floatFromDouble(float64(v)))
 	case string:
-		r := call2(cUnicodeFromStringAndSize, uintptr(unsafe.Pointer(unsafe.StringData(v))), uintptr(len(v)))
-		runtime.KeepAlive(v)
-		return rawResult(r)
+		return strRaw(v)
 	case []byte:
-		r := call2(cBytesFromStringAndSize, uintptr(unsafe.Pointer(unsafe.SliceData(v))), uintptr(len(v)))
-		runtime.KeepAlive(v)
-		return rawResult(r)
+		return bytesRaw(v)
 	case Tuple:
 		return build(buildTuple, len(v), func(i int) any { return v[i] })
 	case []any:
@@ -142,11 +138,9 @@ func fromRaw(v any) (uintptr, error) {
 		return fromFused(v) // built in place, no copy
 	case lease.Bytes:
 		// Copied, then released: the lender may reuse the memory from then on.
-		b := v.LeasedBytes()
-		r := call2(cBytesFromStringAndSize, uintptr(unsafe.Pointer(unsafe.SliceData(b))), uintptr(len(b)))
-		runtime.KeepAlive(b)
+		p, err := bytesRaw(v.LeasedBytes())
 		v.ReleaseLease()
-		return rawResult(r)
+		return p, err
 	case Func:
 		return funcRaw(v)
 	case func([]*Object, Kwargs) (any, error):
@@ -176,6 +170,20 @@ func fromRaw(v any) (uintptr, error) {
 		return build(buildDict, len(kv), func(i int) any { return kv[i] })
 	}
 	return 0, fmt.Errorf("py: cannot convert %T to a Python object", v)
+}
+
+// strRaw returns a new str of s's UTF-8 contents.
+func strRaw(s string) (uintptr, error) {
+	r := call2(cUnicodeFromStringAndSize, uintptr(unsafe.Pointer(unsafe.StringData(s))), uintptr(len(s)))
+	runtime.KeepAlive(s)
+	return rawResult(r)
+}
+
+// bytesRaw returns a new bytes object of b's contents.
+func bytesRaw(b []byte) (uintptr, error) {
+	r := call2(cBytesFromStringAndSize, uintptr(unsafe.Pointer(unsafe.SliceData(b))), uintptr(len(b)))
+	runtime.KeepAlive(b)
+	return rawResult(r)
 }
 
 func funcRaw(fn Func) (uintptr, error) {
@@ -276,28 +284,27 @@ func callValues(callable uintptr, args []any, kwargs uintptr) (uintptr, error) {
 	return r, nil
 }
 
-// setValue describes v for pythago_py_build. A value converted on its own is passed to
-// setObject as the interface it came in: the type-switched string or []byte would be
-// boxed again (2026-11-28).
+// setValue describes x for pythago_py_build. Each kind is described by the helpers below,
+// which Arg.set shares, with the same choices between them, so that a value converts the
+// same way as an any and as an Arg. A value converted on its own is passed on as its own
+// type, or, for the kinds converted by fromRaw, as the interface it came in: a
+// type-switched value would be boxed again (2026-11-28).
 func setValue(pv *pyValue, x any, arena *[]byte) error {
 	switch v := x.(type) {
 	case nil:
 		*pv = pyValue{tag: pvNone}
 	case bool:
-		*pv = pyValue{tag: pvFalse}
-		if v {
-			pv.tag = pvTrue
-		}
+		setBool(pv, v)
 	case int:
-		*pv = pyValue{tag: pvInt, a: uint64(v)}
+		setInt(pv, int64(v))
 	case int8:
-		*pv = pyValue{tag: pvInt, a: uint64(v)}
+		setInt(pv, int64(v))
 	case int16:
-		*pv = pyValue{tag: pvInt, a: uint64(v)}
+		setInt(pv, int64(v))
 	case int32:
-		*pv = pyValue{tag: pvInt, a: uint64(v)}
+		setInt(pv, int64(v))
 	case int64:
-		*pv = pyValue{tag: pvInt, a: uint64(v)}
+		setInt(pv, v)
 	case uint:
 		*pv = pyValue{tag: pvUint, a: uint64(v)}
 	case uint8:
@@ -311,21 +318,19 @@ func setValue(pv *pyValue, x any, arena *[]byte) error {
 	case uintptr:
 		*pv = pyValue{tag: pvUint, a: uint64(v)}
 	case float64:
-		*pv = pyValue{tag: pvFloat, a: math.Float64bits(v)}
+		setFloat(pv, v)
 	case float32:
-		*pv = pyValue{tag: pvFloat, a: math.Float64bits(float64(v))}
+		setFloat(pv, float64(v))
 	case string:
 		if len(v) > maxInline {
-			return setObject(pv, x)
+			return setStrObject(pv, v)
 		}
-		*pv = pyValue{tag: pvStr, a: uint64(len(*arena)), b: uint64(len(v))}
-		*arena = append(*arena, v...)
+		setStr(pv, v, arena)
 	case []byte:
 		if len(v) > maxInline {
-			return setObject(pv, x)
+			return setBytesObject(pv, v)
 		}
-		*pv = pyValue{tag: pvBytes, a: uint64(len(*arena)), b: uint64(len(v))}
-		*arena = append(*arena, v...)
+		setBytes(pv, v, arena)
 	case lease.Bytes:
 		// As a []byte: a small one is copied into the arena, so the lease ends here, the
 		// copy made; a larger one is converted on its own (fromRaw), which ends it.
@@ -333,23 +338,67 @@ func setValue(pv *pyValue, x any, arena *[]byte) error {
 		if len(b) > maxInline {
 			return setObject(pv, x)
 		}
-		*pv = pyValue{tag: pvBytes, a: uint64(len(*arena)), b: uint64(len(b))}
-		*arena = append(*arena, b...)
+		setBytes(pv, b, arena)
 		v.ReleaseLease()
 	case *Object:
 		if v == nil || v.p == 0 {
 			return setObject(pv, x)
 		}
-		*pv = pyValue{tag: pvBorrowed, a: uint64(v.p)}
+		setBorrowed(pv, v)
 	default:
 		return setObject(pv, x)
 	}
 	return nil
 }
 
+func setBool(pv *pyValue, b bool) {
+	*pv = pyValue{tag: pvFalse}
+	if b {
+		pv.tag = pvTrue
+	}
+}
+
+func setInt(pv *pyValue, n int64) { *pv = pyValue{tag: pvInt, a: uint64(n)} }
+
+func setFloat(pv *pyValue, f float64) { *pv = pyValue{tag: pvFloat, a: math.Float64bits(f)} }
+
+// setStr copies s, of at most maxInline bytes, into the arena. Past maxInline, s is
+// converted on its own (setStrObject). The caller makes that choice, so that the copy
+// inlines into setValue and Arg.set (2026-11-28: as calls, these helpers cost a
+// five-argument Call about 3%, 202 against 196 ns, in 4 interleaved rounds).
+func setStr(pv *pyValue, s string, arena *[]byte) {
+	*pv = pyValue{tag: pvStr, a: uint64(len(*arena)), b: uint64(len(s))}
+	*arena = append(*arena, s...)
+}
+
+func setStrObject(pv *pyValue, s string) error {
+	p, err := strRaw(s)
+	return setNew(pv, p, err)
+}
+
+// setBytes is setStr for bytes, past maxInline setBytesObject.
+func setBytes(pv *pyValue, b []byte, arena *[]byte) {
+	*pv = pyValue{tag: pvBytes, a: uint64(len(*arena)), b: uint64(len(b))}
+	*arena = append(*arena, b...)
+}
+
+func setBytesObject(pv *pyValue, b []byte) error {
+	p, err := bytesRaw(b)
+	return setNew(pv, p, err)
+}
+
+// setBorrowed passes o, neither nil nor closed, as a borrowed reference. A nil or closed
+// one goes to setObject, as any other value From converts.
+func setBorrowed(pv *pyValue, o *Object) { *pv = pyValue{tag: pvBorrowed, a: uint64(o.p)} }
+
 // setObject converts v on its own.
 func setObject(pv *pyValue, v any) error {
 	p, err := fromRaw(v)
+	return setNew(pv, p, err)
+}
+
+// setNew describes a value converted on its own: p, a new reference, unless err.
+func setNew(pv *pyValue, p uintptr, err error) error {
 	if err != nil {
 		return err
 	}

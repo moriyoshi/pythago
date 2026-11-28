@@ -43,7 +43,13 @@ func TestMain(m *testing.M) {
 		os.Exit(1)
 	}
 	if l == nil {
+		if os.Getenv(supervisorEnv) != "" {
+			superviseReporter()
+		}
 		os.Exit(m.Run())
+	}
+	if mode := os.Getenv(modeEnv); mode != "" {
+		reporter(mode)
 	}
 	me := info{Pid: os.Getpid(), Index: index, Marker: os.Getenv("PYTHAGO_WORKER")}
 	hs := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {

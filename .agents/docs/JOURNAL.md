@@ -6382,3 +6382,165 @@ instead of turning the analyzer off, each conversion goes through one helper.
   - `ci/windows-wine.sh ft` and `ci/windows-wine.sh gil` passed.
   - `ci/typecheck.sh` passed.
   - Logs: `.agents-workspace/tmp/r9-{unit,wine}-{ft,gil}.log`, `r9-typecheck.log`.
+
+## 2026-11-28 — tackle-todos round 10: workers can force a stop on every OS; py.CallArgs takes tagged arguments, so wsgi's call boxes nothing
+
+- **Setup:**
+  - The user picked two units:
+    - W: a forced stop for Windows workers;
+    - H: wsgi's boxed request handle, through a public tagged-value call API in py, which was the user's choice over an internal leased-int or leaving it.
+  - Two agents ran in parallel:
+    - W in `workers/`, `internal/tools/asgiserve` and `internal/tools/wsgiserve`;
+    - H in `py/` and `wsgi/`.
+  - Neither regenerated the gil test image.
+  - W ran the `workers` Windows test binary under Wine directly (`pythago-wine:11.21-1`).
+  - Base: f8509b4.
+  - Scratch: `.agents-workspace/tmp/wforce/` (`ctl-*`, `winctl/`, `win/`) and `.agents-workspace/tmp/pycall/` (`ctl-*`, `bench.txt`, `controls.txt`).
+- **W: forced stops.**
+  - **Audit, before the change:**
+
+    | case | Unix | Windows |
+    |---|---|---|
+    | first stop | the supervisor sends SIGTERM | it closes a one-shot pipe; the worker takes EOF |
+    | second stop | the supervisor ignored it, then SIGKILLed at Grace (30 s) | the supervisor had nothing left to send |
+    | stopped through ctx | no way to force | no way to force |
+
+    - A terminal or console Ctrl+C reaches every worker directly, so in asgiserve the second one forced.
+    - A hidden Windows race: a console Ctrl+C reaches the worker both directly and, through the supervisor, as the pipe close, in either order. If the pipe won, asgiserve counted that same Ctrl+C's SIGINT as the second one and forced at the first Ctrl+C.
+    - wsgiserve had no force at all. A response streaming forever held the worker until Grace, or forever with one process.
+  - **Stock:**
+    - uvicorn 0.54's multiprocess supervisor takes the first INT or TERM, then `terminate_all` and `join_all` with no limit. It never handles a second signal and never forwards a force; its workers force on their own second SIGINT.
+    - gunicorn 27.0.1's arbiter: a SIGINT or SIGQUIT during the graceful wait is a "Quick shutdown", which sends SIGQUIT to the workers with a 2 s limit, then SIGKILL. A second SIGTERM is ignored. So gunicorn does forward a force.
+  - **Change:**
+    - Supervisor side: `workers.Options.Force <-chan struct{}`. Closing it makes Spawn force the workers still running, and it begins the stop first if ctx isn't done.
+    - Worker side: `workers.Forced() <-chan struct{}`.
+    - `NotifyContext` is hand-written now:
+      - it keeps receiving SIGINT and SIGTERM until stop is called;
+      - a SIGINT after an earlier signal closes `Forced`;
+      - a stop request from the pipe does not count as a signal, which fixes the Windows race.
+    - The pipe protocol, the same on every OS (`watchStop`):
+      - `'s'` means stop, `'f'` means stop and force, any other byte means stop;
+      - EOF means stop, never a force.
+      - On Windows the pipe stays open for the `'f'`.
+      - On Unix each worker gets the read end as fd 4. The stop stays SIGTERM, and a force is the byte plus a SIGINT. The SIGINT is for workers that don't watch the pipe; the byte is what makes it reliable, because Go delivers a pending SIGINT before a pending SIGTERM.
+    - asgiserve's worker calls `srv.Close()` at `Forced`, logging "asgiserve: forcing the shutdown". Its supervisor still ignores a second signal, as uvicorn's does.
+    - wsgiserve's supervisor passes `Options{Force: workers.Forced()}`, so it forwards a SIGINT after its first signal, as gunicorn's arbiter does. Its worker calls `hs.Close()` at `Forced`.
+    - Grace's SIGKILL is unchanged.
+  - **Tests:**
+    - `workers/force_test.go`, on Linux and under Wine:
+      - `TestForceAfterStop`, `TestForceWithoutStop`, each in `report` and `nosigint` variants;
+      - `TestGraceKillsForced`;
+      - `TestSupervisorExitIsPolite`.
+    - Unix only:
+      - `TestForceSignalsGenericWorker`;
+      - `TestSignalsForce` with int-int, term-int and term-term-int;
+      - `TestPipeStopThenInterrupt`, the Windows console rule exercised on Linux.
+    - End to end:
+      - asgiserve `TestSpawnForce`: 2 workers, a WebSocket gets 1012 at the stop, then a force makes Spawn return within 10 s and the request gets 500;
+      - wsgiserve `TestForce`: int-int and term-term-int, plus processes/int-int, processes/term-term-int and processes/ctrl-c-twice.
+  - **Controls** (scratch copies; all failed at run time, unless the table says otherwise):
+
+    | control | OS | failure |
+    |---|---|---|
+    | noforce | Linux, Wine | `no "force" from the worker within 10 s after Options.Force was closed`; asgiserve and wsgiserve still running |
+    | forceaspolite | Wine; Linux | Wine: every force test fails. Linux: only `nosigint` fails, since the SIGINT path forces by design |
+    | nosigint | Linux | GenericWorker: `no "int"` |
+    | anysecond2 | Linux | term-term forces; asgiserve exits after two SIGTERMs, or after one Ctrl+C |
+    | pipecounts | Linux | `force after the stop byte and one SIGINT`; no Windows test covers it |
+    | eofforces | Linux, Wine | the supervisor's exit forced |
+    | nograce | Linux, Wine | `Spawn still running 12s after Grace` |
+    | asgi-noclose | Linux | still running 10 s after the signals or the force |
+    | wsgi-noclose | Linux | all 5 wsgiserve TestForce subtests fail |
+    | wsgi-noforward | Linux | the processes/ cases signalled through the supervisor fail |
+
+    The first anysecond copy hit a compile error, so it was discarded and rerun as anysecond2.
+  - **Departures from stock:**
+    - asgiserve's supervisor SIGKILLs at Grace, which uvicorn's never does. This predates the change.
+    - wsgiserve against gunicorn:
+      - a first SIGINT is graceful here, where gunicorn shuts down quickly;
+      - the force is SIGINT plus the byte, not SIGQUIT;
+      - Grace stays 30 s, against gunicorn's 2 s;
+      - a request still inside Python can't be interrupted, since WSGI has no cancellation, so Grace's SIGKILL is the fallback.
+  - **Left (TODO):**
+    - The Windows console rule is tested only on Linux, though the code is shared.
+    - asgiserve and wsgiserve aren't vetted or tested for Windows, since there is no Windows test image.
+    - A Unix Spawn worker now has an extra fd 4.
+- **H: `py.Arg` and `(*Object).CallArgs`.**
+  - **Audit:**
+    - `Call(...any)` → `callValues` → `setValue` → one `pythago_py_call`.
+    - The call scope, the lanes, the variadic slice and the arena were already allocation-free.
+    - wsgi's remaining allocations were boxes: `-gcflags=-m` showed `h escapes to heap` (an int64 of 256 or more) and the prefetched body (`[]byte` in `any`).
+    - HEAD's `TestRequestAllocs`: `/hello` 3, `/list` 7, `/stream` 3.
+  - **API (`py/arg.go`):**
+    - `Arg`, 40 B: kind, bits, `unsafe.Pointer`, `any`.
+    - Constructors `Int`, `Float`, `Bool`, `Str`, `Bytes` and `Obj` (borrowed). `Any(v)` takes anything else, a lease included. The zero Arg is None.
+    - `(*Object).CallArgs(args ...Arg)`. The slice doesn't escape (`-m` says "leaking param content"), so the call allocates nothing in Go beyond its result.
+    - The per-kind helpers are now shared by `setValue` and `Arg.set`, so the rules are `From`'s. The size check stays in the caller so that the copies inline; the first version cost `Call` about 3%, against about 0% now.
+    - Rejected:
+      - fixed-arity `Call1`…`Call5`;
+      - an internal leased-int interface;
+      - a public `Lease` constructor;
+      - the names `IntArg` and `String`;
+      - `Obj(nil)` as None.
+    - Docs: package doc, `Call`'s doc, README "Using Python from Go", PLAN §12.
+  - **wsgi:**
+    - `serve.CallArgs(py.Obj(app), py.Obj(base), py.Int(h), py.Bytes(packed), body)`.
+    - Round 9's `packedEnviron` lease and `emptyBody` are gone.
+  - **Numbers** (cores 8-9, `-benchtime 2s -test.cpu 2`, 4 interleaved rounds, medians):
+
+    | benchmark | base | new |
+    |---|---|---|
+    | `ServeCall`, 5 arguments via `Call` | 202.9 ns, 2 allocs | 203.2 ns, 2 allocs |
+    | `ServeCallArgs` | – | 169.1 ns, 0 allocs |
+    | Request GET /hello | 4078 ns, 3 allocs | 4069 ns, 2 allocs |
+    | GET /list?n=4 | 7375 ns, 7 allocs | 7383 ns, 6 allocs |
+    | GET /stream?n=2 | 8636 ns, 3 allocs | 8666 ns, 2 allocs |
+    | POST /hello | 4649 ns, 6 allocs | 4598 ns, 4 allocs |
+
+  - **Tests:**
+    - `TestArgDescribesAsSetValue`: the same `pyValue` and arena bytes as `setValue`, over int edges, float specials, strs and bytes around 256 B, objects and `Any` values.
+    - `TestCallArgsMatchesCall`: Python sees the same values; the same failures; a borrowed Func argument; refcounts unchanged.
+    - `TestCallArgsNoAlloc`: 0 allocations, against 4 through `Call`.
+    - `TestCallArgsErrors`.
+    - wsgi's budgets: 2, 6 and 2, plus POST 4.
+  - **Controls** (all failed at run time):
+
+    | control | break | failure |
+    |---|---|---|
+    | box | Int and Bytes boxed | "4 allocations per call, want 0"; wsgi /hello 4 > 2 |
+    | escape | `lastArgs = args` | "1 allocations per call" |
+    | wsgi-h | `py.Any(h)` | /hello 3 > 2, /list 7 > 6, /stream 3 > 2 |
+    | wsgi-body | `py.Any(b)` | POST /hello 5 > 4 |
+    | conv-int | Int tagged as `pvUint` | "described as tag 5, want tag 4" |
+    | conv-str | a long Str converted as bytes | "described as bytes, want str" |
+    | borrow | Obj takes a reference it never releases | refcount 2 → 7 |
+    | errrelease | no release on a conversion error | refcount 2 → 3 |
+    | errdrop | the exception is swallowed | "CallArgs raised <nil>" |
+
+  - **Left (TODO):**
+    - a keyword or method form;
+    - asgi's dynamic `Call(args...)` batch;
+    - whether `From` of a nil `*Object` should give None or an error instead of panicking.
+- **wsgi HTTP A/B, the working tree against f8509b4:**
+  - **Setup:**
+    - `.agents-workspace/tmp/bench-ab/wsgi-ab.sh` with `-threads 10`.
+    - Binaries: `wsgiserve-base`, from a `git archive` of HEAD, and `wsgiserve-new`, the working tree. Both go1.26.11, CPython 3.13.
+    - `BENCH_SERVER_CPU=6 BENCH_LOAD_CPUS=5,7,15,16`, 6 rounds of 5 s each after a 2 s warm-up.
+    - Output: `wsgi-r10.jsonl`. No run was excluded.
+  - **Results, new/base req/s median (min-max):**
+
+    | load | new/base |
+    |---|---|
+    | hello c1 | 1.009 (0.940-1.022) |
+    | hello c64 | 1.010 (0.977-1.033) |
+    | 64 KiB response c64 | 1.028 (0.992-1.160) |
+    | 16 KiB upload c64 | 0.987 (0.957-1.011) |
+
+    The upload's p99 was 4.73 against 3.52 ms, higher in 5 of the 6 pairs.
+  - **Upload rerun:** 10 rounds of the upload cell alone (`wsgi-r10-upload.jsonl`) gave 1.006 (0.973-1.160). The p99 medians were 5.49 (new) against 6.05 ms (base), swinging between 3.3 and 9.2 ms in both builds. So that cell is noise, and wsgi is at parity or better.
+  - **asgi:** not rerun. Its only change, the asgiserve worker's force path, is off the request path.
+- **Gate, on the final tree:**
+  - `ci/unit.sh ft` and `ci/unit.sh gil` passed: arm64 native, amd64 under qemu.
+  - `ci/windows-wine.sh ft` and `ci/windows-wine.sh gil` passed. Both ran the new `workers/force_test.go` under Wine.
+  - `ci/typecheck.sh` passed.
+  - Logs: `.agents-workspace/tmp/r10-{unit,wine}-{ft,gil}.log`, `r10-typecheck.log`.

@@ -10,8 +10,8 @@
 // With -cert and -key it serves HTTPS, HTTP/2 included; WebSockets over HTTP/2 (RFC 8441)
 // also need GODEBUG=http2xconnect=1 in the environment (Go reads it at start-up).
 //
-// The first SIGINT or SIGTERM (or, in a worker on Windows, the supervisor's stop request)
-// shuts down gracefully, as uvicorn: http.Server.Shutdown drains HTTP requests, and
+// The first SIGINT or SIGTERM (or, in a worker, the supervisor's stop request) shuts
+// down gracefully, as uvicorn: http.Server.Shutdown drains HTTP requests, and
 // asgi.Server.Shutdown closes WebSockets (1012) and waits for running tasks with no
 // limit, or for -timeout-graceful-shutdown seconds (uvicorn's flag: asgi.Options.ShutdownGrace;
 // 0 cancels them at once) before it cancels them. -stop-hook names a callable each
@@ -19,13 +19,16 @@
 // that hooks uvicorn's signal handling learns of it here: sse-starlette's streams end
 // with -stop-hook mod:f where f sets sse_starlette.sse.AppStatus.should_exit = True.
 // -head-flush is asgi.Options.HeadFlush: first-body (the default), suspend or immediate.
-// A second SIGINT forces it, as uvicorn's second Ctrl+C: asgi.Server.Close
+// A SIGINT after an earlier SIGINT or SIGTERM forces it, as uvicorn's second Ctrl+C, and
+// so does, in a worker, a force from its supervisor (workers.Forced): asgi.Server.Close
 // cancels what still runs (a running HTTP request is answered 500) and skips the
 // lifespan shutdown, and once asgi's Shutdown has returned, http.Server.Close cuts the
-// connections http.Server.Shutdown still drains. A SIGTERM never forces: a terminal's Ctrl+C reaches the -processes workers
-// both directly (SIGINT) and from the supervisor (SIGTERM), which must count once. The
-// supervisor itself ignores a second signal, as uvicorn's does; it kills the workers
-// still running 30 s after its first (workers.Options.Grace).
+// connections http.Server.Shutdown still drains. A SIGTERM never forces: a terminal's
+// Ctrl+C reaches the -processes workers both directly (SIGINT) and from the supervisor
+// (SIGTERM), which must count once. The supervisor itself ignores a second signal, as
+// uvicorn's does, so it never forces its workers (a second Ctrl+C reaches them
+// directly, on Windows too); it kills the workers still running 30 s after its first
+// (workers.Options.Grace).
 //
 // PYRUN_ENV=dir uses a venv-like environment (Config.Environment). The native image and
 // stdlib come from the test image, .work/testimage (built with GOWORK=.work/go.work).
@@ -39,7 +42,6 @@ import (
 	"net"
 	"net/http"
 	"os"
-	"os/signal"
 	"runtime/pprof"
 	"strconv"
 	"sync/atomic"
@@ -128,20 +130,19 @@ func main() {
 	// Header and idle timeouts against slowloris clients; no read or write timeout,
 	// which would cut streaming responses (and WebSockets) short.
 	hs := &http.Server{Handler: srv, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 2 * time.Minute}
-	ctx, stop := workers.NotifyContext(context.Background()) // SIGINT, SIGTERM, or Spawn's stop pipe (Windows)
+	ctx, stop := workers.NotifyContext(context.Background()) // SIGINT, SIGTERM, or Spawn's stop pipe
 	defer stop()
 	var forced atomic.Bool
 	go func() {
+		// A SIGINT after an earlier SIGINT or SIGTERM, or the supervisor's force (see the
+		// package doc).
+		<-workers.Forced()
+		log.Print("asgiserve: forcing the shutdown")
+		forced.Store(true)
+		srv.Close() // forces the Shutdown below, which returns with it
+	}()
+	go func() {
 		<-ctx.Done()
-		// Only a SIGINT that comes after the stop request forces (see the package doc).
-		again := make(chan os.Signal, 1)
-		signal.Notify(again, os.Interrupt)
-		go func() {
-			<-again
-			log.Print("asgiserve: second interrupt: forcing the shutdown")
-			forced.Store(true)
-			srv.Close() // forces the Shutdown below, which returns with it
-		}()
 		log.Print("asgiserve: shutting down (interrupt again to force)")
 		hs.Shutdown(context.Background())
 	}()

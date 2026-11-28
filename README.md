@@ -262,6 +262,12 @@ Go code. Python exceptions become Go errors, while errors and panics from Go cal
 become Python exceptions. See the package documentation for ownership and threading
 requirements.
 
+`Object.Call` converts each argument, an `any`, with `py.From`. On a hot path,
+`Object.CallArgs(py.Obj(app), py.Int(id), py.Bytes(body))` takes tagged arguments
+instead (`py.Int`, `py.Float`, `py.Bool`, `py.Str`, `py.Bytes`, `py.Obj`, and `py.Any` for
+anything else), converted by the same rules without boxing, so the call allocates nothing
+in Go beyond its result.
+
 A `Func` takes any number of positional and keyword arguments. They are borrowed: the
 `[]*py.Object`, the `py.Kwargs` and every `*py.Object` in them are valid only until the
 `Func` returns, and later calls reuse their memory. Keep an argument with `NewRef`, or keep
@@ -483,8 +489,15 @@ to run every request on the loop thread (slower: 46.5k against 58.5k req/s on on
 several cores with the GIL, serve from several processes with the `workers` package:
 `workers.Spawn` listens once and supervises copies of the executable that inherit the
 listener (`workers.InheritedListener`, called before `py.Init`) and shut down when
-`workers.NotifyContext`'s context is done (SIGTERM; on Windows, which has none, a pipe the
-supervisor closes), as uvicorn's `--workers` does; processes are spawned, not forked,
+`workers.NotifyContext`'s context is done (SIGTERM; on Windows, which has none, a byte
+on a pipe from the supervisor, or its closing), as uvicorn's `--workers` does. A stop can
+be escalated: `workers.Forced()` is closed on a SIGINT after an earlier SIGINT or SIGTERM
+(a second Ctrl+C) or when the supervisor forces its workers (`workers.Options.Force`: a
+byte on the same pipe, and on Unix a SIGINT too), and a worker then stops at once
+(`asgi.Server.Close`). The supervisor ignores a second signal, as uvicorn's does, unless
+it is given `Force` (`wsgiserve -processes` forwards a SIGINT that follows its first
+signal, as gunicorn's arbiter does), and kills workers still running after
+`Options.Grace`. Processes are spawned, not forked,
 because the Go runtime does not survive `fork()`. It works for any `http.Handler`. See the package documentation in
 [`aio`](aio/aio.go) and [`asgi`](asgi/asgi.go) for configuration and lifecycle details.
 

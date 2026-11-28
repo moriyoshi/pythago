@@ -3,7 +3,6 @@ package workers
 import (
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"os"
 	"os/exec"
@@ -23,9 +22,9 @@ import (
 //   - the worker accepts on the socket with an overlapped AcceptEx (socketListener), and
 //     each accepted socket, overlapped, becomes an *os.File on Go's I/O completion port
 //     (socketConn): reads, writes and deadlines without a thread per connection;
-//   - the stop pipe's write end stays with the supervisor, which closes it to ask the
-//     worker to stop; it also closes when the supervisor exits. The worker sees end of
-//     file and closes stopRequested (NotifyContext).
+//   - the stop pipe's write end stays with the supervisor, which writes stopByte to ask
+//     the worker to stop and forceByte to force it (watchStop); the pipe closes when the
+//     worker exits, or the supervisor does, and the worker takes end of file for a stop.
 
 const handlesEnv = "PYTHAGO_WORKER_HANDLES"
 
@@ -49,12 +48,8 @@ func inheritedListener() (net.Listener, error) {
 	if !ok || err1 != nil || err2 != nil {
 		return nil, fmt.Errorf("bad %s %q", handlesEnv, v)
 	}
-	stop := os.NewFile(uintptr(ph), "workers-stop")
-	go func() {
-		io.Copy(io.Discard, stop) // until the supervisor closes its end, or exits
-		stop.Close()
-		close(stopRequested)
-	}()
+	syscall.SetHandleInformation(syscall.Handle(ph), syscall.HANDLE_FLAG_INHERIT, 0)
+	go watchStop(os.NewFile(uintptr(ph), "workers-stop"))
 	return newSocketListener(syscall.Handle(lh))
 }
 
@@ -303,54 +298,23 @@ func listenerFile(l net.Listener) (*os.File, error) {
 	return os.NewFile(uintptr(dup), "workers-listener"), nil
 }
 
-// stopper keeps each worker's stop pipe; closing its write end asks the worker to stop.
-type stopper struct {
-	mu    sync.Mutex
-	pipes map[int]*os.File // by pid
-}
-
-func newStopper() *stopper { return &stopper{pipes: map[int]*os.File{}} }
-
-// prepare passes the listener and a new stop pipe's read end to cmd; started is to be
-// called after cmd.Start, which keeps the write end for a started worker.
-func (s *stopper) prepare(cmd *exec.Cmd, lf *os.File) (started func(*os.Process, error), err error) {
-	r, w, err := os.Pipe()
-	if err != nil {
-		return nil, err
-	}
+// passFiles passes the listener and the stop pipe's read end to cmd as inherited
+// handles; after is to be called once the worker has started, or failed to.
+func passFiles(cmd *exec.Cmd, lf, stop *os.File) (after func(), err error) {
 	var rh syscall.Handle
 	p, _ := syscall.GetCurrentProcess()
-	if err := syscall.DuplicateHandle(p, syscall.Handle(r.Fd()), p, &rh, 0, true, syscall.DUPLICATE_SAME_ACCESS); err != nil {
-		r.Close()
-		w.Close()
+	if err := syscall.DuplicateHandle(p, syscall.Handle(stop.Fd()), p, &rh, 0, true, syscall.DUPLICATE_SAME_ACCESS); err != nil {
 		return nil, err
 	}
-	r.Close()
+	stop.Close()
 	lh := syscall.Handle(lf.Fd())
 	cmd.SysProcAttr = &syscall.SysProcAttr{AdditionalInheritedHandles: []syscall.Handle{lh, rh}}
 	cmd.Env = append(cmd.Env, fmt.Sprintf("%s=%d,%d", handlesEnv, lh, rh))
-	return func(proc *os.Process, err error) {
-		syscall.CloseHandle(rh) // the worker has its own
-		if err != nil {
-			w.Close()
-			return
-		}
-		s.mu.Lock()
-		s.pipes[proc.Pid] = w
-		s.mu.Unlock()
-	}, nil
+	return func() { syscall.CloseHandle(rh) }, nil // the worker has its own
 }
 
-// stop asks the worker p to stop.
-func (s *stopper) stop(p *os.Process) { s.forget(p) }
+// stop asks the worker p to stop: the stop byte. The pipe stays open, for a force.
+func (s *stopper) stop(p *os.Process) { s.send(p, stopByte) }
 
-// forget closes p's stop pipe, if it still has one.
-func (s *stopper) forget(p *os.Process) {
-	s.mu.Lock()
-	w := s.pipes[p.Pid]
-	delete(s.pipes, p.Pid)
-	s.mu.Unlock()
-	if w != nil {
-		w.Close()
-	}
-}
+// force asks the worker p to stop at once: the force byte.
+func (s *stopper) force(p *os.Process) { s.send(p, forceByte) }

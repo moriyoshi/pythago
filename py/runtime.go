@@ -29,6 +29,11 @@
 // inside Do or inside a Go function called from Python. The arguments of a [Func] are
 // borrowed instead: valid until it returns, after which using one panics until a later
 // call reuses its memory (always, with [Config.CheckBorrows]); keep one with NewRef.
+//
+// Go values become Python objects with [From], which also converts the arguments of
+// [Object.Call]. [Object.CallArgs] takes [Arg] values instead ([Int], [Str], [Bytes],
+// [Obj], ...), converted by the same rules without an interface each, so that a call on a
+// hot path allocates nothing in Go but its result.
 package py
 
 import (

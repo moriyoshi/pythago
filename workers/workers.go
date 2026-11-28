@@ -24,21 +24,35 @@
 //	hs := &http.Server{Handler: srv}
 //	ctx, stop := workers.NotifyContext(context.Background())
 //	defer stop()
-//	go func() { <-ctx.Done(); hs.Shutdown(context.Background()); srv.Shutdown(context.Background()) }()
+//	go func() { <-ctx.Done(); hs.Shutdown(context.Background()) }()
+//	go func() { <-workers.Forced(); srv.Close() }() // a second Ctrl+C, or Options.Force
 //	hs.Serve(l)
+//	srv.Shutdown(context.Background()) // returns early once Close has forced it
 //
 // Workers must shut down when NotifyContext's context is done (http.Server.Shutdown,
 // then the server's own: asgi.Server.Shutdown, wsgi.Server.Close): on SIGTERM, which a
 // worker also gets when the supervisor dies (on Linux from the parent-death signal, on
-// darwin from a watch on the parent that InheritedListener starts). Windows has no SIGTERM to send: there a worker inherits the
-// listening socket and the read end of a pipe that only the supervisor can write, and
-// the pipe's closing (Spawn asks it to stop, or the supervisor exits) is the stop request.
+// darwin from a watch on the parent that InheritedListener starts). Windows has no
+// SIGTERM to send: there a worker inherits the listening socket and the read end of a
+// pipe that only the supervisor can write, and a byte on it, or its closing (the
+// supervisor exits), is the stop request.
+//
+// A stop can be escalated to a forced one, as uvicorn's second Ctrl+C does. Forced's
+// channel is closed when this process is asked to stop at once: on a SIGINT that follows
+// an earlier SIGINT or SIGTERM, or when the supervisor forces its workers (Spawn's
+// Options.Force). A worker then stops without waiting, as in the example: asgi's Close
+// (wsgi has none), and http.Server.Close once the server's own stop has returned.
+// Spawn forces a worker with a byte on the stop pipe, which every worker has (on Unix as
+// descriptor 4), and on Unix also with a SIGINT after the stop's SIGTERM, which is what
+// a uvicorn worker, or any program that takes a second signal as a force, understands.
+// The supervisor's closing the pipe, or exiting, is never a force.
 package workers
 
 import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"os"
@@ -75,25 +89,105 @@ func InheritedListener() (net.Listener, error) {
 }
 
 // NotifyContext returns a context that is done when this process is asked to stop: on
-// SIGINT or SIGTERM, which Spawn sends its workers, and in a worker on Windows, which has
-// no SIGTERM to send, when Spawn asks it to stop or exits. A worker's main uses it to
-// know when to shut down (http.Server.Shutdown, then the server's own: asgi's Shutdown,
-// wsgi's Close).
+// SIGINT or SIGTERM, which Spawn sends its workers, and in a worker started by Spawn when
+// the supervisor asks it to stop, or forces it, through the stop pipe (Windows, which has
+// no SIGTERM to send) or exits. A worker's main uses it to know when to shut down
+// (http.Server.Shutdown, then the server's own: asgi's Shutdown, wsgi's Close).
+//
+// Unlike signal.NotifyContext, it keeps receiving SIGINT and SIGTERM once the context is
+// done, until stop is called, so that a SIGINT after an earlier SIGINT or SIGTERM (a
+// second Ctrl+C) closes Forced's channel. Only signals count towards that: a SIGINT after
+// the stop pipe's request is the first signal, which matters on Windows, where a console
+// Ctrl+C reaches the worker both directly and, from the supervisor, through the pipe, in
+// either order. stop, like signal.NotifyContext's, restores the signals' default
+// behaviour.
 func NotifyContext(parent context.Context) (context.Context, context.CancelFunc) {
-	ctx, stop := signal.NotifyContext(parent, os.Interrupt, syscall.SIGTERM)
+	ctx, cancel := context.WithCancel(parent)
+	sigs := make(chan os.Signal, 4)
+	signal.Notify(sigs, os.Interrupt, syscall.SIGTERM)
+	quit := make(chan struct{})
+	var once sync.Once
+	stop := func() {
+		once.Do(func() {
+			signal.Stop(sigs)
+			close(quit)
+		})
+		cancel()
+	}
 	go func() {
-		select {
-		case <-stopRequested:
-			stop()
-		case <-ctx.Done():
+		asked := stopRequested // nil once it has been seen
+		signaled := false
+		for {
+			select {
+			case sig := <-sigs:
+				if signaled && sig == os.Interrupt {
+					requestForce()
+				}
+				signaled = true
+				cancel()
+			case <-asked:
+				asked = nil
+				cancel()
+			case <-quit:
+				return
+			}
 		}
 	}()
 	return ctx, stop
 }
 
-// stopRequested is closed when the supervisor asks this worker to stop by other means
-// than a signal (Windows).
-var stopRequested = make(chan struct{})
+// Forced returns a channel that is closed when this process is asked to stop at once:
+// on a SIGINT that follows an earlier SIGINT or SIGTERM while a NotifyContext context
+// listens for them (its stop not called yet), as uvicorn's second Ctrl+C, or in a worker
+// started by Spawn when the supervisor forces it (Options.Force). A force is also a stop
+// request: NotifyContext's contexts are done by then, or are about to be. The channel
+// is the same for every call, and is never closed in a process that is not asked to.
+func Forced() <-chan struct{} { return forced }
+
+var (
+	// stopRequested is closed when the supervisor asks this worker to stop by other
+	// means than a signal (the stop pipe), or when it is forced.
+	stopRequested = make(chan struct{})
+	stopOnce      sync.Once
+	// forced is Forced's channel.
+	forced    = make(chan struct{})
+	forceOnce sync.Once
+)
+
+func requestStop() { stopOnce.Do(func() { close(stopRequested) }) }
+
+func requestForce() {
+	requestStop()
+	forceOnce.Do(func() { close(forced) })
+}
+
+// The stop pipe's bytes. A worker takes any other byte, and end of file, for stopByte.
+const (
+	stopByte  = 's'
+	forceByte = 'f'
+)
+
+// watchStop reads a worker's stop pipe until end of file: stopByte asks the worker to
+// stop, forceByte to stop at once, and end of file (the supervisor closed its end, or
+// exited) to stop.
+func watchStop(r io.ReadCloser) {
+	defer r.Close()
+	buf := make([]byte, 8)
+	for {
+		n, err := r.Read(buf)
+		for _, b := range buf[:n] {
+			if b == forceByte {
+				requestForce()
+			} else {
+				requestStop()
+			}
+		}
+		if err != nil {
+			requestStop()
+			return
+		}
+	}
+}
 
 // Index returns this worker's index (0 to n-1) as Spawn numbered it, or -1 when this
 // process is not a worker. Call it before InheritedListener.
@@ -112,9 +206,24 @@ func Index() int {
 // Options tune Spawn. Unless the environment sets GOMAXPROCS, each worker runs with
 // GOMAXPROCS set to its share of the CPUs this process may use (at least 1).
 type Options struct {
-	// Grace is how long workers get to exit after SIGTERM before they are killed
-	// (default 30 s).
+	// Grace is how long workers get to exit after the stop request (SIGTERM, or on
+	// Windows the stop pipe) before they are killed (default 30 s); a force does not
+	// change it.
 	Grace time.Duration
+	// Force, if set, escalates the stop: once it is closed (or receives), Spawn forces
+	// the workers still running to stop at once (their Forced), and begins the stop
+	// first if ctx is not done yet. On Unix a force is a byte on the worker's stop pipe
+	// and a SIGINT, after the stop's SIGTERM; on Windows the byte.
+	//
+	// Spawn itself takes only the first SIGINT or SIGTERM, as uvicorn's supervisor does:
+	// it ignores a second. To forward a second Ctrl+C to the workers as a force, as
+	// gunicorn's arbiter forwards a SIGINT that follows its SIGTERM, pass Spawn a
+	// NotifyContext context and Forced:
+	//
+	//	ctx, stop := workers.NotifyContext(context.Background())
+	//	defer stop()
+	//	err := workers.Spawn(ctx, l, n, workers.Options{Force: workers.Forced()})
+	Force <-chan struct{}
 	// Command, if set, makes a worker's command instead of this executable with its
 	// arguments (os.Args); Spawn adds the listener and the worker marker.
 	Command func(index int) *exec.Cmd
@@ -128,10 +237,12 @@ type Options struct {
 // earlyExit is how soon after starting a worker's exit counts towards MaxEarlyExits.
 const earlyExit = 5 * time.Second
 
-// Spawn supervises n worker processes serving l, until ctx is done or the process gets
-// SIGINT or SIGTERM; then it stops them (SIGTERM, then SIGKILL after Grace) and returns.
-// A worker that exits on its own is restarted, with a delay that grows while workers
-// keep dying soon after they start. Workers get SIGTERM if the supervisor dies.
+// Spawn supervises n worker processes serving l, until ctx is done, the process gets
+// SIGINT or SIGTERM, or Options.Force fires; then it stops them (SIGTERM, or on Windows
+// a byte on each one's stop pipe; then a force if Options.Force fires; SIGKILL after
+// Grace) and returns. A worker that exits on its own is restarted, with a delay that
+// grows while workers keep dying soon after they start. Workers get SIGTERM (on Windows,
+// end of file on the stop pipe) if the supervisor dies, which is a stop, not a force.
 func Spawn(ctx context.Context, l net.Listener, n int, opts ...Options) error {
 	if n < 1 {
 		return errors.New("workers: Spawn needs at least one worker")
@@ -232,7 +343,9 @@ func Spawn(ctx context.Context, l net.Listener, n int, opts ...Options) error {
 	for {
 		select {
 		case <-ctx.Done():
-			return shutdown(&mu, procs, stops, exits, running, o.Grace)
+			return shutdown(&mu, procs, stops, exits, running, o.Grace, o.Force)
+		case <-o.Force:
+			return shutdown(&mu, procs, stops, exits, running, o.Grace, o.Force)
 		case e := <-exits:
 			running--
 			mu.Lock()
@@ -251,7 +364,7 @@ func Spawn(ctx context.Context, l net.Listener, n int, opts ...Options) error {
 				err := fmt.Errorf("workers: worker %d exited %d times in a row within %v of starting (last: %v); giving up",
 					e.index, early[e.index], earlyExit, e.err)
 				log.Print(err)
-				shutdown(&mu, procs, stops, exits, running, o.Grace)
+				shutdown(&mu, procs, stops, exits, running, o.Grace, o.Force)
 				return err
 			}
 			log.Printf("workers: worker %d exited (%v) after %v; restarting", e.index, e.err, e.lived.Round(time.Millisecond))
@@ -294,8 +407,9 @@ type workerExit struct {
 }
 
 // shutdown asks the running workers to stop (SIGTERM, or on Windows the stop pipe) and
-// waits for them, killing those still running after grace.
-func shutdown(mu *sync.Mutex, procs []*os.Process, stops *stopper, exits chan workerExit, running int, grace time.Duration) error {
+// waits for them, forcing them once force fires and killing those still running after
+// grace.
+func shutdown(mu *sync.Mutex, procs []*os.Process, stops *stopper, exits chan workerExit, running int, grace time.Duration, force <-chan struct{}) error {
 	mu.Lock()
 	for _, p := range procs {
 		if p != nil {
@@ -312,6 +426,16 @@ func shutdown(mu *sync.Mutex, procs []*os.Process, stops *stopper, exits chan wo
 			mu.Lock()
 			procs[e.index] = nil
 			mu.Unlock()
+		case <-force:
+			force = nil
+			log.Printf("workers: forcing %d workers to stop", running)
+			mu.Lock()
+			for _, p := range procs {
+				if p != nil {
+					stops.force(p)
+				}
+			}
+			mu.Unlock()
 		case <-kill.C:
 			mu.Lock()
 			var left []string
@@ -326,6 +450,63 @@ func shutdown(mu *sync.Mutex, procs []*os.Process, stops *stopper, exits chan wo
 		}
 	}
 	return nil
+}
+
+// stopper keeps the write end of each worker's stop pipe, through which it asks the
+// worker to stop (on Windows) or forces it (stop and force, by OS); a worker's pipe is
+// closed when it exits (forget).
+type stopper struct {
+	mu    sync.Mutex
+	pipes map[int]*os.File // by pid
+}
+
+func newStopper() *stopper { return &stopper{pipes: map[int]*os.File{}} }
+
+// prepare passes the listener and a new stop pipe's read end to cmd (passFiles); started
+// is to be called after cmd.Start, and keeps the write end for a started worker.
+func (s *stopper) prepare(cmd *exec.Cmd, lf *os.File) (started func(*os.Process, error), err error) {
+	r, w, err := os.Pipe()
+	if err != nil {
+		return nil, err
+	}
+	after, err := passFiles(cmd, lf, r)
+	if err != nil {
+		r.Close()
+		w.Close()
+		return nil, err
+	}
+	return func(proc *os.Process, err error) {
+		after() // the worker has its own read end
+		if err != nil {
+			w.Close()
+			return
+		}
+		s.mu.Lock()
+		s.pipes[proc.Pid] = w
+		s.mu.Unlock()
+	}, nil
+}
+
+// send writes b to p's stop pipe, if it still has one. One or two bytes per worker never
+// fill the pipe, so this does not block; a worker that has exited fails it, harmlessly.
+func (s *stopper) send(p *os.Process, b byte) {
+	s.mu.Lock()
+	w := s.pipes[p.Pid]
+	s.mu.Unlock()
+	if w != nil {
+		w.Write([]byte{b})
+	}
+}
+
+// forget closes p's stop pipe, if it still has one.
+func (s *stopper) forget(p *os.Process) {
+	s.mu.Lock()
+	w := s.pipes[p.Pid]
+	delete(s.pipes, p.Pid)
+	s.mu.Unlock()
+	if w != nil {
+		w.Close()
+	}
 }
 
 func killAll(mu *sync.Mutex, procs []*os.Process) {

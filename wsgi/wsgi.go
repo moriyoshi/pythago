@@ -158,17 +158,7 @@ type requestMem struct {
 	// writeOut is the request's writeOut, bound once: a closure per detached write would
 	// be an allocation per chunk of a streamed body.
 	writeOut func()
-	// packed is serve's packed environ argument: as a pointer, it boxes for free, where
-	// the []byte would be boxed on every request.
-	packed packedEnviron
 }
-
-// packedEnviron lends the packed environ, which lives in the request's memory until the
-// request ends, to serve's call: py copies it into a bytes object (lease.Bytes).
-type packedEnviron struct{ b []byte }
-
-func (p *packedEnviron) LeasedBytes() []byte { return p.b }
-func (p *packedEnviron) ReleaseLease()       { p.b = nil }
 
 func newRequestMem() *requestMem {
 	m := new(requestMem)
@@ -468,9 +458,6 @@ const (
 	resultAbort
 )
 
-// emptyBody is the request body of a request without one, boxed once.
-var emptyBody any = []byte{}
-
 // ServeHTTP runs the application for the request.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if s.closed.Load() {
@@ -502,17 +489,17 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Small bodies of known length are read before the application runs, which then
 	// reads them without leaving Python. A client that waits for 100 Continue gets it
 	// only when the application reads.
-	var body any // nil (None): streamed
+	var body py.Arg // None: streamed
 	switch n := r.ContentLength; {
 	case n == 0 || r.Body == nil || r.Body == http.NoBody:
-		body = emptyBody
+		body = py.Bytes(nil) // b""
 	case n > 0 && n <= int64(s.opts.Prefetch) && r.Header.Get("Expect") == "":
 		b, err := prefetch(r.Body, n)
 		if err != nil {
 			http.Error(w, "bad request body", http.StatusBadRequest)
 			return
 		}
-		body = b
+		body = py.Bytes(b)
 	}
 
 	q.w, q.r, q.head, q.declared = w, r, r.Method == http.MethodHead, -1
@@ -526,8 +513,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if s.serve != nil {
 		err = py.Do(func() error {
 			s.closeWritten()
-			q.mem.packed.b = packed
-			res, err := s.serve.Call(s.app, s.base, h, &q.mem.packed, body)
+			// Tagged arguments (py.Arg), none boxed: as an any, a handle of 256 or more
+			// and the packed environ would allocate on every request, and a prefetched
+			// body on every request that has one. py copies packed and body.
+			res, err := s.serve.CallArgs(py.Obj(s.app), py.Obj(s.base), py.Int(h), py.Bytes(packed), body)
 			if err != nil {
 				return err
 			}

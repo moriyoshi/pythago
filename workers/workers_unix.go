@@ -12,13 +12,23 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// listenerFD is the inherited listener's descriptor in a worker (ExtraFiles[0]).
-const listenerFD = 3
+// listenerFD is the inherited listener's descriptor in a worker (ExtraFiles[0]), and
+// stopFD the read end of its stop pipe (ExtraFiles[1]).
+const (
+	listenerFD = 3
+	stopFD     = 4
+)
 
-// inheritedListener takes the listener on descriptor 3, and has the worker get SIGTERM
-// when its parent exits where the kernel does not do that itself (watchParent).
+// inheritedListener takes the listener on descriptor 3, starts watching the stop pipe on
+// descriptor 4, and has the worker get SIGTERM when its parent exits where the kernel
+// does not do that itself (watchParent).
 func inheritedListener() (net.Listener, error) {
 	watchParent()
+	if _, err := unix.FcntlInt(stopFD, unix.F_GETFD, 0); err == nil {
+		unix.CloseOnExec(stopFD)
+		unix.SetNonblock(stopFD, true) // read through Go's poller, not on a thread of its own
+		go watchStop(os.NewFile(stopFD, "workers-stop"))
+	}
 	f := os.NewFile(listenerFD, "workers-listener")
 	defer f.Close() // FileListener holds its own descriptor
 	return net.FileListener(f)
@@ -53,19 +63,24 @@ func listenerFile(l net.Listener) (*os.File, error) {
 	return os.NewFile(uintptr(dup), "workers-listener"), nil
 }
 
-// stopper asks workers to stop with SIGTERM.
-type stopper struct{}
-
-func newStopper() *stopper { return &stopper{} }
-
-// prepare passes the listener as descriptor 3 and sets the worker's attributes (its
-// parent-death signal); started is to be called after cmd.Start.
-func (*stopper) prepare(cmd *exec.Cmd, lf *os.File) (started func(*os.Process, error), err error) {
-	cmd.ExtraFiles = []*os.File{lf} // descriptor 3 in the child
+// passFiles passes the listener as descriptor 3 and the stop pipe's read end as 4, and
+// sets the worker's attributes (its parent-death signal); after is to be called once
+// the worker has started, or failed to.
+func passFiles(cmd *exec.Cmd, lf, stop *os.File) (after func(), err error) {
+	cmd.ExtraFiles = []*os.File{lf, stop} // descriptors 3 and 4 in the child
 	cmd.SysProcAttr = workerAttr()
-	return func(*os.Process, error) {}, nil
+	return func() { stop.Close() }, nil
 }
 
+// stop asks the worker p to stop: SIGTERM.
 func (*stopper) stop(p *os.Process) { p.Signal(syscall.SIGTERM) }
 
-func (*stopper) forget(*os.Process) {}
+// force asks the worker p to stop at once: the force byte, for a worker that watches its
+// stop pipe (InheritedListener), and a SIGINT after the stop's SIGTERM, for one that
+// takes a second signal as a force (uvicorn's). The byte is what a worker of this
+// package relies on: when the two signals are pending together, the kernel delivers
+// SIGINT first, and the worker sees an ordinary Ctrl+C followed by a SIGTERM.
+func (s *stopper) force(p *os.Process) {
+	s.send(p, forceByte)
+	p.Signal(syscall.SIGINT)
+}

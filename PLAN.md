@@ -369,6 +369,11 @@ an object-allocator hook and fails on CPython versions the design is not verifie
 (3.13 with the GIL, 3.14 free-threaded). See `.agents/docs/arena-design.md` sections 13 to
 15 and the README.
 
+**Added 2026-11-28:** `(*Object).CallArgs` and `Arg` (`Int`, `Float`, `Bool`, `Str`,
+`Bytes`, `Obj`, `Any`): a call whose arguments are tagged values, converted by `From`'s
+rules without an interface each, so it allocates nothing in Go beyond its result. `wsgi`
+calls its `serve` with it.
+
 **Planned:**
 - **Later:** iteration, context-aware `DoContext`, type objects from Go, and DLPack for
   device (GPU) arrays; a public `FusedBytes` type, and fused `wsgi` bodies and `aio`
@@ -537,7 +542,11 @@ subinterpreter creation, fork). Windows remains.
     stop pipe's read end are inherited handles; a worker accepts with an overlapped
     AcceptEx completing on an event (the shared socket's completion port is the
     supervisor's) and serves connections on Go's I/O completion port; the supervisor
-    closes the pipe to stop it, and the pipe closes too when the supervisor exits.
+    writes a stop byte on the pipe to stop it, and the pipe's closing when the supervisor
+    exits is a stop too. Forced stops (2026-11-28): `workers.Options.Force` makes Spawn
+    write a force byte on each worker's stop pipe (every OS; on Unix fd 4, plus a SIGINT
+    after the SIGTERM), and `workers.Forced()` is closed in the worker, also on a SIGINT
+    after an earlier SIGINT or SIGTERM.
   - Body bytes are written zero-copy, with backpressure past a high-water mark.
     Disconnects reach `receive()`.
   - **Go-owned request bodies (opt-in, `py.Config.FusedBytes`, landed 2026-11-20):**

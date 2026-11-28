@@ -19,6 +19,8 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+
+	"github.com/moriyoshi/pythago/workers"
 )
 
 // The test binary is asgiserve too: with asgiserveEnv set, it runs main (and Spawn's
@@ -152,6 +154,13 @@ func startApp(t *testing.T, src string, env []string, args ...string) *server {
 	return s
 }
 
+// Write adds to the output, for a process whose output is not piped (spawnWorkers).
+func (s *server) Write(b []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.out.Write(b)
+}
+
 func (s *server) output() string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -257,7 +266,7 @@ func TestForceOnSecondInterrupt(t *testing.T) {
 	s.signal(t, syscall.SIGINT, false)
 	s.exited(t, "after the second SIGINT")
 	out := s.output()
-	for _, want := range []string{"second interrupt: forcing", "ws cancelled", "http cancelled"} {
+	for _, want := range []string{"forcing the shutdown", "ws cancelled", "http cancelled"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("no %q in asgiserve's output", want)
 		}
@@ -317,5 +326,93 @@ func TestForceWorkersOnSecondCtrlC(t *testing.T) {
 	s.exited(t, "after the second Ctrl+C")
 	if !strings.Contains(s.output(), "ws cancelled") {
 		t.Errorf("no \"ws cancelled\" in asgiserve's output")
+	}
+}
+
+// TestSpawnForce: a supervisor of asgiserve workers (here the test itself, with Spawn)
+// forces them through workers.Options.Force. After the stop, the WebSocket is closed
+// with 1012 and the workers keep waiting for their tasks, which never return; the force
+// makes each worker Close: the task and the HTTP request still running are cancelled,
+// and Spawn returns well within its Grace (the workers exited, they were not killed).
+func TestSpawnForce(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "app.py"), []byte(app), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	s := &server{addr: l.Addr().String()}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	force := make(chan struct{})
+	const grace = 60 * time.Second
+	done, fin := make(chan error, 1), make(chan struct{})
+	go func() {
+		defer close(fin)
+		done <- workers.Spawn(ctx, l, 2, workers.Options{Grace: grace, Force: force, Command: func(int) *exec.Cmd {
+			cmd := exec.Command(os.Args[0], "-app-dir", dir, "-workers", "1", "app:app")
+			cmd.Env = append(os.Environ(), asgiserveEnv+"=1")
+			cmd.Stdout, cmd.Stderr = s, s
+			return cmd
+		}})
+	}()
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case <-force:
+		default:
+			close(force)
+		}
+		<-fin
+		if t.Failed() {
+			t.Logf("asgiserve workers' output:\n%s", s.output())
+		}
+	})
+	for deadline := time.Now().Add(lostAfter); ; time.Sleep(20 * time.Millisecond) {
+		resp, err := http.Get("http://" + s.addr + "/")
+		if err == nil {
+			resp.Body.Close()
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("asgiserve workers not serving within %v: %v", lostAfter, err)
+		}
+	}
+	cctx, ccancel := context.WithTimeout(context.Background(), 2*lostAfter)
+	defer ccancel()
+	c, slept := clients(t, cctx, s, "30")
+	cancel()
+	s.waitOutput(t, "ws websocket.disconnect 1012", 1)
+	wantClose1012(t, cctx, c)
+	select {
+	case err := <-done:
+		t.Fatalf("Spawn returned (%v) after the stop alone, with a worker whose task never returns", err)
+	case <-time.After(500 * time.Millisecond):
+	}
+	if strings.Contains(s.output(), "forcing") {
+		t.Fatalf("a worker forced its shutdown at the stop alone")
+	}
+	close(force)
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(lostAfter):
+		t.Fatalf("Spawn still running %v after the force", lostAfter)
+	}
+	out := s.output()
+	for _, want := range []string{"asgiserve: forcing the shutdown", "ws cancelled", "http cancelled"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("no %q in the workers' output", want)
+		}
+	}
+	got := <-slept
+	t.Logf("the HTTP request running at the force: %s", got)
+	if got == "200 slept" {
+		t.Errorf("the HTTP request running at the force: %q; want it cut off or 500", got)
 	}
 }
