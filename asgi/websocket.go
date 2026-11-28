@@ -222,7 +222,7 @@ func (s *Server) serveWebSocket(w http.ResponseWriter, r *http.Request, q *reque
 				if a.obj != nil {
 					wk.release(a.obj)
 				}
-				q.written(len(a.data))
+				q.written(len(a.data), 0)
 				_ = err // a failed write ends the connection; the reader reports it
 			case actWSClose:
 				releaseRest(wk, acts[i+1:])
@@ -249,7 +249,7 @@ func (s *Server) serveWebSocket(w http.ResponseWriter, r *http.Request, q *reque
 				if a.obj != nil {
 					wk.release(a.obj)
 				}
-				q.written(len(a.data))
+				q.written(len(a.data), a.ring)
 				if !a.more {
 					releaseRest(wk, acts[i+1:])
 					return

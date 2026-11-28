@@ -59,7 +59,17 @@ type Config struct {
 	Stdlib fs.FS
 	// Files serves application code, first on sys.path. Modules see virtual paths under
 	// /pythago-fs as __file__; read package data with importlib.resources or
-	// pkgutil.get_data rather than open().
+	// pkgutil.get_data rather than open(). The tree is read once, at Init.
+	//
+	// A module's __pycache__/<name>.<cache tag>.pyc is used where CPython would use it,
+	// and the source is compiled otherwise: a timestamp-based .pyc when the source's
+	// ModTime, in whole seconds, and size match its header; a hash-based one when it is
+	// unchecked, or when its hash matches the source's (per --check-hash-based-pycs).
+	// Where the file system gives no ModTime (a zero one, as embed.FS and fstest.MapFS
+	// give), only the size is checked: a .pyc built and embedded with its source (go:embed
+	// takes __pycache__ only with the all: prefix) is used as it is. Ship checked-hash .pyc
+	// files (py_compile or compileall --invalidation-mode checked-hash) where the bytecode
+	// may be older than a source of the same size. No .pyc is ever written.
 	Files fs.FS
 	// Home is a Python installation prefix on disk holding the standard library. If empty,
 	// the PYTHONHOME environment variable is used.

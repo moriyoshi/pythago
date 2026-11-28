@@ -128,6 +128,37 @@ func pathSendActions(q *request, a []*py.Object) (action, action, error) {
 	return st, action{kind: actPathSend, file: f, size: size}, nil
 }
 
+// pathFileAction takes pathsend_file(server, h, path): a file as the whole body after a
+// head sent already (Options.HeadFlush), whose Content-Length, if it declared one
+// (request.headLength), must be the file's size.
+func pathFileAction(q *request, path *py.Object) (action, error) {
+	p, err := path.GoString()
+	if err != nil {
+		return action{}, err
+	}
+	f, size, err := q.srv.openForSend(p)
+	if err != nil {
+		return action{}, err
+	}
+	if q.headLength >= 0 && q.headLength != size {
+		f.Close()
+		return action{}, fmt.Errorf("content-length %d does not match %s (%d bytes)", q.headLength, p, size)
+	}
+	return action{kind: actPathSend, file: f, size: size}, nil
+}
+
+// declaredLength is the Content-Length among a response's checked header fields, or -1.
+func declaredLength(headers [][2]string) int64 {
+	for _, kv := range headers {
+		if strings.EqualFold(kv[0], "content-length") {
+			if n, err := strconv.ParseInt(kv[1], 10, 64); err == nil {
+				return n
+			}
+		}
+	}
+	return -1
+}
+
 // sendFile writes exactly size bytes of f (sendfile when net/http can) and closes it.
 func sendFile(w io.Writer, f *os.File, size int64) error {
 	defer f.Close()

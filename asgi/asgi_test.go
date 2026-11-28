@@ -243,6 +243,7 @@ func config() py.Config {
 		"inlineapp.py":   {Data: []byte(inlineapp)},
 		"ioapp.py":       {Data: []byte(ioapp)},
 		"allocapp.py":    {Data: []byte(allocapp)},
+		"allocstream.py": {Data: []byte(allocstream)},
 		"heldbody.py":    {Data: []byte(heldbody)},
 		"uploadecho.py":  {Data: []byte(uploadecho)},
 		"fusedecho.py":   {Data: []byte(fusedecho)},
@@ -253,6 +254,7 @@ func config() py.Config {
 		"closeapp.py":    {Data: []byte(closeapp)},
 		"restartapp.py":  {Data: []byte(restartapp)},
 		"shutdownapp.py": {Data: []byte(shutdownapp)},
+		"sseapp.py":      {Data: []byte(sseapp)},
 	}}
 	asgi.Configure(&cfg)
 	// PYTHAGO_TEST_FUSION=1 runs the tests with the fusion on (Config.FusedBytes, 16 MiB).

@@ -26,10 +26,16 @@ import (
 //   - /rude receives websocket.disconnect, then waits forever (until cancelled);
 //   - /stubborn ignores websocket.disconnect, and returns once state["go"] is set;
 //   - /slowpolite, once it receives websocket.disconnect, takes 30 s to return;
+//   - /slowaccept accepts only once state["accept"] is set, and ignores cancellation
+//     until then;
+//   - a WebSocket whose accept raises ClientDisconnected (its handshake was answered
+//     500) records it and the message receive returns next, then sends, which raises
+//     ClientDisconnected again, and lets that through;
 //   - HTTP /sleep?s sleeps s seconds, then answers "slept";
 //   - while state["hang"] is set, the lifespan shutdown never completes.
 const shutdownapp = `
 import asyncio, logging
+from pythago_asgi import ClientDisconnected
 
 events = []
 state = {}
@@ -37,10 +43,6 @@ log = []
 
 class Capture(logging.Handler):
     def emit(self, record):
-        # Not a task of an earlier test's loop that the garbage collector destroys now
-        # (TestWebSocketOutlivesLoop leaves one pending when its loop closes).
-        if record.exc_info and isinstance(record.exc_info[1], GeneratorExit):
-            return
         log.append(record.getMessage())
 
 capture = Capture()
@@ -69,9 +71,24 @@ async def app(scope, receive, send):
         await send({"type": "http.response.body", "body": b"slept"})
         return
     assert (await receive())["type"] == "websocket.connect"
-    await send({"type": "websocket.accept"})
     name = path[1:]
     try:
+        if name == "slowaccept":
+            events.append("slowaccept connect")
+            while not state.get("accept"):
+                try:
+                    await asyncio.sleep(0.005)
+                except asyncio.CancelledError:
+                    events.append("slowaccept cancelled")
+        try:
+            await send({"type": "websocket.accept"})
+        except ClientDisconnected:
+            events.append(name + " accept: ClientDisconnected")
+            m = await receive()
+            events.append("%s %s %s" % (name, m["type"], m.get("code")))
+            await send({"type": "websocket.send", "text": "late"})
+            events.append(name + " sent after the 500")
+            return
         while True:
             m = await receive()
             if m["type"] == "websocket.receive":
@@ -174,7 +191,7 @@ func waitEvent(t *testing.T, want string) {
 }
 
 // shutdownServer starts shutdownapp with one worker and grace, and an httptest server
-// in front of it. The test closes the Server itself; the cleanup closes it otherwise.
+// in front of it. The test stops the Server itself; the cleanup stops it otherwise.
 func shutdownServer(t *testing.T, grace time.Duration) (*asgi.Server, *httptest.Server) {
 	t.Helper()
 	shutdownEvents(t, true)
@@ -187,6 +204,14 @@ func shutdownServer(t *testing.T, grace time.Duration) (*asgi.Server, *httptest.
 		ctx, cancel := context.WithTimeout(context.Background(), lostAfter)
 		defer cancel()
 		s.Shutdown(ctx)
+		// A test that failed may leave its application waiting: let it go, and stop the
+		// worker before the next test, which shares shutdownapp's events and state.
+		shutdownSet(t, `go=True, accept=True`)
+		select {
+		case <-asyncClose(s):
+		case <-time.After(lostAfter):
+			t.Errorf("the cleanup's Close did not return within %v: an application still runs", lostAfter)
+		}
 	})
 	t.Cleanup(ts.Close)
 	return s, ts
@@ -437,25 +462,84 @@ func TestShutdownCutByContext(t *testing.T) {
 	}
 }
 
-// TestShutdownLateAccept: a WebSocket accepted during the grace (its handshake was past
-// the shutdown check, held at its post until the grace had begun) is closed with 1012 at
-// once, and its application receives websocket.disconnect (1012) and returns; Shutdown
-// waits for it, and for /stubborn, which returns once told to.
+// handshake is what a WebSocket dial got: the connection, or the status and body of the
+// answer that refused it.
+type handshake struct {
+	c      *websocket.Conn
+	status int
+	body   string
+	err    error
+}
+
+// dialAsync dials path on a goroutine; the channel gets what the handshake got.
+func dialAsync(ctx context.Context, ts *httptest.Server, path string) <-chan handshake {
+	ch := make(chan handshake, 1)
+	go func() {
+		c, resp, err := websocket.Dial(ctx, wsURL(ts, path), nil)
+		h := handshake{c: c, err: err}
+		if c == nil && resp != nil {
+			h.status = resp.StatusCode
+			if resp.Body != nil {
+				b, _ := io.ReadAll(resp.Body) // coder/websocket read it already
+				h.body = string(b)
+			}
+		}
+		ch <- h
+	}()
+	return ch
+}
+
+// want500 waits up to limit for a handshake's answer, and checks that it is uvicorn's
+// 500 for a handshake still waiting for its accept when the stop begins.
+func want500(t *testing.T, ch <-chan handshake, limit time.Duration, what string) {
+	t.Helper()
+	select {
+	case h := <-ch:
+		if h.c != nil {
+			h.c.CloseNow()
+			t.Fatalf("%s was accepted; want 500 (the stop answers a handshake not accepted yet)", what)
+		}
+		if h.status != http.StatusInternalServerError || h.body != "Internal Server Error" {
+			t.Fatalf("%s: status %d, body %q (%v); want 500 \"Internal Server Error\"", what, h.status, h.body, h.err)
+		}
+	case <-time.After(limit):
+		t.Fatalf("%s got no answer within %v; want a 500 at once", what, limit)
+	}
+}
+
+// wantLateAccept checks what shutdownapp recorded for name, a WebSocket whose handshake
+// the stop answered 500: its websocket.accept raised ClientDisconnected and receive
+// returned websocket.disconnect (1006), as under uvicorn, and the send that followed
+// raised ClientDisconnected again (the application let it through: logged nowhere,
+// as uvicorn's run_asgi takes it).
+func wantLateAccept(t *testing.T, name string) {
+	t.Helper()
+	waitEvent(t, name+" websocket.disconnect 1006")
+	ev := shutdownEvents(t, false)
+	want := []string{name + " accept: ClientDisconnected", name + " websocket.disconnect 1006"}
+	if i := slices.Index(ev, want[0]); i < 0 || !slices.Contains(ev[i:], want[1]) {
+		t.Errorf("events %q; want %q in order", ev, want)
+	}
+	if slices.Contains(ev, name+" sent after the 500") {
+		t.Errorf("events %q: a send after the 500 did not raise ClientDisconnected", ev)
+	}
+}
+
+// TestShutdownLateAccept: a handshake that reaches the worker during the grace (it was
+// past the shutdown check, held at its post until the grace had begun) is answered 500
+// at once, as uvicorn's shutdown answers one not accepted yet; stock accepts none
+// during the grace (it closes its listeners and shuts every connection down first). The
+// application's accept raises ClientDisconnected and receive returns
+// websocket.disconnect (1006); the ClientDisconnected it lets through is not logged.
+// Shutdown waits for /stubborn, which returns once told to.
 func TestShutdownLateAccept(t *testing.T) {
+	log := shutdownLog(t)
 	s, ts := shutdownServer(t, 0)
 	hold := asgi.HoldPass(s, false) // the first request: the late handshake
 	t.Cleanup(hold.Release)
 	ctx, cancel := context.WithTimeout(context.Background(), 2*lostAfter)
 	defer cancel()
-	type dialed struct {
-		c   *websocket.Conn
-		err error
-	}
-	late := make(chan dialed, 1)
-	go func() {
-		c, _, err := websocket.Dial(ctx, wsURL(ts, "/polite"), nil)
-		late <- dialed{c, err}
-	}()
+	late := dialAsync(ctx, ts, "/late")
 	select {
 	case <-hold.Held:
 	case <-time.After(lostAfter):
@@ -467,34 +551,80 @@ func TestShutdownLateAccept(t *testing.T) {
 	waitEvent(t, "stubborn disconnect 1012")
 	wantClose(t, ctx, c, "/stubborn")
 	hold.Release()
-	d := <-late // bounded: ctx
-	if d.err != nil {
-		t.Fatalf("the late handshake: %v", d.err)
-	}
-	defer d.c.CloseNow()
-	waitEvent(t, "polite disconnect 1012")
-	wantClose(t, ctx, d.c, "the WebSocket accepted during the grace")
-	waitEvent(t, "polite returned")
-	select {
-	case r := <-closed:
-		t.Fatalf("Shutdown returned (%v) while /stubborn still ran", r.err)
-	default:
-	}
-	if err := py.Do(func() error { return py.Exec("import shutdownapp\nshutdownapp.state['go'] = True") }); err != nil {
-		t.Fatal(err)
-	}
-	r := waitClose(t, closed, lostAfter, "/stubborn returned")
-	if r.err != nil {
-		t.Fatalf("Shutdown: %v", r.err)
-	}
+	want500(t, late, lostAfter, "the handshake that reached the worker during the grace")
+	wantLateAccept(t, "late")
+	stillWaiting(t, closed, 50*time.Millisecond, "while /stubborn still ran")
+	shutdownSet(t, `go=True`)
+	wantNil(t, waitClose(t, closed, lostAfter, "/stubborn returned"))
 	ev := shutdownEvents(t, false)
-	for _, want := range []string{"polite disconnect 1012", "polite returned", "stubborn returned"} {
-		if !slices.Contains(ev, want) {
-			t.Errorf("events %q; want %q", ev, want)
-		}
+	if !slices.Contains(ev, "stubborn returned") {
+		t.Errorf("events %q; want \"stubborn returned\"", ev)
 	}
 	if bad := matching(ev, "cancelled"); len(bad) > 0 {
 		t.Errorf("events %q: cancelled within the grace", bad)
+	}
+	if bad := matching(log(), "Exception in ASGI application"); len(bad) > 0 {
+		t.Errorf("logged %q; the ClientDisconnected the application let through is not an error", bad)
+	}
+}
+
+// TestShutdownConnectingWebSocket: a handshake still waiting for its accept when Shutdown
+// begins is answered 500 at once, as uvicorn's shutdown does (its WebSocket protocols'
+// shutdown), not when the application acts; Shutdown then waits for its task (no limit
+// on the grace). The application's accept, once it comes, raises ClientDisconnected and
+// receive returns websocket.disconnect (1006); it returns (the ClientDisconnected it lets
+// through is not logged), and the lifespan shutdown runs last.
+func TestShutdownConnectingWebSocket(t *testing.T) {
+	log := shutdownLog(t)
+	s, ts := shutdownServer(t, 0)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*lostAfter)
+	defer cancel()
+	late := dialAsync(ctx, ts, "/slowaccept")
+	waitEvent(t, "slowaccept connect")
+
+	closed := asyncShutdown(context.Background(), s)
+	want500(t, late, lostAfter, "the handshake CONNECTING at Shutdown")
+	stillWaiting(t, closed, 100*time.Millisecond, "while the application still ran")
+	if ev := shutdownEvents(t, false); !slices.Equal(ev, []string{"slowaccept connect"}) {
+		t.Fatalf("events %q before the application accepted; want only its connect", ev)
+	}
+	shutdownSet(t, `accept=True`)
+	wantLateAccept(t, "slowaccept")
+	wantNil(t, waitClose(t, closed, lostAfter, "the application returned"))
+	ev := shutdownEvents(t, false)
+	if len(ev) == 0 || ev[len(ev)-1] != "lifespan.shutdown" {
+		t.Errorf("events %q; want the lifespan shutdown last", ev)
+	}
+	if bad := matching(ev, "cancelled"); len(bad) > 0 {
+		t.Errorf("events %q: cancelled with no limit on the grace", bad)
+	}
+	if bad := matching(log(), "Exception in ASGI application"); len(bad) > 0 {
+		t.Errorf("logged %q; the ClientDisconnected the application let through is not an error", bad)
+	}
+}
+
+// TestCloseConnectingWebSocket: Close with no Shutdown answers a handshake still waiting
+// for its accept 500 at once too (Close shuts the WebSockets down as Shutdown does), not
+// when its task ends: /slowaccept ignores asyncio.run's cancellation until it is told to
+// accept, and the client has its 500 meanwhile. Its accept then raises
+// ClientDisconnected, and Close returns nil once it has returned, with no lifespan
+// shutdown.
+func TestCloseConnectingWebSocket(t *testing.T) {
+	s, ts := shutdownServer(t, 0)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*lostAfter)
+	defer cancel()
+	late := dialAsync(ctx, ts, "/slowaccept")
+	waitEvent(t, "slowaccept connect")
+
+	closed := asyncClose(s)
+	want500(t, late, lostAfter, "the handshake CONNECTING at Close")
+	waitEvent(t, "slowaccept cancelled") // asyncio.run's, ignored
+	stillWaiting(t, closed, 50*time.Millisecond, "while the application ignored its cancellation")
+	shutdownSet(t, `accept=True`)
+	wantLateAccept(t, "slowaccept")
+	wantNil(t, waitClose(t, closed, lostAfter, "the application returned"))
+	if ev := shutdownEvents(t, false); slices.Contains(ev, "lifespan.shutdown") {
+		t.Errorf("events %q: the lifespan shutdown ran; Close skips it", ev)
 	}
 }
 

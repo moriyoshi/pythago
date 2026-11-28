@@ -2,8 +2,11 @@ package asgi_test
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"net/http"
+	"runtime"
+	"strconv"
 	"testing"
 	"time"
 
@@ -98,6 +101,58 @@ func TestInlineAllocs(t *testing.T) {
 	}
 }
 
+// TestInlineAllocsHeadFlush: Options.HeadFlush costs an inline request no allocation in
+// "first-body" and "suspend" mode (the head goes with the body, nothing suspends);
+// "immediate" sends the head in a call of its own.
+func TestInlineAllocsHeadFlush(t *testing.T) {
+	for _, mode := range []string{"first-body", "suspend", "immediate"} {
+		t.Run(mode, func(t *testing.T) {
+			s, err := asgi.New("allocapp:app", asgi.Options{Workers: 1, HeadFlush: mode})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s.Shutdown(context.Background())
+			r := allocRequest()
+			w := &discardWriter{h: http.Header{}}
+			for range 100 {
+				serveAlloc(t, s, r, w)
+			}
+			if err := asgi.WaitIdle(s, 10*time.Second); err != nil {
+				t.Fatal(err)
+			}
+			got := testing.AllocsPerRun(2000, func() { serveAlloc(t, s, r, w) })
+			t.Logf("allocations per inline request: %v", got)
+			if mode != "immediate" && got > maxInlineAllocs {
+				t.Errorf("an inline request allocates %v times, want at most %d", got, maxInlineAllocs)
+			}
+		})
+	}
+}
+
+// BenchmarkInlineRequestHeadFlush is BenchmarkInlineRequest in each Options.HeadFlush
+// mode.
+func BenchmarkInlineRequestHeadFlush(b *testing.B) {
+	for _, lt := range []bool{false, true} {
+		for _, mode := range []string{"first-body", "suspend", "immediate"} {
+			b.Run(fmt.Sprintf("LoopThread=%v/%s", lt, mode), func(b *testing.B) {
+				s, err := asgi.New("allocapp:app", asgi.Options{Workers: 1, LoopThread: lt, HeadFlush: mode})
+				if err != nil {
+					b.Fatal(err)
+				}
+				defer s.Shutdown(context.Background())
+				r := allocRequest()
+				w := &discardWriter{h: http.Header{}}
+				serveAlloc(b, s, r, w)
+				asgi.WaitIdle(s, 10*time.Second)
+				b.ReportAllocs()
+				for b.Loop() {
+					serveAlloc(b, s, r, w)
+				}
+			})
+		}
+	}
+}
+
 func BenchmarkInlineRequest(b *testing.B) {
 	s, err := asgi.New("allocapp:app", asgi.Options{Workers: 1})
 	if err != nil {
@@ -111,5 +166,146 @@ func BenchmarkInlineRequest(b *testing.B) {
 	b.ReportAllocs()
 	for b.Loop() {
 		serveAlloc(b, s, r, w)
+	}
+}
+
+// allocstream streams ?n small SSE events (more_body, 30-odd bytes each, made before the
+// request so that Python's own work stays out of the count) and ends; ?burst sends them
+// back to back, otherwise it suspends after each one (asyncio.sleep(0)), as a stream of
+// events spaced in time does: the response's goroutine writes each before the next.
+const allocstream = `
+import asyncio
+from urllib.parse import parse_qs
+
+HEAD = {"type": "http.response.start", "status": 200,
+        "headers": [(b"content-type", b"text/event-stream")]}
+END = {"type": "http.response.body", "body": b""}
+EVENTS = [{"type": "http.response.body", "body": b"data: %08d 0123456789abcdef\n\n" % i,
+           "more_body": True} for i in range(1024)]
+
+async def app(scope, receive, send):
+    if scope["type"] == "lifespan":
+        while True:
+            m = await receive()
+            if m["type"] == "lifespan.startup":
+                await send({"type": "lifespan.startup.complete"})
+            else:
+                await send({"type": "lifespan.shutdown.complete"})
+                return
+    q = parse_qs(scope["query_string"].decode())
+    n = int(q["n"][0])
+    burst = "burst" in q
+    await send(HEAD)
+    for i in range(n):
+        await send(EVENTS[i & 1023])
+        if not burst:
+            await asyncio.sleep(0)
+    await send(END)
+`
+
+// flushWriter is a discardWriter that can flush, as net/http's writers can: ServeHTTP
+// flushes after each more_body chunk. A slow one sleeps every 256 writes, as a client
+// that reads slower than the application sends: the queue fills to HighWater, and
+// send() waits for it to drain.
+type flushWriter struct {
+	discardWriter
+	slow   bool
+	writes int
+}
+
+func (w *flushWriter) Flush() {}
+
+func (w *flushWriter) Write(b []byte) (int, error) {
+	if w.writes++; w.slow && w.writes%256 == 0 {
+		time.Sleep(200 * time.Microsecond)
+	}
+	return w.discardWriter.Write(b)
+}
+
+// streamEvents serves one /?n=n[&burst] of allocstream into w.
+func streamEvents(t testing.TB, s *asgi.Server, n int, burst bool, w *flushWriter) {
+	r := allocRequest()
+	r.URL.RawQuery = "n=" + strconv.Itoa(n)
+	if burst {
+		r.URL.RawQuery += "&burst=1"
+	}
+	clear(w.h)
+	w.status, w.n = 0, 0
+	s.ServeHTTP(w, r)
+	if w.status != 200 || w.n != n*len("data: 00000000 0123456789abcdef\n\n") {
+		t.Fatalf("status %d, %d body bytes; want 200 and %d events", w.status, w.n, n)
+	}
+}
+
+// maxEventAllocs is what one small more_body event of a stream allocates in Go, by
+// burst, as measured. In a burst, nothing: the chunk is copied into the request's chunk
+// ring (it was 1, the chunk's copy). Paced, the 4 are the loop iteration's that
+// each suspension costs, not the event's: aio's poll converts its result (py.From: the
+// object, its cleanup, and the list) whether or not it holds events.
+var maxEventAllocs = map[bool]float64{false: 4.1, true: 0.1}
+
+// maxEventBytes bounds the bytes allocated per event in a burst (of 100000 events: the
+// queue's two arrays and the chunk ring grow once per response, to about 1.3 MB),
+// measured at 10-30. It was about 400: the chunk's copy (48) and, mostly, the queue's
+// arrays, grown anew each time the response's goroutine took the queue (a burst queues
+// up to HighWater: 2000 actions of these events); the response now keeps both arrays
+// while they are used (about 200 when it dropped one at the first small batch).
+const maxEventBytes = 100
+
+// TestStreamEventAllocs pins the Go allocations per event of a stream of small
+// more_body events (SSE), inline and on the loop thread, paced and in a burst, to a fast
+// client and, in a burst, to a slow one (backpressure: the queue's arrays are reused).
+func TestStreamEventAllocs(t *testing.T) {
+	const n = 100000
+	for _, lt := range []bool{false, true} {
+		for _, c := range []struct{ burst, slow bool }{{false, false}, {true, false}, {true, true}} {
+			t.Run(fmt.Sprintf("LoopThread=%v/burst=%v/slow=%v", lt, c.burst, c.slow), func(t *testing.T) {
+				s, err := asgi.New("allocstream:app", asgi.Options{Workers: 1, LoopThread: lt})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer s.Shutdown(context.Background())
+				w := &flushWriter{discardWriter: discardWriter{h: http.Header{}}, slow: c.slow}
+				streamEvents(t, s, 2000, c.burst, w) // warm
+				got := testing.AllocsPerRun(2, func() { streamEvents(t, s, n, c.burst, w) }) / n
+				// Bytes at the test's GOMAXPROCS (AllocsPerRun sets 1): with the
+				// response's goroutine and Python running at once, the batches it takes
+				// alternate in size, which the queue's arrays must survive.
+				var before, after runtime.MemStats
+				runtime.ReadMemStats(&before)
+				streamEvents(t, s, n, c.burst, w)
+				streamEvents(t, s, n, c.burst, w)
+				runtime.ReadMemStats(&after)
+				bytes := float64(after.TotalAlloc-before.TotalAlloc) / (2 * n)
+				t.Logf("allocations per event: %.3f, %.1f bytes (GOMAXPROCS %d)", got, bytes, runtime.GOMAXPROCS(0))
+				if got > maxEventAllocs[c.burst] {
+					t.Errorf("an event allocates %.3f times, want at most %v (go test -run TestStreamEventAllocs -memprofile m -memprofilerate 1 shows where)",
+						got, maxEventAllocs[c.burst])
+				}
+				if c.burst && bytes > maxEventBytes {
+					t.Errorf("an event allocates %.1f bytes, want at most %d (-memprofile shows where)", bytes, maxEventBytes)
+				}
+			})
+		}
+	}
+}
+
+// BenchmarkStreamEvents streams b.N small events in one response; per op is per event.
+func BenchmarkStreamEvents(b *testing.B) {
+	for _, lt := range []bool{false, true} {
+		for _, burst := range []bool{false, true} {
+			b.Run(fmt.Sprintf("LoopThread=%v/burst=%v", lt, burst), func(b *testing.B) {
+				s, err := asgi.New("allocstream:app", asgi.Options{Workers: 1, LoopThread: lt})
+				if err != nil {
+					b.Fatal(err)
+				}
+				defer s.Shutdown(context.Background())
+				w := &flushWriter{discardWriter: discardWriter{h: http.Header{}}}
+				streamEvents(b, s, 2000, burst, w)
+				b.ReportAllocs()
+				b.ResetTimer()
+				streamEvents(b, s, b.N, burst, w)
+			})
+		}
 	}
 }

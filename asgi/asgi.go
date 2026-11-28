@@ -31,6 +31,28 @@
 // stop. Both return once the workers' threads have exited, so py.Finalize may follow,
 // and both may be called again, in any order (defer srv.Close() next to an explicit
 // Shutdown is fine).
+//
+// Go owns the process's signals, so an application that learns of the stop by hooking
+// uvicorn's (its Server.handle_exit, or the SIGTERM handler) never does. Options.StopHook
+// names a callable each worker calls as the stop begins, before anything is closed or
+// waited for. sse-starlette's EventSourceResponse streams, for one, run until the client
+// leaves unless sse_starlette.sse.AppStatus.should_exit is set; with
+//
+//	# app.py
+//	from sse_starlette.sse import AppStatus
+//
+//	def stopping():
+//	    AppStatus.should_exit = True
+//
+// and asgi.Options{StopHook: "app:stopping"}, Shutdown ends them as uvicorn's first Ctrl+C
+// does, and their tasks return within the grace.
+//
+// The scope's spec_version is 2.4: once the client has gone away, send() raises
+// pythago_asgi.ClientDisconnected (an OSError), for HTTP as for WebSockets, which is how
+// Starlette's StreamingResponse stops its generator. It is not logged as the
+// application's error, nor is an exception raised in direct response to it (its
+// __cause__ or __context__), as Starlette's ClientDisconnect is; one raised while that is
+// handled is.
 package asgi
 
 import (
@@ -118,7 +140,43 @@ type Options struct {
 	// does: Shutdown waits for them until its ctx ends. A negative grace cancels them at
 	// once (open WebSockets still get their 1012 close and websocket.disconnect first).
 	ShutdownGrace time.Duration
+	// StopHook names a Python callable, "module:attribute" as the application is named,
+	// that tells the application the server is stopping: each worker imports it as it
+	// starts (an import error fails New) and calls it, with no arguments, on its event
+	// loop as the stop begins (Shutdown, or Close without one), before anything else:
+	// before its WebSockets are closed and before it waits for any task. That is where
+	// uvicorn's signal handler would have told the application (see the package doc).
+	// The hook runs once per worker, so it must be idempotent when shared state is all
+	// it sets. If it returns an awaitable, Shutdown awaits it within ShutdownGrace (or
+	// until its ctx ends) and cancels it if it has not completed by then, before it
+	// waits for the tasks with what is left of the grace; Close does not wait for it,
+	// and it is cancelled with the tasks. What the hook raises is logged, and the stop
+	// goes on.
+	StopHook string
+	// HeadFlush is when the head of an HTTP response (http.response.start) is sent:
+	//
+	//   - "first-body" (the default): held until the first http.response.body (or
+	//     pathsend), and sent with it in one call. An application that fails before its
+	//     first body can still be answered 500, but a streaming response's headers reach
+	//     the client only with its first chunk: an SSE stream's with its first event.
+	//   - "suspend": as "first-body", except that a head still held when the
+	//     application's task suspends (awaits something not ready) is sent then; a
+	//     response that starts and sends its body without suspending goes in one call as
+	//     with "first-body". A worker checks once per batch of inline requests or loop
+	//     iteration, not per request. The choice for SSE and other streams; it costs a
+	//     few percent of plain-request throughput (more on the loop thread, which takes
+	//     an extra loop iteration per batch), which is why it is not the default.
+	//   - "immediate": sent at http.response.start, as uvicorn and hypercorn send it.
+	//
+	// Once the head has been sent, a failure can only cut the response off (as uvicorn
+	// cuts it), not answer 500. A pathsend that follows a head already sent has no
+	// Content-Length of its own (one the application declared must match the file), so
+	// on HTTP/1.1 it is chunked and not sent with sendfile.
+	HeadFlush string
 }
+
+// headFlushModes maps Options.HeadFlush to pythago_asgi's _HEAD_* values.
+var headFlushModes = map[string]int{"": 0, "first-body": 0, "suspend": 1, "immediate": 2}
 
 // Server serves an ASGI application. It is an http.Handler.
 //
@@ -733,6 +791,13 @@ func New(app string, opts Options) (*Server, error) {
 	if opts.WebSocketMaxMessage <= 0 {
 		opts.WebSocketMaxMessage = 16 << 20
 	}
+	headFlush, ok := headFlushModes[opts.HeadFlush]
+	if !ok {
+		return nil, fmt.Errorf("asgi: Options.HeadFlush %q is not \"first-body\", \"suspend\" or \"immediate\"", opts.HeadFlush)
+	}
+	if opts.StopHook != "" && !strings.Contains(opts.StopHook, ":") {
+		return nil, fmt.Errorf("asgi: Options.StopHook %q is not \"module:attribute\"", opts.StopHook)
+	}
 	roots, err := openRoots(opts.PathSendRoots)
 	if err != nil {
 		return nil, err
@@ -754,7 +819,8 @@ func New(app string, opts Options) (*Server, error) {
 			return err
 		}
 		defer m.Close()
-		r, err := m.CallMethod("start", s.id, app, opts.Workers, opts.RootPath, opts.Lifespan)
+		r, err := m.CallMethod("start", s.id, app, opts.Workers, opts.RootPath, opts.Lifespan,
+			opts.StopHook, headFlush)
 		r.Close()
 		return err
 	})
@@ -788,9 +854,13 @@ func (s *Server) unregister() {
 //   - Requests that arrive once Shutdown has begun, or that reach a worker after its loop
 //     closed (still reading their first body chunk, or queued behind it), are answered
 //     503.
+//   - Each worker calls Options.StopHook, if set, and awaits what it returns within
+//     the grace.
 //   - Each open WebSocket is closed with 1012 (Service Restart), and its application
-//     receives websocket.disconnect with code 1012; one accepted during the grace that
-//     follows is closed so at once.
+//     receives websocket.disconnect with code 1012. A handshake not accepted yet, or
+//     one that reaches its worker during the grace that follows, is answered 500 at
+//     once; the application's websocket.accept then raises ClientDisconnected, and
+//     receive returns websocket.disconnect with code 1006.
 //   - The tasks of running requests and WebSockets are given Options.ShutdownGrace (no
 //     limit by default) to return on their own; those still running then, or when ctx
 //     ends, are cancelled. A cancelled request is answered 500 or cut off; stop the
@@ -820,12 +890,13 @@ func (s *Server) Shutdown(ctx context.Context) error {
 
 // Close stops the server at once, as uvicorn's second Ctrl+C does, and returns once the
 // workers' threads have exited, so py.Finalize may follow. With no Shutdown begun, it
-// stops accepting requests (503) and closes each open WebSocket with 1012, as Shutdown
-// does (websocket.disconnect, 1012, is queued for its application, whose task is
-// cancelled before it can act on it), but gives no grace and skips the lifespan
-// shutdown. During a Shutdown (one in progress, or one whose ctx
-// ended), it ends that Shutdown's grace at once and skips, or abandons if it has begun,
-// the lifespan shutdown. Either way the tasks still running are cancelled as the workers
+// stops accepting requests (503), calls Options.StopHook (without waiting for what it
+// returns), closes each open WebSocket with 1012 and answers each handshake not accepted
+// yet 500, as Shutdown does (websocket.disconnect, 1012, is
+// queued for its application, whose task is cancelled before it can act on it), but
+// gives no grace and skips the lifespan shutdown. During a Shutdown (one in progress,
+// or one whose ctx ended), it ends that Shutdown's grace at once and skips, or abandons
+// if it has begun, the lifespan shutdown. Either way the tasks still running are cancelled as the workers
 // stop (asyncio.run's teardown), which answers a running HTTP request 500 or cuts it
 // off and logs each.
 //
@@ -1078,13 +1149,18 @@ const (
 )
 
 type action struct {
-	kind     actionKind
-	status   int
-	headers  [][2]string // checked: see fields.go
-	data     []byte
-	obj      *py.Object // the bytes object data aliases; released on the loop thread
-	more     bool       // actBody: more body follows; actTrailers: more trailers follow
-	trailers bool       // actStart: the response ends with trailers
+	kind    actionKind
+	status  int
+	headers [][2]string // checked: see fields.go
+	data    []byte
+	obj     *py.Object // the bytes object data aliases; released on the loop thread
+	// actBody: more body follows; actTrailers: more trailers follow; actStart: send the
+	// head now, without waiting for a body (Options.HeadFlush)
+	more     bool
+	trailers bool // actStart: the response ends with trailers
+	// actBody: data is from the request's chunk ring, which its writer gives back
+	// (written) with this token (0: not)
+	ring uint32
 
 	file *os.File // actPathSend: the opened file, closed once sent
 	size int64
@@ -1113,19 +1189,27 @@ type request struct {
 	// (ServeHTTP, the inline holder, _pythago_asgi calls) may take at once.
 	mem *requestMem
 
-	mu       sync.Mutex
-	queue    []action
-	queued   int  // response bytes queued and not yet written
-	draining bool // send() waits for queued to fall to the low-water mark
-	dead     bool // the handler returned: Python's actions are dropped
+	mu    sync.Mutex
+	queue []action
+	// spare is the response's goroutine's: queue's other array, which it swaps in as it
+	// takes the queue (Python queues into one array while it performs the other's)
+	spare    []action
+	quiet    int       // the response's goroutine's: swaps in a row that used little of their array
+	ring     chunkRing // small body chunks after the first (bodyAction)
+	queued   int       // response bytes queued and not yet written
+	draining bool      // send() waits for queued to fall to the low-water mark
+	dead     bool      // the handler returned: Python's actions are dropped
 	kick     chan struct{}
 	// passed: ServeHTTP is passing the request to wk (submit or the post), and checks
 	// whether wk detached only after it set this; before, it may still go to another
 	// worker (reassign), and detachWorker's walk leaves it alone.
 	passed atomic.Bool
 
-	offered       bool // trailers were offered (the scope's http.response.trailers)
-	trailerFields int  // trailer fields and bytes sent so far, against the limits
+	offered bool // trailers were offered (the scope's http.response.trailers)
+	// headLength is the Content-Length of a head sent before any body (Options.HeadFlush),
+	// -1 for none, which a pathsend that follows checks (pathFileAction).
+	headLength    int64
+	trailerFields int // trailer fields and bytes sent so far, against the limits
 	trailerSize   int
 
 	subprotocols []string      // WebSocket: the client's offers
@@ -1310,7 +1394,8 @@ func (q *request) readPosted(lease *bodyLease, body io.Reader, size int) (any, b
 }
 
 // requests are the scopes of HTTP requests. Recycling keeps the kick channel (drained),
-// the scope, the lanes (reset) and the queue's first array.
+// the scope and the lanes (reset). Its queue arrays are not kept: keeping them measured
+// no faster (journal "SSE fixes").
 var requests = arena.NewPool(func(q *request) {
 	select { // a kick nobody took
 	case <-q.kick:
@@ -1607,7 +1692,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		q.mu.Lock()
 		acts := q.queue
-		q.queue = nil
+		q.queue, q.spare = q.spare, nil // Python queues into the other array meanwhile
 		q.mu.Unlock()
 		for i, a := range acts {
 			switch a.kind {
@@ -1626,6 +1711,13 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				status = a.status
 				trailers = a.trailers
 				started = true
+				if a.more { // sent now (Options.HeadFlush)
+					w.WriteHeader(status)
+					status = 0
+					if f, ok := w.(http.Flusher); ok {
+						f.Flush()
+					}
+				}
 			case actBody:
 				if status != 0 {
 					w.WriteHeader(status)
@@ -1646,7 +1738,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				if a.obj != nil {
 					wk.release(a.obj)
 				}
-				q.written(len(a.data))
+				q.written(len(a.data), a.ring)
 				if err != nil {
 					releaseRest(wk, acts[i+1:])
 					wk.loop.Post(wk.token, py.Tuple{"x", q.h})
@@ -1736,15 +1828,30 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-		// All done: the next actions can go into this array again.
-		clear(acts)
-		q.mu.Lock()
-		if q.queue == nil {
-			q.queue = acts[:0]
+		// All done: the next swap gives this array back to Python. A burst of small
+		// chunks grows the two arrays to what it queues between two swaps (up to
+		// HighWater's worth), and they are kept while it goes on, also while it
+		// alternates large and small batches (backpressure); once maxQuiet swaps in a
+		// row used little of them, the stream has calmed down, and it drops them.
+		if c := cap(acts); c > minKeptActions && len(acts) < c/8 {
+			if q.quiet++; q.quiet >= maxQuiet {
+				q.quiet = 0
+				continue
+			}
+		} else {
+			q.quiet = 0
 		}
-		q.mu.Unlock()
+		clear(acts)
+		q.spare = acts[:0]
 	}
 }
+
+// A response keeps a queue array of up to minKeptActions however little it uses it, and
+// a larger one until maxQuiet swaps in a row used less than an eighth of their array.
+const (
+	minKeptActions = 64
+	maxQuiet       = 32
+)
 
 // unavailable answers a request the server does not serve because it is shutting down.
 func unavailable(w http.ResponseWriter) {
@@ -1807,9 +1914,13 @@ func (s *Server) finish(q *request) {
 	q.unref()
 }
 
-// written accounts for body bytes sent, and tells a waiting send() when enough drained.
-func (q *request) written(n int) {
+// written accounts for body bytes sent, and tells a waiting send() when enough drained;
+// ring gives back their room in the chunk ring (action.ring).
+func (q *request) written(n int, ring uint32) {
 	q.mu.Lock()
+	if ring != 0 {
+		q.ring.give(ring)
+	}
 	q.queued -= n
 	wake := q.draining && q.queued <= q.srv.opts.HighWater/4
 	if wake {
@@ -2096,14 +2207,24 @@ func bodyAction(q *request, data, more *py.Object) (action, error) {
 		case len(b) > 0:
 			// Copying a small body is cheaper than holding the object: a reference,
 			// a GC cleanup and a release on the worker's thread later. The first chunk
-			// is copied into the request's memory; later ones (a stream may send many)
-			// into memory of their own, which the request would keep until it ends.
+			// is copied into the request's memory; later ones (a stream may send many),
+			// which that memory would keep until the request ends, into its chunk ring,
+			// which they leave as they are written, or memory of their own if it is
+			// full.
 			if q.bodyTaken.CompareAndSwap(false, true) {
 				act.data = q.mem.bytes.Take(len(b))
-				copy(act.data, b)
 			} else {
-				act.data = append([]byte(nil), b...)
+				q.mu.Lock()
+				// Room for all that may be queued, and what wrapping skips.
+				buf, end, ok := q.ring.take(len(b), q.srv.opts.HighWater+3*maxCopiedBody)
+				q.mu.Unlock()
+				if ok {
+					act.data, act.ring = buf, end
+				} else {
+					act.data = make([]byte, len(b))
+				}
 			}
+			copy(act.data, b)
 		}
 	} else if act.data, err = data.Bytes(); err != nil { // bytearray, memoryview: copied
 		return action{}, err
@@ -2203,7 +2324,8 @@ func module() map[string]any {
 			}
 			return s.stopped(int(i), attached), nil
 		}),
-		// start(server, h, status, headers, count, trailers)
+		// start(server, h, status, headers, count, trailers[, flush]): flush sends the
+		// head now, before any body (Options.HeadFlush).
 		"start": py.Func(func(a []*py.Object, _ py.Kwargs) (any, error) {
 			q := reqOf(a)
 			if q == nil {
@@ -2213,6 +2335,14 @@ func module() map[string]any {
 			st, err := startAction(q, a[2], a[3], a[4], a[5])
 			if err != nil {
 				return nil, err
+			}
+			if len(a) > 6 {
+				if st.more, err = a[6].Truth(); err != nil {
+					return nil, err
+				}
+				if st.more {
+					q.headLength = declaredLength(st.headers)
+				}
 			}
 			q.push(st)
 			return nil, nil
@@ -2331,6 +2461,21 @@ func module() map[string]any {
 				return nil, err
 			}
 			q.push(st)
+			q.push(ps)
+			return nil, nil
+		}),
+		// pathsend_file(server, h, path): the file at path as the whole body, after a head
+		// sent already (Options.HeadFlush).
+		"pathsend_file": py.Func(func(a []*py.Object, _ py.Kwargs) (any, error) {
+			q := reqOf(a)
+			if q == nil {
+				return nil, nil
+			}
+			defer q.unref()
+			ps, err := pathFileAction(q, a[2])
+			if err != nil {
+				return nil, err
+			}
 			q.push(ps)
 			return nil, nil
 		}),

@@ -118,6 +118,10 @@ func TestMain(m *testing.M) {
 			fmt.Println("stdlib override:", err)
 			os.Exit(1)
 		}
+		if err := filesOverride(&cfg); err != nil { // PYTHAGO_TEST_FILES
+			fmt.Println("files override:", err)
+			os.Exit(1)
+		}
 		os.Exit(py.Main(cfg, os.Args))
 	}
 	env, err := os.MkdirTemp("", "pythago-py-test-env-")

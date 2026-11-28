@@ -1,7 +1,8 @@
 // Command asgiserve serves an ASGI application with package asgi behind net/http, like
 // `uvicorn module:app`:
 //
-//	asgiserve [-addr 127.0.0.1:8000] [-app-dir dir] [-workers n] [-loop-thread] [-processes n] [-cert c -key k] module:app
+//	asgiserve [-addr 127.0.0.1:8000] [-app-dir dir] [-workers n] [-loop-thread] [-processes n] [-cert c -key k]
+//	          [-timeout-graceful-shutdown s] [-stop-hook module:attr] [-head-flush mode] module:app
 //
 // With -processes n above 1, the process listens and supervises n copies of itself that
 // serve the listener (workers.Spawn); Python runs only in those.
@@ -12,7 +13,13 @@
 // The first SIGINT or SIGTERM (or, in a worker on Windows, the supervisor's stop request)
 // shuts down gracefully, as uvicorn: http.Server.Shutdown drains HTTP requests, and
 // asgi.Server.Shutdown closes WebSockets (1012) and waits for running tasks with no
-// limit. A second SIGINT forces it, as uvicorn's second Ctrl+C: asgi.Server.Close
+// limit, or for -timeout-graceful-shutdown seconds (uvicorn's flag: asgi.Options.ShutdownGrace;
+// 0 cancels them at once) before it cancels them. -stop-hook names a callable each
+// worker calls as the stop begins (asgi.Options.StopHook), which is how an application
+// that hooks uvicorn's signal handling learns of it here: sse-starlette's streams end
+// with -stop-hook mod:f where f sets sse_starlette.sse.AppStatus.should_exit = True.
+// -head-flush is asgi.Options.HeadFlush: first-body (the default), suspend or immediate.
+// A second SIGINT forces it, as uvicorn's second Ctrl+C: asgi.Server.Close
 // cancels what still runs (a running HTTP request is answered 500) and skips the
 // lifespan shutdown, and once asgi's Shutdown has returned, http.Server.Close cuts the
 // connections http.Server.Shutdown still drains. A SIGTERM never forces: a terminal's Ctrl+C reaches the -processes workers
@@ -26,6 +33,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"log"
 	"net"
@@ -58,6 +66,23 @@ func main() {
 	processes := flag.Int("processes", 1, "worker processes sharing the listener (workers.Spawn); the first process only supervises")
 	cpuprofile := flag.String("cpuprofile", "", "write a Go CPU profile (all threads, Python's time as cgocall) until exit")
 	fusedBytes := flag.Int("fused-bytes", 0, "py.Config.FusedBytes: request bodies in Go-owned bytes objects, with at most this many bytes of chunks (0: off)")
+	var grace time.Duration // asgi.Options.ShutdownGrace: 0, no limit, unless the flag is given
+	flag.Func("timeout-graceful-shutdown", "seconds the graceful shutdown waits for running tasks before it cancels them (uvicorn's flag; default: no limit, 0: cancel at once)", func(v string) error {
+		secs, err := strconv.ParseFloat(v, 64)
+		switch {
+		case err != nil:
+			return err
+		case secs < 0:
+			return errors.New("negative")
+		case secs == 0:
+			grace = -1 // ShutdownGrace's "cancel at once"
+		default:
+			grace = max(time.Duration(secs*float64(time.Second)), 1) // 0 would be "no limit"
+		}
+		return nil
+	})
+	stopHook := flag.String("stop-hook", "", "module:attr of a callable each worker calls as the shutdown begins (asgi.Options.StopHook)")
+	headFlush := flag.String("head-flush", "", "when a response head is sent: first-body (default), suspend or immediate (asgi.Options.HeadFlush)")
 	flag.Parse()
 	cfg.FusedBytes = *fusedBytes
 	if flag.NArg() != 1 {
@@ -95,7 +120,8 @@ func main() {
 	if err := py.Init(cfg); err != nil {
 		log.Fatal(err)
 	}
-	srv, err := asgi.New(flag.Arg(0), asgi.Options{Workers: *loops, LoopThread: *loopThread})
+	srv, err := asgi.New(flag.Arg(0), asgi.Options{Workers: *loops, LoopThread: *loopThread,
+		ShutdownGrace: grace, StopHook: *stopHook, HeadFlush: *headFlush})
 	if err != nil {
 		log.Fatal(err)
 	}

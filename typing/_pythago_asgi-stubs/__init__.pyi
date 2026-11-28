@@ -18,8 +18,11 @@ def detach(server: int, index: int, attached: bool, /) -> bool:
     """The worker stopped (attached: it had attached). Returns whether its thread starts
     a new worker (a restart: it stopped without Server.Shutdown or Close)."""
 
-def start(server: int, h: int, status: int, headers: Buffer, count: int, trailers: bool, /) -> None:
-    """The response head alone (http.response.start)."""
+def start(
+    server: int, h: int, status: int, headers: Buffer, count: int, trailers: bool, flush: bool = False, /
+) -> None:
+    """The response head alone (http.response.start); flush sends it now, before any
+    body (Options.HeadFlush)."""
 
 def body(server: int, h: int, data: Buffer, more: bool, /) -> bool:
     """A body chunk; returns whether send() should wait for the client (a drain event)."""
@@ -42,6 +45,9 @@ def ws_ack(server: int, h: int, /) -> None:
 
 def pathsend(server: int, h: int, status: int, headers: Buffer, count: int, trailers: bool, path: str, /) -> None:
     """The held head, and the file at path as the whole body."""
+
+def pathsend_file(server: int, h: int, path: str, /) -> None:
+    """The file at path as the whole body, after a head sent already (Options.HeadFlush)."""
 
 def want_body(server: int, h: int, /) -> None:
     """Read the next request body chunk."""

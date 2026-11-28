@@ -72,6 +72,9 @@ async def app(scope, receive, send):
         raise
 `
 
+// errStartFailed begins startApp's failure when asgiserve exits before it serves.
+const errStartFailed = "start failed"
+
 // lostAfter bounds every wait for something that should happen.
 const lostAfter = 10 * time.Second
 
@@ -86,8 +89,15 @@ type server struct {
 
 func start(t *testing.T, args ...string) *server {
 	t.Helper()
+	return startApp(t, app, nil, args...)
+}
+
+// startApp is start serving src as app.py, with env added to the environment. It fails
+// the test with errStartFailed's message if the process exits before it serves.
+func startApp(t *testing.T, src string, env []string, args ...string) *server {
+	t.Helper()
 	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "app.py"), []byte(app), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "app.py"), []byte(src), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	l, err := net.Listen("tcp", "127.0.0.1:0")
@@ -100,7 +110,7 @@ func start(t *testing.T, args ...string) *server {
 	// One event loop per process: each has its own lifespan, and an idle one's shutdown
 	// runs (and prints) at the first signal.
 	s.cmd = exec.Command(os.Args[0], append(append([]string{"-addr", addr, "-app-dir", dir, "-workers", "1"}, args...), "app:app")...)
-	s.cmd.Env = append(os.Environ(), asgiserveEnv+"=1")
+	s.cmd.Env = append(append(os.Environ(), asgiserveEnv+"=1"), env...)
 	s.cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true} // signalled as a group (group)
 	pr, pw := io.Pipe()
 	s.cmd.Stdout, s.cmd.Stderr = pw, pw
@@ -132,7 +142,12 @@ func start(t *testing.T, args ...string) *server {
 		if time.Now().After(deadline) {
 			t.Fatalf("asgiserve not serving within %v: %v", lostAfter, err)
 		}
-		time.Sleep(20 * time.Millisecond)
+		select {
+		case err := <-s.done:
+			s.done <- err
+			t.Fatalf("%s: asgiserve exited (%v) before it served:\n%s", errStartFailed, err, s.output())
+		case <-time.After(20 * time.Millisecond):
+		}
 	}
 	return s
 }

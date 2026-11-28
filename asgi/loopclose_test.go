@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -21,12 +22,45 @@ import (
 // and keeps the loop open until a late handshake's task has answered (state["late"]),
 // then lets the cancellation through. /late-accept accepts and waits, /late-deny starts
 // a denial response (its head and a first body chunk reach Go, which holds them in its
-// buffer) and waits; neither ever ends. HTTP requests are answered "ok " and
-// their body.
+// buffer) and waits; neither ever ends. HTTP /late-http reads its body and waits for
+// the disconnect, forever; other HTTP requests are answered "ok " and their body.
+//
+// watch and collected observe the garbage collection of what a closed loop left
+// (collectedOutlived).
 const closeapp = `
-import asyncio
+import asyncio, gc, logging, sys
 
 state = {}
+log = []
+
+class Capture(logging.Handler):
+    def emit(self, record):
+        exc = record.exc_info[1] if record.exc_info else None
+        log.append("%s: %s%s" % (record.name, record.getMessage(),
+                                 "" if exc is None else " [%s]" % type(exc).__name__))
+
+capture = Capture()
+_loggers = ("pythago.asgi", "asyncio")
+
+def _unraisable(u):
+    log.append("unraisable: %r in %r" % (u.exc_value, u.object))
+
+def watch():
+    log.clear()
+    for name in _loggers:
+        logging.getLogger(name).addHandler(capture)
+    state["hook"] = sys.unraisablehook
+    sys.unraisablehook = _unraisable
+
+def collected():
+    # state["late"], an Event bound to the closed loop, would keep the loop alive, and
+    # through its handlers the worker and the pending task.
+    state.pop("late", None)
+    gc.collect()
+    for name in _loggers:
+        logging.getLogger(name).removeHandler(capture)
+    sys.unraisablehook = state.pop("hook")
+    return "\x1e".join(log)
 
 async def app(scope, receive, send):
     if scope["type"] == "lifespan":
@@ -38,6 +72,10 @@ async def app(scope, receive, send):
                 await send({"type": "lifespan.shutdown.complete"})
                 return
     if scope["type"] == "http":
+        if scope["path"] == "/late-http":
+            await receive()  # the (empty) body
+            state["late"].set()
+            await receive()  # waits for a disconnect that never comes
         body = b""
         while True:
             m = await receive()
@@ -88,23 +126,28 @@ async def app(scope, receive, send):
 //   - denied (a denial response started, its head and first chunk queued to Go): the
 //     response cannot be completed, and the connection must be cut. Python holds the
 //     head of a denial until its first body, so one that sent only its start has sent
-//     Go nothing, and is answered 503 as a handshake the loop never took.
+//     Go nothing, and is answered 503 as a handshake the loop never took;
+//   - http-request: an HTTP request instead, its response not started: Go answers it 503
+//     at detach.
 //
-// /linger must be closed by Python with 1012 too, when Shutdown begins (drain).
+// /linger must be closed by Python with 1012 too, when Shutdown begins (drain). Then the
+// pending task is collected (collectedOutlived).
 func TestWebSocketOutlivesLoop(t *testing.T) {
 	for _, tc := range []struct {
 		name, path string
 		accepted   bool
+		http       bool
 	}{
-		{"accepted", "/late-accept", true},
-		{"denied", "/late-deny", false},
+		{name: "accepted", path: "/late-accept", accepted: true},
+		{name: "denied", path: "/late-deny"},
+		{name: "http-request", path: "/late-http", http: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s, err := asgi.New("closeapp:app", asgi.Options{Workers: 1, LoopThread: loopThreadMode(), ShutdownGrace: -1})
 			if err != nil {
 				t.Fatal(err)
 			}
-			hold := asgi.HoldPass(s, false) // the first request: the late handshake
+			hold := asgi.HoldPass(s, false) // the first request: the late one
 			ts := httptest.NewServer(s)
 			t.Cleanup(func() { s.Shutdown(context.Background()) })
 			t.Cleanup(ts.Close)
@@ -121,22 +164,36 @@ func TestWebSocketOutlivesLoop(t *testing.T) {
 			}
 
 			type dialed struct {
-				c    *websocket.Conn
-				resp *http.Response
-				err  error
+				c      *websocket.Conn
+				resp   *http.Response
+				status int // an HTTP request's
+				err    error
 			}
 			late := make(chan dialed, 1)
 			go func() {
+				if tc.http {
+					req, _ := http.NewRequestWithContext(ctx, "GET", ts.URL+tc.path, nil)
+					resp, err := ts.Client().Do(req)
+					if err != nil {
+						late <- dialed{err: err}
+						return
+					}
+					io.Copy(io.Discard, resp.Body)
+					resp.Body.Close()
+					late <- dialed{status: resp.StatusCode}
+					return
+				}
 				c, resp, err := websocket.Dial(ctx, wsURL(ts, tc.path), nil)
-				late <- dialed{c, resp, err}
+				late <- dialed{c: c, resp: resp, err: err}
 			}()
-			wait("the late handshake to be held", hold.Held)
+			wait("the late request to be held", hold.Held)
 			linger, _, err := websocket.Dial(ctx, wsURL(ts, "/linger"), nil)
 			if err != nil {
 				t.Fatal(err)
 			}
 			defer linger.CloseNow()
 
+			collect := watchCollection(t)
 			closed := make(chan error, 1)
 			go func() { closed <- s.Shutdown(context.Background()) }()
 			if _, _, err := linger.Read(ctx); websocket.CloseStatus(err) != websocket.StatusServiceRestart {
@@ -149,10 +206,18 @@ func TestWebSocketOutlivesLoop(t *testing.T) {
 				time.Sleep(100 * time.Microsecond)
 			}
 			hold.Release() // its task starts while asyncio.run cancels the others
-			wait("the late handshake to be posted", hold.Passed)
+			wait("the late request to be posted", hold.Passed)
 
 			d := <-late // bounded: ctx
-			if tc.accepted {
+			switch {
+			case tc.http:
+				if d.err != nil {
+					t.Fatalf("the late request: %v", d.err)
+				}
+				if d.status != http.StatusServiceUnavailable {
+					t.Errorf("the request whose task outlived its loop got status %d; want 503", d.status)
+				}
+			case tc.accepted:
 				if d.err != nil {
 					t.Fatalf("the late handshake: %v", d.err)
 				}
@@ -164,7 +229,7 @@ func TestWebSocketOutlivesLoop(t *testing.T) {
 				if websocket.CloseStatus(err) != websocket.StatusServiceRestart {
 					t.Errorf("the WebSocket whose task outlived its loop: %v; want close 1012 (Service Restart)", err)
 				}
-			} else {
+			default:
 				switch {
 				case d.err == nil:
 					d.c.CloseNow()
@@ -187,11 +252,75 @@ func TestWebSocketOutlivesLoop(t *testing.T) {
 			deadline := time.Now().Add(lostAfter)
 			for asgi.Requests(s) != 0 {
 				if time.Now().After(deadline) {
-					t.Fatalf("%d requests still served %v after Shutdown: a WebSocket handler did not return", asgi.Requests(s), lostAfter)
+					t.Fatalf("%d requests still served %v after Shutdown: a handler did not return", asgi.Requests(s), lostAfter)
 				}
 				time.Sleep(100 * time.Microsecond)
 			}
+			coro := "_Worker.run_websocket()"
+			if tc.http {
+				coro = "_Worker.run()"
+			}
+			collectedOutlived(t, collect(), coro)
 		})
+	}
+}
+
+// watchCollection installs closeapp's watch on the "pythago.asgi" and "asyncio" loggers
+// and sys.unraisablehook. The function it returns runs gc.collect(), uninstalls the
+// watch, and returns what it got; the cleanup uninstalls it if the test never calls it.
+func watchCollection(t *testing.T) func() []string {
+	t.Helper()
+	if err := py.Do(func() error { return py.Exec("import closeapp\ncloseapp.watch()") }); err != nil {
+		t.Fatal(err)
+	}
+	var once sync.Once
+	var out []string
+	collect := func() []string {
+		once.Do(func() {
+			err := py.Do(func() error {
+				r, err := py.Eval(`__import__("closeapp").collected()`)
+				if err != nil {
+					return err
+				}
+				defer r.Close()
+				s, err := r.GoString()
+				if s != "" {
+					out = strings.Split(s, "\x1e")
+				}
+				return err
+			})
+			if err != nil {
+				t.Error(err)
+			}
+		})
+		return out
+	}
+	t.Cleanup(func() { collect() })
+	return collect
+}
+
+// collectedOutlived checks what was logged from Shutdown until a collection that
+// followed it, once the task (of coroutine coro) left pending by its closed loop was
+// collected: the garbage collector closes its coroutine, which raises GeneratorExit in
+// it. asyncio says "Task was destroyed but it is pending!" (stock uvicorn's tasks get
+// the same); that line must be there, or no pending task was collected and nothing was
+// tested. Go answered the request at detach, so the task must neither log
+// GeneratorExit as the application's error nor call into the closed loop (a future
+// resolved then raises "Event loop is closed" out of the coroutine, reported as
+// unraisable). The only errors logged are /linger's cancellation, as uvicorn logs a task
+// cancelled at shutdown, and the grace's end before it.
+func collectedOutlived(t *testing.T, log []string, coro string) {
+	t.Helper()
+	if len(matching(matching(log, "Task was destroyed but it is pending"), coro)) == 0 {
+		t.Fatalf("logged %q: no pending %s task was collected (the test left none, or the watch missed it)", log, coro)
+	}
+	for _, l := range matching(log, "pythago.asgi:", "unraisable:") {
+		if strings.HasPrefix(l, "pythago.asgi: Cancel 1 running task(s)") { // /linger's, at once (no grace)
+			continue
+		}
+		if !strings.HasPrefix(l, "pythago.asgi: Exception in ASGI application") || !strings.HasSuffix(l, " [CancelledError]") {
+			t.Errorf("logged %q: the task collected after its loop closed must log nothing (Go answered it)", l)
+		}
 	}
 }
 

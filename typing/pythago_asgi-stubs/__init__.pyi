@@ -8,12 +8,21 @@ from typing import Any, Literal
 logger: Logger
 
 class ClientDisconnected(OSError):
-    """send() on a WebSocket the client closed (ASGI spec 2.4)."""
+    """send() once the connection is gone (ASGI spec 2.4): an HTTP request's client went
+    away, or a WebSocket is closed."""
 
 def load(spec: str) -> Any:
     """Imports "module:attribute" (dots allowed in the attribute; "app" if omitted)."""
 
-def start(server: int, spec: str, workers: int, root_path: str, lifespan: Literal["auto", "on", "off"]) -> None:
+def start(
+    server: int,
+    spec: str,
+    workers: int,
+    root_path: str,
+    lifespan: Literal["auto", "on", "off"],
+    stop_hook: str = "",
+    head_flush: int = 0,
+) -> None:
     """Starts the server's worker threads (called by Go)."""
 
 def join(server: int, timeout: float | None) -> bool:

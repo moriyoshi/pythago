@@ -5737,3 +5737,509 @@ instead of turning the analyzer off, each conversion goes through one helper.
     "Task was destroyed but it is pending" for `run_websocket`: `TestWebSocketOutlivesLoop`'s
     late task, as in round 5.
   - `-race` was not run: it needs cgo.
+
+## 2026-11-28 — tackle-todos round 8: rounds 6-7 cost nothing per request; asgi WebSocket leftovers
+
+- **Scope** (the user's choice of AB and V; W, a forced stop for Windows workers, and I,
+  py allocations, were not chosen):
+  - AB: the A/B that round 6 committed without;
+  - V, asgi: a pending WebSocket task collected by the GC logs "Exception in ASGI
+    application", and a handshake still CONNECTING at `Shutdown` gets no 500.
+- **AB** (`.agents-workspace/tmp/bench-ab/ab.sh`; results `r8-ab.jsonl`, rerun
+  `r8b-ab.jsonl` with `ab-lt-hello.sh`):
+  - Setup:
+    - Base: `asgiserve-base` built from `git archive` 8410daa (round 5) in round 6.
+    - New: `asgiserve-new` rebuilt from HEAD 3db7b32 (rounds 6 and 7), clean tree.
+    - Both builds: CPython 3.13 image, go1.26.11 (the meta line's `go` field says
+      go1.27.4, the shell's default `go`). Binary hashes in `r8-bins.txt`.
+    - Server core 6, load 5, 7, 15 and 16 (idle at the start; the V agent's tests were
+      pinned to 0-4 and 10-14). 6 interleaved rounds of 5 s after 2 s warm-up.
+  - Validity:
+    - First run: 144 runs, `foreign_cpu_pct` 0-1, no errors, no slow connects. Two runs
+      (new, inline 16 KiB and 256 KiB, round 6) saw 1-2 host SYN retransmits.
+    - Rerun: 40 runs, one with a SYN retransmit.
+  - New/base medians, first run:
+
+    | Mode | hello c64 | 16 KiB c64 | 256 KiB c16 |
+    |---|---|---|---|
+    | inline | 1.001 (0.899-1.093) | 1.005 | 1.009 |
+    | inline fused | 1.001 | 0.996 | 1.008 |
+    | LoopThread | 0.991 (0.975-1.040) | 1.011 | 1.008 |
+    | LoopThread fused | 1.010 | 1.029 | 0.999 |
+
+  - LoopThread hello had 5 of 6 pairs below 1, while LoopThread fused hello runs the same
+    code (hello has no body) and read 1.010. A 10-round rerun of both cells gave
+    LoopThread hello 0.999 (0.960-1.041, 5 of 10 pairs below 1), and fused 1.023
+    (0.998-1.066). So noise.
+  - p99 moved by under 0.2 ms either way.
+  - The hot-path additions of round 6 cost nothing measurable: one atomic pointer load,
+    one atomic load and one atomic store per request. Round 7 changed shutdown only,
+    plus one attribute check at WebSocket accept.
+- **V, item 1: a pending task collected after its loop closed. Audit:**
+  - A task created during `asyncio.run`'s cancellation (`TestWebSocketOutlivesLoop`'s
+    late request) is still pending at `loop.close()`. Here a chain keeps it alive: closeapp's
+    `state["late"]`, an `asyncio.Event` bound to the closed loop, then the loop's
+    `_handlers[1]` (`on_event`), the `_Worker`, `requests` and the task. Any thread's
+    cyclic GC collects it later: a later test's py.Do thread, another worker's loop
+    thread, or Py_Finalize.
+  - The GC closes the coroutine, which raises `GeneratorExit` at its `await`:
+    - `run_websocket`'s `except BaseException` logs "Exception in ASGI application" and
+      calls `ws.fail(1011)`;
+    - `_g.ws_close` is a no-op by then, but `on_disconnect`'s `set_result` on `rx` calls
+      `call_soon` on the closed loop, so "Exception ignored in <coroutine
+      run_websocket>: RuntimeError: Event loop is closed";
+    - asyncio adds "Task was destroyed but it is pending!".
+  - HTTP's `run` does the same through `respond_error`/`_g.abort` and `req.close()`.
+  - Go had answered every one of them at detach (`actUnavailable`): 1012, a cut denial,
+    or 503.
+  - Stock uvicorn 0.54, websockets 17.4 (`.agents-workspace/tmp/v-ws/uv/gc_pending.py`,
+    logs `uv/*-{accepted,connecting}.log`):
+    - It does the same: `run_asgi`'s `except BaseException`
+      (`websockets_sansio_impl.py:412-414`, `websockets_impl.py:260-262`,
+      `wsproto_impl.py:365-367`) logs GeneratorExit.
+    - Then an unraisable "RuntimeError('Event loop is closed')" and "Task was destroyed".
+    - A CONNECTING one even writes its 500 from inside the GC.
+    - But stock's own flow can't leave such a task: it closes its listeners and shuts its
+      connections down before the cancellation, and the process exits after shutdown.
+      pythago lives in a long-lived host, so the collection lands at a random later
+      point, often inside another server's life.
+- **Item 1's fix:**
+  - `run_websocket` and `run` return quietly when an exception arrives on a closed loop:
+    a closed loop never steps a task again (inline requests can't run after it, see
+    `closeDone`), so this can only be the collector's close.
+  - `_Request.collected()` drops `rx` and `drain` first, so `req.close()` resolves
+    nothing.
+  - asyncio's own "Task was destroyed but it is pending!" stays, as in stock.
+  - The shutdown tests' GeneratorExit filter is gone.
+- **V, item 2: a handshake CONNECTING at Shutdown or Close. Audit:**
+  - Stock (sansio by default; wsproto `:206-220` and legacy `:152-158` alike):
+    - `shutdown()` (`websockets_sansio_impl.py:177-192`) sends a 500 and closes the
+      transport at the connection-shutdown step, about 0.1 s after SIGINT.
+    - `connection_lost` queues disconnect 1006, and the application's later `send()`
+      raises `ClientDisconnected` (`:435-436`).
+    - `run_asgi`'s `except ClientDisconnected: pass` (`:410-411`) logs nothing.
+  - A run confirmed it (`.agents-workspace/tmp/v-ws/uv/late/run.sh`, logs
+    `websockets-sansio-late*`):
+    - the client got `500 'Internal Server Error'` 0.1 s after SIGINT;
+    - the application's accept 0.37 s later raised ClientDisconnected, and receive gave
+      disconnect 1006;
+    - letting the error through logged nothing.
+  - Legacy `--ws websockets` raises RuntimeError "Expected ASGI message
+    'websocket.send' or 'websocket.close'" instead.
+  - Stock can't accept a WebSocket during the grace: its listeners are closed and every
+    connection is shut down first.
+  - pythago before: `_WebSocket.shutdown` handled CONNECTED only. The application could
+    still accept, and `send` then closed it with 1012 (round 7's `draining` check).
+- **Item 2's fix:**
+  - `_WebSocket.shutdown`: a CONNECTING handshake gets `respond_error()` (500) and
+    `closed(1006, "")`.
+  - `on_websocket`: a handshake reaching the worker while draining is shut down the same
+    way at once. This replaces the accept-time check.
+  - `websocket.accept` and `websocket.http.response.start` on a CLOSED socket raise
+    `ClientDisconnected`.
+  - `run_websocket` takes a ClientDisconnected as stock does: `ws.fail()`, nothing
+    logged. **This changes behavior:** an application that lets one through, e.g. a send
+    after the client left, is no longer logged as an error.
+  - `Close()` goes through drain's shutdown loop too, so it answers 500 as well.
+  - Docs: `Shutdown` and `Close`, README.md.
+- **V's tests:**
+  - `TestWebSocketOutlivesLoop` (accepted, denied, the new http-request):
+    - After the stop, a collection (`closeapp.collected()`, which pops `state["late"]`,
+      then `gc.collect()`) must log asyncio's "Task was destroyed but it is pending" for
+      `run_websocket` or `run`. That line proves a pending task really was collected.
+    - Beyond it, only the "Cancel 1" line and /linger's CancelledError may be logged, and
+      nothing unraisable.
+  - `TestShutdownLateAccept` (rewritten): a handshake that reaches the worker during the
+    grace gets a 500 "Internal Server Error". Its application's accept raises
+    ClientDisconnected, receive gives disconnect 1006, and the next send raises again.
+    Shutdown still waits for /stubborn, and nothing is logged.
+  - `TestShutdownConnectingWebSocket` (new): a handshake CONNECTING at Shutdown gets a 500
+    at once, before its application acts. Then come the same late-accept checks, and the
+    lifespan shutdown last.
+  - `TestCloseConnectingWebSocket` (new): the same at `Close()` with no Shutdown, while the
+    application ignores the cancellation. No lifespan shutdown.
+  - The shutdown tests' cleanup now releases waiting applications and runs `Close()`
+    bounded at 5 s, so a failed test leaks no worker into the next. The first control
+    round showed such a leak.
+- **V's controls** (`.agents-workspace/tmp/v-ws/ctl/run.sh`, `patch.py`, logs
+  `ctl/*.log`), each failing at run time in both modes:
+
+  | Control | Message |
+  |---|---|
+  | collected path removed | all 3 OutlivesLoop subtests: `logged "pythago.asgi: Exception in ASGI application [GeneratorExit]"` and `logged "unraisable: RuntimeError('Event loop is closed') in <coroutine … run_websocket/run>"` |
+  | `_Request.collected` a no-op | http-request: `unraisable: RuntimeError('Event loop is closed') in <coroutine object _Worker.run …>` (the first round passed because `/late-http` never awaited `receive`; the app was fixed and the control rerun) |
+  | the test's collection neutralized | `no pending _Worker.run_websocket() task was collected (the test left none, or the watch missed it)` |
+  | shutdown ignores CONNECTING | LateAccept: `…was accepted; want 500`; Connecting, CloseConnecting: `the handshake CONNECTING at Shutdown/Close got no answer within 5s; want a 500 at once` |
+  | no draining check in on_websocket | LateAccept: `the handshake that reached the worker during the grace was accepted; want 500` |
+  | accept on CLOSED raises RuntimeError | all 3: `no "… websocket.disconnect 1006" within 5s` |
+  | a ClientDisconnected let through is logged | LateAccept, Connecting: `logged ["Exception in ASGI application"]; the ClientDisconnected the application let through is not an error` |
+  | 500 without `closed(1006)` | all 3: `no "… websocket.disconnect 1006" within 5s`, and `the cleanup's Close did not return within 5s` |
+
+  - One extra run was not decisive: with the collected path reverted and the test's
+    collection neutralized, at `-count=5`, the shutdown tests didn't fail. The late
+    GeneratorExit records landed in later OutlivesLoop subtests' watches instead.
+- **V's departures from stock:**
+  - Collected tasks are silent (see above); asyncio's "Task was destroyed" stays.
+  - A handshake reaching the worker after the drain is still accepted, and Go closes it
+    with 1012 at detach. That window is during the lifespan shutdown or `asyncio.run`'s
+    teardown, which stock doesn't have. It is kept so that `TestWebSocketOutlivesLoop`
+    still covers Go's detach paths.
+  - A denial response already started is left to finish within the grace. Sansio cuts it
+    at shutdown, since it holds the whole denial until its last body.
+- **Gate:**
+  - The agent ran everything under `taskset -c 0-4,10-14`, on 3.13 and 3.14t:
+    - `gofmt`, `go vet ./asgi`, `ci/typecheck.sh`;
+    - the asgi suite inline, LoopThread, fusion, and fusion plus LoopThread;
+    - `TestWebSocketOutlivesLoop|TestShutdown|TestClose` at `-count=10` in all four modes,
+      at GOMAXPROCS 10 and 1.
+  - `ci/unit.sh ft` and `gil`, `ci/windows-wine.sh ft` and `gil`, and `ci/typecheck.sh`
+    passed. Logs: `.agents-workspace/tmp/r8-*.log`. The Wine logs no longer show "Task
+    was destroyed but it is pending": the test's own `gc.collect()` now collects the late
+    task inside its watch.
+  - `-race` was not run: it needs cgo.
+
+## 2026-11-28 — SSE audit: asgi against uvicorn 0.54 (report only, no change)
+
+- **Setup:**
+  - The user asked for a look at SSE support after round 8; this is an audit only.
+  - Tree as of round 8, uncommitted. CPython 3.13 image; `venv-vllm-gil` (starlette
+    1.10, sse-starlette 3.7.0, fastapi 0.136.3, uvicorn 0.54 with httptools and h11).
+    Servers on cores 5-7.
+  - Under `.agents-workspace/tmp/sse/`, logs in `logs/`:
+    - apps: `app.py`, `fapp.py`;
+    - a Go client: `client/` (`sseclient`);
+    - scripts: `disc.sh`, `shut.sh`, `exit.sh`, …;
+    - `gracesrv/`: asgiserve with `ShutdownGrace` from `ASGI_GRACE`.
+  - Stock has no HTTP/2 comparison: uvicorn 0.54 serves it only through `zttp`
+    (`config.py:443`), which isn't installed.
+- **G1, the HTTP scope claims ASGI 2.4, but send after a disconnect is silent:**
+  - pythago's scope says `spec_version` 2.4 for http and websocket alike
+    (`pythago_asgi.py:44`), and `_Request.send` returns once `disconnected` is set
+    (`:444-445`).
+  - uvicorn says 2.3 for HTTP (`h11_impl.py:210`, `httptools_impl.py:228`) and 2.4 for
+    WebSocket only (`websockets_impl.py:199`). Its HTTP send is silent too, which 2.3
+    allows.
+  - Under 2.4, Starlette's `StreamingResponse` (`responses.py:270-276`) skips
+    `listen_for_disconnect` and waits for an OSError that never comes. So does FastAPI's
+    built-in `fastapi.sse.EventSourceResponse`, a `StreamingResponse` subclass
+    (`fastapi/sse.py:20`).
+  - Measured (`disc.sh`: read 3 events 0.1 s apart, close, look 3 s later; logs
+    `disc-*.txt`):
+    - Under pythago, in every mode (inline, LoopThread, TLS, HTTP/2 RST_STREAM, HTTP/2
+      TCP close), the generator made 29 more events and never closed; one orphan was at
+      280 later.
+    - Under uvicorn: 0 more, CancelledError within 1 ms.
+    - sse-starlette's `EventSourceResponse` keeps its own disconnect listener
+      (`sse.py:11-18, 429-444`) and closed within 1 ms on both.
+  - The orphans also hold the graceful stop: SIGINT with 0 clients connected left the
+    FastAPI SSE server up until a second SIGINT (`shutdown-orphan-fastapi-pg.log`).
+  - Controls (`disc-controls.txt`):
+    - 2.3 forced under pythago (`app:app23`): closed in 1 ms;
+    - 2.4 forced under uvicorn (`app:app24`): the same leak, 29 extra events, never
+      closed.
+  - pythago's disconnect itself is prompt: `ctx.Done` posts "x" (`asgi.go:1606-1607`,
+    write errors `:1654`), and `http.disconnect` reached the app within 1 ms over every
+    transport.
+  - A prototype that raises `ClientDisconnected` from send (`fixapp.py`) stops the
+    generator at its next send. But each disconnect then logs "Exception in ASGI
+    application": Starlette turns the OSError into `ClientDisconnect`, which reaches
+    `_Worker.run`'s `except`.
+- **G2, sse-starlette never learns of the stop:**
+  - It hooks only uvicorn: it patches `uvicorn.main.Server.handle_exit` (`sse.py:230-234`)
+    and introspects the SIGTERM handler (`sse.py:94-114`). Neither fires under
+    Go-owned signals. Logs: `shutdown-*.txt`.
+  - Under uvicorn, the first SIGINT ends the stream within 10 ms, and the server exits at
+    0.2 s.
+  - Under pythago, inline and LoopThread, events keep flowing and the server is still up
+    at 5.4 s. The second SIGINT cuts the stream and exits 0.1 s later.
+  - The rest is at parity:
+    - a plain `StreamingResponse` holds both servers until the second SIGINT;
+    - `ShutdownGrace` 2 s and `--timeout-graceful-shutdown 2` both cancel at 2.0 s;
+    - an app that sets `AppStatus.should_exit = True` ends all streams in 8 ms on both.
+  - No Python code runs when the stop begins, so under pythago only a Go embedder could
+    set `should_exit`. The lifespan shutdown runs after the drain, as uvicorn's does.
+  - asgiserve has no flag for `ShutdownGrace`.
+- **G3, the head is held until the first body:**
+  - pythago holds `http.response.start` until the first body, by design, so both reach Go
+    in one call (`pythago_asgi.py:455`).
+  - With 0.5 s before the first event, the headers arrived at 0.50 s on every pythago
+    transport; uvicorn sends them at once (0.1 ms, `httptools_impl.py:524`).
+  - `StreamingResponse` and sse-starlette send start and then wait for the first item, so
+    EventSource's `onopen`, client header timeouts and proxies wait for the first token
+    or ping.
+  - With an empty `more_body=True` body right after start, the headers arrive in 0.1-0.2
+    ms, and events p50 0.2-0.5 ms, p99 under 1.3 ms (uvicorn p50 0.23-0.36 ms)
+    (`latency.txt`).
+- **At parity or fine:**
+  - A burst of 100k events: p50 3 ms against 0.01 ms, which is queueing up to `HighWater`
+    (64 KiB, `asgi.go:89-91`). That is bounded backpressure.
+  - Headers (`headers.txt`): Content-Type kept, no Content-Length, chunked on HTTP/1.1, no
+    compression, each `more_body` flushed (`asgi.go:1661-1662`). HTTP/2 drops
+    `Connection: keep-alive`, per RFC 9113.
+  - A stream silent for 140 s, past asgiserve's `IdleTimeout` of 2 min, survived on
+    HTTP/1.1, TLS and HTTP/2. asgiserve sets no read or write timeout.
+  - 200 idle sse-starlette streams on one inline worker: 14 OS threads, about 13 MB more
+    RSS, CPU about uvicorn's. 300 HTTP/2 streams over 3 connections all closed when the
+    clients left.
+  - `Last-Event-ID` reaches the scope.
+- **G4, minor:**
+  - About 450 B of Go heap per event is garbage up to the GC goal: RSS plateaus at
+    526 MB after about 600k events, against uvicorn's flat 37 MB (`memory-count*.txt`,
+    `gctrace.log`).
+  - Incidental, not SSE: `Config.Files` imports load `__pycache__/*.pyc` when only the
+    magic number matches (`py/fsimport.go:606-612`), with no check of the source's
+    mtime or size. A stale `.pyc` that stock uvicorn wrote ran instead of the edited
+    `app.py` (`ctl-pg23.log`).
+
+## 2026-11-28 — SSE fixes: HTTP send() raises after a disconnect (2.4), Options.StopHook, Options.HeadFlush, per-event Go garbage; Config.Files checks a .pyc against its source
+
+- **Setup:**
+  - Follows the SSE audit above. The user chose:
+    - G1 "Keep 2.4, raise on send";
+    - G2 "Hook + asgiserve flag";
+    - G3 "The user should be able to choose the strategy";
+    - also "Stale .pyc check" and "Per-event Go garbage".
+  - Built on round 8's tree, uncommitted; both are in the same working tree.
+  - Two agents worked on it: py (the .pyc check) and asgi (G1-G4).
+  - Scratch:
+    - `.agents-workspace/tmp/pyc/`: control copies `ctl-*`, `controls.py`, the stock-run `fixture/`;
+    - `.agents-workspace/tmp/sse-fix/`: control logs `ctl-c01..c27.log`, `bench-*.txt`, `rss.txt`, `e2e/`.
+  - linux/arm64, CPython 3.13 (gil) image unless noted.
+  - Servers on cores 5-7, clients on core 15.
+- **G1, send() after a disconnect raises `ClientDisconnected` (ASGI 2.4, which the HTTP scope already claimed):**
+  - What the spec says (www.rst "Disconnected Client - send exception"):
+    - the server "should raise a server-specific subclass of OSError";
+    - servers "should not log it as an error".
+  - What the others do:
+    - uvicorn 0.54 says 2.3 for HTTP and stays silent;
+    - hypercorn says 2.1;
+    - uvicorn's WebSocket 2.4 path silences only its exact `ClientDisconnected` type (`websockets_impl.py:258`).
+  - **Change:**
+    - `_Request.send` raises `ClientDisconnected("the client disconnected")` once `disconnected` is set.
+    - A body send whose drain wait the disconnect ended raises too.
+    - `_Worker.run` silences an exception, but only when `req.disconnected`, through `_disconnect_caused`:
+      - our `ClientDisconnected`;
+      - one whose `__cause__` or `__context__` is ours (one link): Starlette's `ClientDisconnect` (`responses.py:270-276`), also with `from None`;
+      - an exception group whose leaves all qualify.
+    - Logged: an error raised while handling the translation (two links away), and an unrelated one.
+    - Residual: an application's own exception raised directly in `except OSError:` around send counts as a translation.
+  - **Tests:**
+    - `TestSendAfterDisconnect` covers 7 routes in both loop modes:
+      - silent: raw, starlette, fromnone, group;
+      - logged: handler, unrelated, mixed.
+    - `TestSendWaitingForDrainRaises`.
+  - **Measured (e2e `disc.sh` against uvicorn, inline and loop thread):**
+    - Starlette `StreamingResponse` and FastAPI SSE stop at their next send: 1 event after the close, about the 0.1 s interval, with 0 errors logged.
+    - uvicorn stops in 0 ms, through its 2.3 `listen_for_disconnect` path.
+    - sse-starlette: 0 ms on both.
+- **G2, `Options.StopHook` ("module:attribute"), with asgiserve `-stop-hook` and `-timeout-graceful-shutdown`:**
+  - **Behaviour:**
+    - Each worker imports the hook at start; an import error fails New, and a spec without ":" is refused.
+    - Each worker calls it on its loop as the stop begins (`_Worker.drain` → `call_hook`), before the WebSockets get 1012 and before the wait for tasks.
+    - It runs once per worker, and on Close too: one call per stop, whichever stop begins it. sse-starlette's patched `handle_exit` fires on every uvicorn signal in the same way. net/http's `RegisterOnShutdown`, by contrast, is skipped by Close.
+    - An awaitable it returns:
+      - Shutdown awaits it within the grace, and cancels it at the grace's end, at ctx's end or at Close;
+      - Close doesn't wait for it, and it is cancelled with the tasks;
+      - a coroutine starts eagerly.
+    - What the hook raises is logged as "Exception in the ASGI stop hook", and the stop goes on.
+  - **asgiserve flags:**
+    - `-timeout-graceful-shutdown s` follows uvicorn:
+      - unset: no limit;
+      - 0: cancel at once (`ShutdownGrace` -1);
+      - fractions accepted;
+      - I clamped a positive value under 1 ns to 1 ns, which would otherwise round to 0 ("no limit").
+    - `-stop-hook module:attr`.
+  - **Measured, SIGINT with sse-starlette:**
+
+    | server | stream ends | server exits |
+    |---|---|---|
+    | asgiserve `-stop-hook` | 10 ms | 48 ms |
+    | asgiserve, no hook | at a second SIGINT (4.4 s) | at a second SIGINT (4.4 s) |
+    | uvicorn | 16 ms | 182 ms |
+
+  - **Tests:**
+    - asgi: `TestStopHook` (2 workers, order hook < 1012 < stream end < last lifespan shutdown), `TestStopHookAwaitable`, `TestStopHookRaises` (sync and async), `TestStopHookClose`, `TestStopHookOptions`;
+    - asgiserve: `TestSSEStopHook` (real sse-starlette, with and without the hook; skipped without a matching venv, so it skipped on ft) and `TestTimeoutGracefulShutdown` (1 and 0).
+- **G3, `Options.HeadFlush` (asgiserve `-head-flush`): "first-body" (default, as before), "suspend", "immediate":**
+  - **immediate:** `_g.start(..., flush=True)`; ServeHTTP writes and flushes the head on that `actStart`. If Go rejects the head, `started` is reset, so the 500 fallback still answers.
+  - **suspend:** `_Worker.hold` queues the request.
+    - The held heads are flushed at the end of the `serve_inline` batch, or on the loop thread by one `call_soon` per iteration that held one.
+    - `flush_early` leaves a rejected head held, so the first body raises and 500 still answers.
+    - A response that starts and ends its body without suspending still goes in one call, which keeps net/http's Content-Length.
+  - **Once a head is sent,** a failure cuts the response as uvicorn's does; it can no longer answer 500.
+  - **A pathsend after a sent head** goes through the new `_g.pathsend_file` (`pathFileAction`):
+    - a declared Content-Length must match the file;
+    - without one, it is chunked on HTTP/1.1, with no sendfile.
+  - **Measured, header arrival with 0.5 s before the first event (e2e, 3 requests each):**
+
+    | mode | inline | loop thread |
+    |---|---|---|
+    | first-body | 0.502 s | 0.502 s |
+    | suspend | 0.4-0.5 ms | 0.4-0.5 ms |
+    | immediate | 0.4-0.5 ms | 0.4-0.5 ms |
+
+    uvicorn: 0.3 ms.
+  - **In-process benchmarks** (`BenchmarkInlineRequestHeadFlush`, 3 runs):
+
+    | mode | inline | loop thread |
+    |---|---|---|
+    | first-body | 4.32 µs, 7 allocs | 16.1 µs, 31 allocs |
+    | suspend | 4.49 µs, 7 allocs | 18.2 µs, 35 allocs |
+    | immediate | 4.49 µs, 7 allocs | 16.3 µs, 31 allocs |
+
+    - Suspend's extra loop-thread cost is the `call_soon` iteration, including aio's 4-alloc poll.
+    - The default mode's cost of the new Python checks (`BenchmarkInlineRequest`, 6 interleaved runs against a copy without them): 4342 vs 4351 ns/op, 176 B and 7 allocs both. No measurable difference.
+  - **Tests:** `TestHeadFlushTiming` (3 modes × 2 loop modes × HTTP/1.1 and HTTP/2), `TestHeadFlushFailures`, `TestHeadFlushTrailers`, `TestHeadFlushPathSend`, `TestInlineAllocsHeadFlush`.
+  - **The default stays "first-body"; the user's decision.**
+    - The agent recommended "suspend": SSE and proxy header timing matches uvicorn, plain responses still go in one piece with a computed Content-Length, and the 500 fallback is kept for apps that fail before suspending.
+    - The HTTP A/B (below) put suspend's cost at 2-5% inline and 3-8% on the loop thread.
+    - So the asgi doc and README recommend "suspend" for SSE and other streams, and the default is unchanged.
+- **G4, per-event Go garbage:**
+  - **Profile:**
+    - Paced stream: 5 allocs per event. One was asgi's chunk copy; the other 4 are aio's per-iteration poll (the `py.From` result, a cleanup, a list), outside asgi and not touched.
+    - Burst: about 400 B per event, mostly the queue's action arrays regrown each time ServeHTTP took the queue under backpressure.
+  - **Fixes:**
+    - `asgi/chunks.go`, a FIFO chunk ring for the small body chunks after the first one:
+      - it doubles by replacement up to `HighWater` + 12 KiB;
+      - generation tokens make stale gives harmless;
+      - `action.ring` fits in existing padding;
+      - the ring is dropped with the request when it is reused (`*q = request{...}`).
+    - A double-buffered queue (`request.spare`):
+      - an array is kept unless 32 swaps in a row used under 1/8 of it;
+      - this avoids regrowth under alternating batches, which a drop-at-once rule caused (control c27).
+  - **`BenchmarkStreamEvents`, 200k events in one response, 3 interleaved runs:**
+
+    | case | before | after |
+    |---|---|---|
+    | paced | 5 allocs, 238-302 B/event | 4 allocs, 107-114 B/event (aio's poll) |
+    | burst | 1 alloc, 394-413 B/event | 0 allocs, 1-14 B/event |
+
+    ns/op unchanged or slightly better: burst went from 575-600 to 548-564.
+  - **RSS, the audit's 100k-event `/count` burst, 6 runs each, interleaved:**
+
+    | build | RSS over the runs |
+    |---|---|
+    | before | 303 → 350 → 397 → 443 → 490 → 532 → 532 MB (the plateau is the GC goal) |
+    | after | 304 → 306 → 309 → 312 → 314 → 317 → 319 MB, about 27 B/event, no GC after startup |
+
+  - Left over: aio's 4 allocs per loop iteration. That is worth a separate look; see TODO.
+- **Config.Files checks a `.pyc` against its source** (`py/fsimport.go`; the SSE audit's stale `app.py` case):
+  - **Before:** `get_code` checked only the magic number and loaded `pyc[16:]`. It ignored flags, mtime, size and hash. A truncated `.pyc` with valid magic crashed the import with EOFError, and `co_filename` was never fixed.
+  - **Now** it follows stock `SourceLoader.get_code`, using CPython's own helpers:
+    - `_classify_pyc`;
+    - `_validate_timestamp_pyc`;
+    - `_validate_hash_pyc` with `_imp.source_hash`, honouring `--check-hash-based-pycs`;
+    - `_compile_bytecode`, which fixes `co_filename`;
+    - a fallback to the source on ImportError or EOFError.
+  - **Source stats** come from `sourceStats`, run once at Init:
+    - it records `(mtime, size)` for each source that has a timestamp pyc, as the frozen entry `<pythago-fs stats>`, which subinterpreters read too;
+    - mtime truncates `st_mtime` as `int()` does;
+    - it is None where the fs gives no ModTime (embed.FS, MapFS, zip mounts), in which case only the size is checked;
+    - there is no C or ABI change.
+  - **Cost:**
+    - a timestamp pyc costs one dict lookup at import;
+    - the stdlib's pycs are unchecked-hash, so they need no stat, and the test image's table is empty;
+    - I did not measure the Init pass. It reads a 16-byte header per `.pyc` and stats only sources with a timestamp pyc, so I expect it to cost well under a millisecond on the stdlib tree, but that is unverified.
+  - **Test:** `TestFilesPycValidation` runs ten fixture modules under three `check_hash_based_pycs` modes, in three children:
+    - stock FileFinder;
+    - `os.DirFS`, in the main interpreter and in a subinterpreter;
+    - a no-mtime MapFS.
+
+    The real stock CPython 3.13.18 binary gives the same table.
+  - **Known CPython limit:** an edit in the same second that keeps the size fools both stock and pythago.
+  - **Controls** (scratch copies, all failed at run time):
+
+    | control | break | failure |
+    |---|---|---|
+    | magiconly | the old magic-only check | EOFError at the truncated pyc |
+    | magiconly16 | magic-only plus `len >= 16` | stale, sized, chk, badflags and co_filename differ from stock |
+    | nomtimecheck | no mtime compare | `pyc_stale` |
+    | nosize | no size compare | `pyc_sized` |
+    | roundmtime | Go rounds the mtime instead of truncating | `pyc_fresh` |
+    | nohash | no hash check | `pyc_chk`, `pyc_unchk` |
+    | ignoremode | the hash-check mode ignored | `pyc_chk`, `pyc_unchk` |
+    | nofixfilename | `co_filename` not fixed | every pyc-used module |
+    | nomtimereject | no mtime treated as stale | fresh, subsec, stale on the no-mtime fs |
+    | noclassify | flags not classified | `pyc_badmagic` |
+    | substats | an empty stats table in subinterpreters | the subinterpreter's AssertionError |
+
+- **Controls for G1-G4** (scratch rsync copies with their own go.work, all failed at run time; logs `sse-fix/ctl-*.log`):
+
+  | # | break | failure |
+  |---|---|---|
+  | c01 | send silent after the disconnect | raw's task not done within 5 s |
+  | c02 | no raise after the drain wait | the wrong send raised |
+  | c03 | uvicorn's exact-type rule | starlette's ClientDisconnect logged |
+  | c04 | the whole chain silenced | handler's ValueError not logged |
+  | c05 | no group case | the ExceptionGroup logged |
+  | c06 | hook skipped | the stop never returned |
+  | c07 | hook after the WebSocket close | wrong order |
+  | c08 | awaitable not awaited | wrong order |
+  | c09 | hook exception uncaught | the worker crashed |
+  | c10 | hook not run on Close | no hook call |
+  | c11 | hook not cancelled at the grace | cancelled after the lifespan shutdown |
+  | c12 | suspend never flushes | headers at 803 ms |
+  | c13 | suspend flushes eagerly | /now lost its Content-Length |
+  | c14 | rejected head dropped | /badhead 200 |
+  | c15 | no flush at the inline batch's end | headers at 801 ms, inline |
+  | c16 | Go ignores the flush flag | /now has a Content-Length under immediate |
+  | c17 | the old pathsend check | 0 bytes, EOF |
+  | c18 | no Content-Length check | a mismatched file read in full |
+  | c19 | no generation check | a chunk overwritten while out |
+  | c20 | an overlapping ring | a chunk overwritten |
+  | c21 | ring off | 5.006 allocs/event |
+  | c22 | asgiserve drops `-stop-hook` | the stream runs 3 s after SIGINT |
+  | c23 | asgiserve drops the grace | running 10 s after SIGINT |
+  | c24 | 0 means "no limit" | not cancelled |
+  | c25 | the old queue | 350.5 B/event |
+  | c26 | large arrays always dropped | 356.8 B/event |
+  | c27 | arrays dropped at once | 274.9 B/event |
+
+  - c07, c11 and c25 passed against the first versions of their tests; those tests were strengthened until the controls failed. c25 counted allocations under the GOMAXPROCS=1 that AllocsPerRun forces, and now measures bytes separately.
+- **Departures from stock:**
+  - HTTP claims and implements 2.4; uvicorn claims 2.3.
+  - Silencing reaches one link past uvicorn's exact-type rule.
+  - StopHook has no uvicorn counterpart, and it runs on Close.
+  - The default head timing differs from uvicorn's and hypercorn's.
+  - A pathsend after an early head is chunked.
+  - With grace 0, a WebSocket task can be cancelled before it sees its 1012; uvicorn sleeps 0.1 s first. This predates this change.
+- **HTTP A/B, the working tree against 3db7b32 (round 7):**
+  - **Setup:**
+    - Script: `.agents-workspace/tmp/bench-ab/ab3.sh`, three builds interleaved and rotated per round:
+      - base: `asgiserve-r7`, built from 3db7b32;
+      - new: the working tree with the default "first-body";
+      - susp: the same binary with `-head-flush suspend`.
+    - Environment: `BENCH_SERVER_CPU=6 BENCH_LOAD_CPUS=5,7,15,16`, 6 rounds of 5 s each after a 2 s warm-up.
+    - Binaries: go1.26.11 (the meta line's "go1.27.4" is the shell's `go env` without GOTOOLCHAIN). CPython 3.13 image, `bench/uvicorn app:app`.
+    - The working tree carries round 8 (uncommitted) and the SSE fixes.
+    - Output: `ab-sse.jsonl`, summarised with `analyze3.py ab-sse.jsonl new|susp`. No run was excluded.
+  - **Results, req/s median of the new/base ratios:**
+
+    | mode | hello c64 new | 16 KiB c64 new | 256 KiB c16 new | hello c64 susp | 16 KiB c64 susp | 256 KiB c16 susp |
+    |---|---|---|---|---|---|---|
+    | inline | 0.995 | 0.988 | 0.983 | 0.969 | 0.964 | 0.956 |
+    | inline fused | 1.008 | 0.996 | 0.974 | 0.980 | 0.965 | 0.954 |
+    | loopthread | 0.995 | 0.987 | 0.964 | 0.928 | 0.932 | 0.942 |
+    | loopthread fused | 0.991 | 0.991 | 0.998 | 0.933 | 0.923 | 0.971 |
+
+    p99 latency moved by at most 0.13 ms for new, and by at most 0.33 ms for susp.
+  - **The default build is about 1% down overall, 2-3.6% on the 256 KiB uploads:** 11 of the 12 cells are below 1.000, although most min-max ranges straddle 1.
+  - **The queue double-buffer hypothesis, refuted:**
+    - Suspect: a recycled request drops its queue arrays, so a multi-take request now allocates a second one.
+    - Test: a build that kept arrays of up to 16 actions across recycling (`keep`), in `ab-keep.sh`, uploads only, 8 rounds, file `ab-keep.jsonl`.
+    - Its keep/new ratios: 1.040, 0.981, 0.982, 0.979.
+    - In-process, `BenchmarkInlineRequest` stayed at 7 allocs with or without it.
+    - So I dropped the change, and corrected the recycling comment, which wrongly said the queue's first array was kept (HEAD doesn't keep it either).
+    - Host noise in that run: rounds 5-8 of inline 16 KiB had another process on 6-64% of the server core, and the runs over 5% were excluded.
+  - **Not identified:** the residual 1-2% upload cost. A TODO item tracks it.
+  - **Suspend's cost is real:** 2-5% inline and 3-8% on the loop thread. It comes from `hold`'s list append and the flush at each batch's end, plus, on the loop thread, the extra `call_soon` iteration with aio's poll. That cost is why the default stays "first-body".
+- **Gate, on the final tree:**
+  - `ci/unit.sh ft` and `ci/unit.sh gil` passed: arm64 native, amd64 under qemu.
+  - `ci/windows-wine.sh ft` and `ci/windows-wine.sh gil` passed.
+  - `ci/typecheck.sh` passed.
+  - Logs: `.agents-workspace/tmp/sse-{unit,wine}-{ft,gil}.log`, `sse-typecheck.log`.
+  - `TestSSEStopHook` skips on ft: it needs a 3.13 sse-starlette venv.
+- **Left open (TODO):**
+  - the 1-2% upload cost;
+  - aio's 4 allocs per loop iteration;
+  - the `.pyc` loader doesn't read `opt-N` pycs or `sys.pycache_prefix`.

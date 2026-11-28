@@ -450,13 +450,31 @@ The `asgi` package serves an ASGI application as a Go `http.Handler`. Call
 `asgi.New("module:app", asgi.Options{})`. It supports ASGI lifespan, HTTP and
 WebSockets. It stops as an `http.Server` does: call its `Shutdown(ctx)` after the
 `http.Server`'s `Shutdown`. As uvicorn's shutdown, it closes open WebSockets with 1012
-and delivers `websocket.disconnect` (code 1012), waits for running tasks to return
-(`Options.ShutdownGrace`, no limit by default, as `--timeout-graceful-shutdown`; its ctx
-cuts the wait), cancels the rest, then runs the lifespan shutdown. `Close()`, as
+and delivers `websocket.disconnect` (code 1012), answers a handshake not accepted yet
+with 500 (the application's `websocket.accept` then raises `ClientDisconnected`), waits
+for running tasks to return (`Options.ShutdownGrace`, no limit by default, as
+`--timeout-graceful-shutdown`; its ctx cuts the wait), cancels the rest, then runs the
+lifespan shutdown. `Close()`, as
 uvicorn's second Ctrl+C, stops at once, or forces a `Shutdown` in progress: no more
 waiting, no lifespan shutdown, what still runs is cancelled. Both return once the
-workers have exited, and either may follow the other (`defer srv.Close()` is fine). An
-HTTP request runs on the
+workers have exited, and either may follow the other (`defer srv.Close()` is fine).
+Go owns the signals, so code that hooks uvicorn's signal handling never runs: name a
+callable in `Options.StopHook` ("module:attribute"), which each worker calls on its loop
+as the stop begins, before anything is closed or waited for (an awaitable it returns is
+awaited within the grace). sse-starlette's streams end with a hook that sets
+`sse_starlette.sse.AppStatus.should_exit = True`, as they do at uvicorn's first Ctrl+C.
+The scope's `spec_version` is 2.4: once the client has gone away, `send()` raises
+`pythago_asgi.ClientDisconnected` (an `OSError`), which is how Starlette's
+`StreamingResponse` stops its generator; that, and what is raised in direct response to
+it (Starlette's `ClientDisconnect`), is not logged as an application error.
+`Options.HeadFlush` chooses when a response's head is sent: with the first body
+(`"first-body"`, the default: an application that fails before it can still be answered
+500), once the application's task suspends (`"suspend"`: an SSE stream's headers arrive
+before its first event), or at `http.response.start` (`"immediate"`, as uvicorn does).
+Choose `"suspend"` for SSE or other streaming applications; it costs a few percent of
+plain-request throughput, which is why it is not the default.
+`asgiserve` takes `-timeout-graceful-shutdown`, `-stop-hook` and `-head-flush` for them.
+An HTTP request runs on the
 goroutine that serves it, as an eager task on its worker's event loop, and requests that
 arrive meanwhile run in the same batch; a request that awaits real I/O continues on the
 worker's loop thread. Application code therefore runs on whichever thread served the

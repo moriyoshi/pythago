@@ -265,9 +265,32 @@ Added by good-sleep on 2026-11-17 (journal Work summary, 2026-11-14 to 11-17):
     the way out, as uvicorn's second Ctrl+C: it ends the grace, skips the lifespan
     shutdown and lets `asyncio.run` cancel what still runs, alone or during a Shutdown,
     and is safe after one; asgiserve calls it on a second SIGINT (a SIGTERM never
-    forces, as in stock). Left, a
-    deviation: a handshake still CONNECTING at `Close` gets no 500; the application may
-    accept it, and it is closed with 1012 at once.
+    forces, as in stock). A handshake still CONNECTING at `Shutdown` or `Close`, or
+    reaching the worker during the grace, gets a 500 at once, and its application's
+    accept raises ClientDisconnected, as in stock (round 8).
+  - [x] **SSE (audit 2026-11-28, journal "SSE audit" and "SSE fixes"):** G1: HTTP send()
+    raises `ClientDisconnected` once the client has gone (ASGI 2.4), and what that causes
+    (one link: Starlette's `ClientDisconnect`) isn't logged. G2: `Options.StopHook`, called
+    on each worker's loop as the stop begins (sse-starlette's `AppStatus.should_exit`),
+    and asgiserve `-stop-hook` and `-timeout-graceful-shutdown`. G3: `Options.HeadFlush`
+    ("first-body", "suspend", "immediate"; asgiserve `-head-flush`). G4: a chunk ring and a
+    double-buffered queue, 0-1 B per burst event.
+  - [x] **`Options.HeadFlush`'s default (2026-11-28):** the user kept "first-body".
+    "suspend" costs 2-5% of plain-request throughput inline and 3-8% on the loop thread
+    (HTTP A/B, journal "SSE fixes"), so it is documented for streaming apps instead.
+  - [ ] **The SSE fixes' tree is 1-2% slower on uploads than 3db7b32 (2026-11-28):** the
+    HTTP A/B (journal "SSE fixes") puts the default build at 0.96-0.99 on 16 and 256 KiB
+    uploads, about 1.00 on hello. Keeping the queue arrays across recycling did not
+    change it. Not identified; bisect round 8 and G1-G4 with an in-process upload
+    benchmark.
+  - [ ] **aio's per-iteration poll allocates 4 objects (2026-11-28):** the `py.From`
+    result, a cleanup and a list per loop iteration, which is all a paced SSE event
+    still allocates after G4 (`BenchmarkStreamEvents`, about 110 B).
+  - [x] **`Config.Files` imports trust a `.pyc` by its magic number alone (2026-11-28):**
+    `get_code` validates the header as `SourceLoader.get_code` does (timestamp with
+    the source's mtime and size from an Init-time table, hash per
+    `--check-hash-based-pycs`) and falls back to the source; a no-mtime fs checks the size
+    only (journal "SSE fixes"). Left: `opt-N` pycs and `sys.pycache_prefix` aren't read.
   - [ ] **A forced stop for Windows workers (2026-11-27):** a console Ctrl+C reaches every
     process as `os.Interrupt`, so a second one forces, but Spawn's stop pipe is one-shot
     (EOF): a supervisor can't send a second, forcing stop request. It would take a
@@ -275,17 +298,16 @@ Added by good-sleep on 2026-11-17 (journal Work summary, 2026-11-14 to 11-17):
     the worker that tells the two apart. Spawn's supervisor ignores a second signal on
     every OS, as uvicorn's does, and SIGKILLs workers still running after
     `workers.Options.Grace`.
-  - [ ] **A `run_websocket` task collected while pending logs "Exception in ASGI
-    application" (2026-11-27):** a loop closed with WebSocket tasks still pending
-    (`TestWebSocketOutlivesLoop` does so on purpose) leaves them to the garbage collector,
-    whose `GeneratorExit` the `except BaseException` in `run_websocket` logs as an
-    application error and answers with `ws.fail`. The shutdown tests' log capture
-    ignores such records. Check what stock does with a WebSocket task collected that way.
-  - [ ] **A/B round 6's worker restart (2026-11-27):** committed without one, as the host
-    was saturated by another session's pinned jobs. The hot path gained one atomic pointer
-    load, one atomic load and one atomic store per request. Run
-    `.agents-workspace/tmp/bench-ab/ab.sh` with the base at 8410daa against round 6's
-    commit, all four modes.
+  - [x] **A `run_websocket` task collected while pending logs "Exception in ASGI
+    application" (2026-11-27):** done 2026-11-28 (round 8). Stock uvicorn logs it too
+    (GeneratorExit, then an unraisable "Event loop is closed"), but its flow can't leave
+    such a task and its process exits; in a long-lived host the collection lands inside a
+    later server's life. `run_websocket` and `run` return quietly on a closed loop;
+    asyncio's "Task was destroyed" stays (`TestWebSocketOutlivesLoop`).
+  - [x] **A/B round 6's worker restart (2026-11-27):** done 2026-11-28 (round 8), base
+    8410daa against 3db7b32 (rounds 6 and 7), all four modes: no cost. New/base medians
+    0.996-1.029; LoopThread hello read 0.991 in the first run, and 0.999 (0.960-1.041,
+    5 of 10 pairs below 1) in a 10-round rerun of that cell (journal 2026-11-28, round 8).
   - [x] **Who releases a value `Loop.Post` never converts (user question 2026-11-26):**
     done 2026-11-26, `aio.Dropper` (aio/drop.go): aio calls `Drop` once on each Dropper
     of a value never delivered; asgi's tracking list is gone. Journal 2026-11-26, "aio

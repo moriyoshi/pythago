@@ -32,8 +32,8 @@ type stdlibTree struct {
 var registeredStdlib atomic.Pointer[stdlibTree]
 
 // RegisterStdlib records the standard library tree (os.py, encodings/, json/, ... at its
-// root; __pycache__/*.pyc files are used when their magic number matches), the default
-// for [Config.Stdlib].
+// root; __pycache__/*.pyc files are used when valid for their sources, as for
+// [Config.Files]), the default for [Config.Stdlib].
 func RegisterStdlib(fsys fs.FS) { registeredStdlib.Store(&stdlibTree{fsys: fsys}) }
 
 // RegisterStdlibZip is RegisterStdlib for a zip held in memory, typically embedded:
@@ -347,6 +347,73 @@ func (w *marshalWriter) str(s string) {
 	w.b = append(w.b, s...)
 }
 
+// sourceStats is what the importer validates timestamp-based .pyc files against, in
+// marshal format: {source path: (mtime, size)} for each source that has a timestamp-based
+// __pycache__/<name>.*.pyc beside it (a hash-based one is checked against the source's
+// bytes, if at all). mtime is in whole seconds as CPython's int(os.stat().st_mtime)
+// gives it, or None where the file system gives none: a zero ModTime (embed.FS,
+// fstest.MapFS without ModTime) or a zip mount. Both are written modulo 2**32, as .pyc
+// headers hold them. A source whose ModTime cannot be read is left out, so that its .pyc
+// counts as stale. The stats are read here, once, so that an import does no more than a
+// dictionary lookup.
+func sourceStats(t *fsTree) []byte {
+	type stat struct {
+		mtime     int64
+		haveMtime bool
+		size      int
+	}
+	stats := map[string]stat{}
+	for p, f := range t.files {
+		dir, name := path.Split(p)
+		if !strings.HasSuffix(dir, "/__pycache__/") || !strings.HasSuffix(name, ".pyc") {
+			continue
+		}
+		if d := t.data(f); len(d) < 16 || binary.LittleEndian.Uint32(d[4:8]) != 0 {
+			continue // hash-based or not a .pyc
+		}
+		stem, _, _ := strings.Cut(name, ".")
+		src := strings.TrimSuffix(dir, "__pycache__/") + stem + ".py"
+		sf, ok := t.files[src]
+		if _, done := stats[src]; done || !ok || !utf8.ValidString(src) {
+			continue
+		}
+		st := stat{size: len(t.data(sf))}
+		for _, m := range mounts {
+			rel, ok := strings.CutPrefix(src, m.prefix+"/")
+			if !ok || m.tree.fsys == nil {
+				continue
+			}
+			fi, err := fs.Stat(m.tree.fsys, rel)
+			if err != nil {
+				st.size = -1
+				break
+			}
+			if mt := fi.ModTime(); !mt.IsZero() {
+				// CPython's st_mtime is the double sec + nsec*1e-9, which int() truncates.
+				st.mtime, st.haveMtime = int64(float64(mt.Unix())+float64(mt.Nanosecond())*1e-9), true
+			}
+			break
+		}
+		if st.size >= 0 {
+			stats[src] = st
+		}
+	}
+	w := marshalWriter{b: make([]byte, 0, 64*len(stats)+2)}
+	w.b = append(w.b, '{')
+	for src, st := range stats {
+		w.str(src)
+		w.b = append(w.b, ')', 2)
+		if st.haveMtime {
+			w.int(int(int32(uint32(st.mtime))))
+		} else {
+			w.b = append(w.b, 'N')
+		}
+		w.int(int(int32(uint32(st.size))))
+	}
+	w.b = append(w.b, '0')
+	return w.b
+}
+
 // frozenEntry matches CPython's struct _frozen (cpython/import.h, 3.11 and later).
 type frozenEntry struct {
 	name, code      *byte
@@ -363,6 +430,7 @@ var (
 // Frozen module names. Those of data entries cannot be imported by an import statement.
 const (
 	frozenIndexName = "<pythago-fs index>"
+	frozenStatsName = "<pythago-fs stats>"
 	frozenBlobName  = "<pythago-fs data %d>"
 )
 
@@ -385,7 +453,7 @@ func installFSImporter(app string) error {
 	if int32(call2(cPyFsInstall, first, uintptr(len(fsIndex)))) != 0 {
 		return fetchError()
 	}
-	if err := installFrozen(t, pyIndex(t, paths), app); err != nil {
+	if err := installFrozen(t, pyIndex(t, paths), sourceStats(t), app); err != nil {
 		return err
 	}
 	m, err := Import("_pythago_fsimport")
@@ -409,10 +477,12 @@ func installFSImporter(app string) error {
 //     main phase of initialization): this one imports _pythago_fsimport, then loads the
 //     real package in its place.
 //   - the data that _pythago_fs reads, which _imp.find_frozen(name, withdata=True)
-//     returns as a memoryview, without copying: the index, and one entry per blob.
+//     returns as a memoryview, without copying: the index, and one entry per blob;
+//   - the sources' stats (sourceStats), which _pythago_fsimport validates .pyc files
+//     with.
 //
 // It is all C and Python, so it works in forked children, where Go cannot run.
-func installFrozen(t *fsTree, index []byte, app string) error {
+func installFrozen(t *fsTree, index, stats []byte, app string) error {
 	appRepr := "None"
 	if app != "" {
 		appRepr = strconv.Quote(app) // a Python literal too, for a path of ASCII
@@ -467,6 +537,10 @@ codes = {n: marshal.dumps(compile(s, "<frozen %s>" % n, "exec", dont_inherit=Tru
 		return errors.New("py: the file systems' index is too large")
 	}
 	add(frozenIndexName, index, false)
+	if len(stats) > maxFrozen {
+		return errors.New("py: the file systems' source stats are too large")
+	}
+	add(frozenStatsName, stats, false)
 	for i, b := range t.blobs {
 		add(fmt.Sprintf(frozenBlobName, i), b, false)
 	}
@@ -558,13 +632,21 @@ _load()
 // fsImporterSrc is a path-entry finder for fsRoot entries, so CPython's own PathFinder
 // handles packages, namespace packages and pkgutil.iter_modules. It must work in the
 // core phase, before importlib's Python-level modules are importable.
+//
+// GoFSLoader.get_code validates a module's .pyc as SourceLoader.get_code does, with the
+// same helpers, against the stats sourceStats recorded (mtime and size) or the source's
+// hash, and compiles the source instead when it is stale. It never writes a .pyc.
 const fsImporterSrc = `
-import sys, marshal
+import sys, marshal, _imp
 import _pythago_fs as _fs
 import _frozen_importlib as _bs
 import _frozen_importlib_external as _bx
 
 ROOT = "/pythago-fs"
+# {source path: (mtime or None, size)} for sources with a timestamp-based .pyc.
+_stats = marshal.loads(_imp.find_frozen("` + frozenStatsName + `", withdata=True)[0])
+# The key of _imp.source_hash: _RAW_MAGIC_NUMBER in 3.13, pyc_magic_number_token in 3.14.
+_HASH_KEY = int.from_bytes(_bx.MAGIC_NUMBER, "little")
 
 
 def _norm(path):
@@ -604,13 +686,36 @@ class GoFSLoader:
         return _bx.decode_source(self.get_data(self.path))
 
     def get_code(self, fullname):
-        head, _, tail = self.path.rpartition("/")
+        source = None
         tag = sys.implementation.cache_tag
         if tag is not None:
-            pyc = _fs.read("%s/__pycache__/%s.%s.pyc" % (head, tail[:-3], tag))
-            if pyc is not None and pyc[:4] == _bx.MAGIC_NUMBER:
-                return marshal.loads(memoryview(pyc)[16:])
-        return compile(self.get_data(self.path), self.path, "exec", dont_inherit=True)
+            head, _, tail = self.path.rpartition("/")
+            cpath = "%s/__pycache__/%s.%s.pyc" % (head, tail[:-3], tag)
+            pyc = _fs.read(cpath)
+            if pyc is not None:
+                exc = {"name": fullname, "path": cpath}
+                try:
+                    flags = _bx._classify_pyc(pyc, fullname, exc)
+                    if flags & 0b1:
+                        check = _imp.check_hash_based_pycs
+                        if check != "never" and (flags & 0b10 or check == "always"):
+                            source = self.get_data(self.path)
+                            _bx._validate_hash_pyc(pyc, _imp.source_hash(_HASH_KEY, source), fullname, exc)
+                    else:
+                        st = _stats.get(self.path)
+                        if st is None:
+                            raise ImportError("no stats for %r" % self.path, **exc)
+                        mtime, size = st
+                        if mtime is None:  # the file system has none: only the size is checked
+                            mtime = int.from_bytes(pyc[8:12], "little")
+                        _bx._validate_timestamp_pyc(pyc, mtime, size, fullname, exc)
+                except (ImportError, EOFError):
+                    pass
+                else:
+                    return _bx._compile_bytecode(memoryview(pyc)[16:], fullname, cpath, self.path)
+        if source is None:
+            source = self.get_data(self.path)
+        return compile(source, self.path, "exec", dont_inherit=True)
 
     def get_resource_reader(self, fullname):
         if not self._is_pkg:
