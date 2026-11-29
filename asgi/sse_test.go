@@ -47,9 +47,14 @@ import (
 //     value, sleeps s, then sends a body; /failhead?d=s starts, sleeps s, raises;
 //   - /trailers?d=s starts with trailers, sleeps s, sends a body and trailers;
 //   - /file?path=&cl=1&d=s starts (with the file's content-length if cl), sleeps s, and
-//     pathsends the file.
+//     pathsends the file;
+//   - /over?name=N[&first=1] starts (and, with first, sends a body), sets
+//     state[N+"_started"], then blocks its loop (time.sleep, no await) until
+//     state[N+"_go"], and sends a body, recording whether that raised or returned.
 //
-// The WebSocket route accepts, and records the websocket.disconnect it receives. The
+// The WebSocket route accepts, and records the websocket.disconnect it receives; at
+// /ws-over it sets state["ws_started"], blocks its loop until state["ws_go"] as /over
+// does, and sends a message, recording whether that raised or returned. The
 // hooks (Options.StopHook) record their calls: hook, ahook (awaits state["hook_sleep"]
 // seconds), badhook (raises), abadhook (raises after awaiting).
 const sseapp = `
@@ -110,6 +115,9 @@ async def app(scope, receive, send):
     if scope["type"] == "websocket":
         await receive()
         await send({"type": "websocket.accept"})
+        if scope["path"] == "/ws-over":
+            await block_then(lambda: send({"type": "websocket.send", "text": "late"}), "ws")
+            return
         m = await receive()
         events.append("ws %s %s" % (m["type"], m.get("code")))
         return
@@ -157,14 +165,23 @@ async def app(scope, receive, send):
         i = 0
         while True:
             i += 1
-            state[name + "_inflight"] = i
+            # _since before _inflight: a waiting check on another thread (in parallel on
+            # 3.14t) reads _since once it sees _inflight set.
             state[name + "_since"] = time.monotonic()
+            state[name + "_inflight"] = i
             try:
                 await send({"type": "http.response.body", "body": CHUNK, "more_body": True})
             except BaseException as e:
                 events.append("%s raised %s at %d" % (name, type(e).__name__, i))
                 raise
             state[name + "_inflight"] = 0
+    elif path == "/over":
+        await asyncio.sleep(0.001)  # on the loop thread, also inline: ServeHTTP goes on
+        await send(EVENT)
+        if "first" in q:
+            await send({"type": "http.response.body", "body": b"data: 1\n\n", "more_body": True})
+        await block_then(lambda: send({"type": "http.response.body", "body": b"data: 2\n\n",
+                                       "more_body": True}), name)
     elif path == "/until-exit":
         await stream(send, name, until_exit=True)
     elif path == "/delayed":
@@ -206,6 +223,20 @@ async def app(scope, receive, send):
     else:
         await send({"type": "http.response.start", "status": 404, "headers": []})
         await send({"type": "http.response.body", "body": b""})
+
+async def block_then(send_late, name):
+    # Blocks the loop thread, which delivers nothing meanwhile, as an application whose
+    # sends never wait would (bounded, should the test fail to say go).
+    state[name + "_started"] = True
+    deadline = time.monotonic() + 30
+    while not state.get(name + "_go") and time.monotonic() < deadline:
+        time.sleep(0.002)
+    try:
+        await send_late()
+    except BaseException as e:
+        events.append("%s raised %s" % (name, type(e).__name__))
+        raise
+    events.append(name + " returned")
 
 def _record(what):
     events.append("%s %d" % (what, threading.get_ident()))
@@ -437,7 +468,7 @@ func TestSendWaitingForDrainRaises(t *testing.T) {
 				t.Fatal(err)
 			}
 			// Nothing is read: the socket buffers fill, and a send waits for the drain.
-			sseWait(t, `state.get("d_inflight", 0) > 0 and time.monotonic() - state["d_since"] > 0.3`,
+			sseWait(t, `state.get("d_inflight", 0) > 0 and time.monotonic() - state.get("d_since", time.monotonic()) > 0.3`,
 				"a send() waiting for the client")
 			inflight := sseEval(t, `state["d_inflight"]`)
 			conn.(*net.TCPConn).SetLinger(0) // a reset: the server's next write fails
@@ -449,6 +480,72 @@ func TestSendWaitingForDrainRaises(t *testing.T) {
 			}
 			if l := matching(log(), "Exception in ASGI application"); len(l) > 0 {
 				t.Errorf("logged %q", l)
+			}
+		})
+	}
+}
+
+// TestSendAfterRequestOver: a send() that reaches Go after Go is done with the request
+// (the client left) raises ClientDisconnected although the loop has not delivered the
+// disconnect: an application whose sends never wait never lets the loop run, and would
+// otherwise send on forever into a request that discards it (under Wine, /drain's loop
+// did, and kept its task's critical section, so that tasks["d"].done() never returned).
+// The late send is a body (first), the held head with its first body (respond), or a
+// WebSocket message.
+func TestSendAfterRequestOver(t *testing.T) {
+	for _, lt := range []bool{false, true} {
+		t.Run(fmt.Sprintf("LoopThread=%v", lt), func(t *testing.T) {
+			s, ts := sseServer(t, asgi.Options{LoopThread: lt})
+			log := sseLog(t)
+			for _, route := range []string{"first", "respond", "ws"} {
+				name := route
+				before := len(log())
+				if route == "ws" {
+					ctx, cancel := context.WithTimeout(context.Background(), lostAfter)
+					c, _, err := websocket.Dial(ctx, wsURL(ts, "/ws-over"), nil)
+					cancel()
+					if err != nil {
+						t.Fatal(err)
+					}
+					sseWait(t, `state.get("ws_started", False)`, "the WebSocket's accept")
+					c.CloseNow() // no close frame: the connection just ends
+				} else {
+					conn, err := net.Dial("tcp", ts.Listener.Addr().String())
+					if err != nil {
+						t.Fatal(err)
+					}
+					target := "/over?name=" + name
+					if route == "first" {
+						target += "&first=1"
+					}
+					if _, err := io.WriteString(conn, "GET "+target+" HTTP/1.1\r\nHost: x\r\n\r\n"); err != nil {
+						t.Fatal(err)
+					}
+					sseWait(t, `state.get("`+name+`_started", False)`, route+": the response's start")
+					if route == "first" { // the head and the first body reached the client
+						conn.SetReadDeadline(time.Now().Add(lostAfter))
+						if _, err := bufio.NewReader(conn).ReadString('\n'); err != nil {
+							t.Fatalf("%s: reading the response: %v", route, err)
+						}
+					}
+					conn.(*net.TCPConn).SetLinger(0)
+					conn.Close()
+				}
+				// Go is done with it (ServeHTTP returned) while the loop is blocked.
+				for deadline := time.Now().Add(lostAfter); asgi.Requests(s) != 0; time.Sleep(time.Millisecond) {
+					if time.Now().After(deadline) {
+						t.Fatalf("%s: the request still registered after %v", route, lostAfter)
+					}
+				}
+				ssePy(t, `state["`+name+`_go"] = True`, false)
+				waitSSEEvent(t, name+" r")
+				ev := sseEvents(t)
+				if want := name + " raised ClientDisconnected"; !slices.Contains(ev, want) {
+					t.Errorf("%s: events %q; want %q", route, ev, want)
+				}
+				if l := matching(log()[before:], "Exception in ASGI application", "without completing"); len(l) > 0 {
+					t.Errorf("%s: logged %q", route, l)
+				}
 			}
 		})
 	}

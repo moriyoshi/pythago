@@ -61,7 +61,7 @@ func exitStatus(err error) int {
 	if errors.As(err, &pe) {
 		if status, ok := pe.SystemExit(); ok {
 			if pe.exitPrint {
-				fmt.Fprintln(os.Stderr, pe.Message)
+				fmt.Fprintln(os.Stderr, pe.exitMsg)
 			}
 			return status
 		}

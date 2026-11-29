@@ -14,14 +14,16 @@ type Error struct {
 	Message   string // str(exception)
 	Traceback string // the traceback as Python prints it
 	exc       *Object
-	exit      int  // SystemExit's status
-	isExit    bool // the exception is a SystemExit
-	exitPrint bool // its code is a message to print on exit
+	exit      int    // SystemExit's status
+	isExit    bool   // the exception is a SystemExit, or of a subclass
+	exitPrint bool   // python prints exitMsg on exit
+	exitMsg   string // str(code), or str(exception) when it has no code
 }
 
-// SystemExit reports whether the exception is a SystemExit (sys.exit()) and the exit
-// status Python would use: 0 for a None code, the integer code, or 1 for any other value,
-// which python prints to stderr ([Run] does too).
+// SystemExit reports whether the exception is a SystemExit (sys.exit()), or of a
+// subclass, and the exit status Python would use: 0 for a None code, the integer code
+// (-1 for one outside int64), or 1 for any other value, which python prints to stderr
+// ([Run] does too).
 func (e *Error) SystemExit() (status int, ok bool) { return e.exit, e.isExit }
 
 func (e *Error) Error() string {
@@ -34,83 +36,134 @@ func (e *Error) Error() string {
 // Exception returns a new reference to the exception object.
 func (e *Error) Exception() *Object { return e.exc.NewRef() }
 
-// fetchError takes the raised exception, clearing Python's error indicator.
+// fetchError takes the raised exception, clearing Python's error indicator. Its
+// lookups hold raw references, released as soon as they are read (an owned *Object
+// costs 3 allocations: the Object and its cleanup), and pass their names as constant C
+// strings.
 func fetchError() error {
 	p := call0(cErrGetRaised)
 	if p == 0 {
 		return errors.New("py: C API call failed without setting an exception")
 	}
 	e := &Error{exc: own(p)}
-	if cls := quiet(callStr1(cObjectGetAttrString, p, "__class__")); cls != nil {
-		e.Type = quietStr(callStr1(cObjectGetAttrString, cls.p, "__qualname__"))
-		if mod := quietStr(callStr1(cObjectGetAttrString, cls.p, "__module__")); mod != "" && mod != "builtins" {
-			e.Type = mod + "." + e.Type
+	if cls := quiet(call2(cObjectGetAttrString, p, cname("__class__\x00"))); cls != 0 {
+		e.Type = quietStr(call2(cObjectGetAttrString, cls, cname("__qualname__\x00")))
+		if mod := quiet(call2(cObjectGetAttrString, cls, cname("__module__\x00"))); mod != 0 {
+			if m := utf8View(mod); len(m) > 0 && string(m) != "builtins" {
+				e.Type = string(m) + "." + e.Type
+			}
+			decRef(mod)
 		}
-		cls.Close()
+		decRef(cls)
 	}
 	e.Message = quietStr(call1(cObjectStr, p))
-	if e.Type == "SystemExit" {
-		e.isExit, e.exit = true, 1
-		if code := quiet(callStr1(cObjectGetAttrString, p, "code")); code != nil {
-			switch int32(call1(cPyKind, code.p)) {
-			case kindNone:
-				e.exit = 0
-			case kindInt, kindBool:
-				if n, err := code.Int64(); err == nil {
-					e.exit = int(n)
-				} else {
-					call0(cErrClear)
-				}
-			default:
-				e.exitPrint = true // sys.exit("message")
-			}
-			code.Close()
-		}
+	if call2(cErrGivenExceptionMatches, p, cExcSystemExit) != 0 {
+		e.setExit(p)
 	}
-	if tb := quiet(callStr0(cImportImportModule, "traceback")); tb != nil {
-		if f := quiet(callStr1(cObjectGetAttrString, tb.p, "format_exception")); f != nil {
-			argv := [2]uintptr{p}
-			if lines := quiet(call4(cObjectVectorcallDict, f.p, uintptr(unsafe.Pointer(&argv[0])), 1, 0)); lines != nil {
-				if v, err := lines.Go(); err == nil {
-					var b strings.Builder
-					for _, l := range v.([]any) {
-						s, _ := l.(string)
-						b.WriteString(s)
-					}
-					e.Traceback = b.String()
-				}
-				lines.Close()
-			}
-			f.Close()
-		}
-		tb.Close()
-	}
+	e.Traceback = formatException(p)
 	return e
 }
 
-// quiet wraps a new reference, or clears the error when p is NULL; for best-effort
+// setExit sets the status python's command line exits with for the SystemExit p, and
+// what it prints first (as _Py_HandleSystemExit does): 0 for a None code, an int code
+// (-1 for one that does not fit), else 1 after printing str(code), or str(p) if code
+// cannot be read.
+func (e *Error) setExit(p uintptr) {
+	e.isExit, e.exit = true, 1
+	code := quiet(call2(cObjectGetAttrString, p, cname("code\x00")))
+	if code == 0 {
+		e.exitPrint, e.exitMsg = true, e.Message
+		return
+	}
+	switch int32(call1(cPyKind, code)) {
+	case kindNone:
+		e.exit = 0
+	case kindInt, kindBool:
+		if n, overflow := longAsInt64(code); overflow || n == -1 && call0(cErrOccurred) != 0 {
+			call0(cErrClear)
+			e.exit = -1
+		} else {
+			e.exit = int(n)
+		}
+	default: // sys.exit("message")
+		e.exitPrint, e.exitMsg = true, quietStr(call1(cObjectStr, code))
+	}
+	decRef(code)
+}
+
+// formatException is "".join(traceback.format_exception(exc)), or "" if that fails
+// (best effort, as for quiet). The lines are read where they are, not decoded into
+// strings first.
+func formatException(exc uintptr) string {
+	tb := quiet(call1(cImportImportModule, cname("traceback\x00")))
+	if tb == 0 {
+		return ""
+	}
+	defer decRef(tb)
+	f := quiet(call2(cObjectGetAttrString, tb, cname("format_exception\x00")))
+	if f == 0 {
+		return ""
+	}
+	defer decRef(f)
+	cell := getOutCell() // its p is the one-argument vector: a local would escape
+	cell.p = exc
+	lines := quiet(call4(cObjectVectorcallDict, f, uintptr(unsafe.Pointer(&cell.p)), 1, 0))
+	putOutCell(cell)
+	if lines == 0 {
+		return ""
+	}
+	defer decRef(lines)
+	n := int(int64(call1(cListSize, lines)))
+	if n < 0 { // not a list
+		call0(cErrClear)
+		return ""
+	}
+	var b strings.Builder
+	for i := range n {
+		if l := quiet(call2(cListGetItemRef, lines, uintptr(i))); l != 0 {
+			b.Write(utf8View(l)) // copied before l is released
+			decRef(l)
+		}
+	}
+	return b.String()
+}
+
+// cname is the address of s, a NUL-terminated constant, as a C string: static data,
+// where callStr0 and callStr1 copy a name into a new C string on every call.
+func cname(s string) uintptr { return uintptr(unsafe.Pointer(unsafe.StringData(s))) }
+
+// quiet returns p, a new reference, clearing the error when p is NULL; for best-effort
 // lookups while building an Error.
-func quiet(p uintptr) *Object {
+func quiet(p uintptr) uintptr {
 	if p == 0 {
+		call0(cErrClear)
+	}
+	return p
+}
+
+// quietStr is the str p (a new reference, which it releases) as a Go string, or "" if p
+// is NULL or not a str, clearing the error.
+func quietStr(p uintptr) string {
+	if quiet(p) == 0 {
+		return ""
+	}
+	s := string(utf8View(p))
+	decRef(p)
+	return s
+}
+
+// utf8View is the UTF-8 form of the str p, which p owns: valid while p lives. It is nil,
+// with the error cleared, if p is not a str or has no UTF-8 form.
+func utf8View(p uintptr) []byte {
+	cell := getOutCell() // a local would escape on every call
+	s := call2(cUnicodeAsUTF8AndSize, p, uintptr(unsafe.Pointer(&cell.n)))
+	n := cell.n
+	putOutCell(cell)
+	if s == 0 {
 		call0(cErrClear)
 		return nil
 	}
-	return own(p)
-}
-
-func quietStr(p uintptr) string {
-	o := quiet(p)
-	if o == nil {
-		return ""
-	}
-	defer o.Close()
-	var n int64
-	s := call2(cUnicodeAsUTF8AndSize, o.p, uintptr(unsafe.Pointer(&n)))
-	if s == 0 {
-		call0(cErrClear)
-		return ""
-	}
-	return string(unsafe.Slice((*byte)(cptr(s)), n))
+	return unsafe.Slice((*byte)(cptr(s)), n)
 }
 
 // raise sets err as the current Python exception: a Python exception is re-raised, any

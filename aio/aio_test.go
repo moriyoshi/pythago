@@ -346,6 +346,269 @@ for name, factory in loops.items():
 `)
 }
 
+// The sock_* methods on every loop, stock asyncio's included (its selector loop, and its
+// default loop: the proactor on Windows), with the same assertions: socketpair and TCP
+// echo (sock_sendall, sock_recv, sock_recv_into, past the socket buffers), sock_accept
+// and sock_connect (by address and by name), a refused connect, a cancelled sock_recv
+// that leaves no reader behind, UDP (sock_sendto, sock_recvfrom, sock_recvfrom_into), a
+// blocking socket in debug mode, and sock_sendfile: native where the loop has a native
+// path (offset, count, the file's position, past the socket buffers, fallback=False, and a
+// cancel on Unix), SendfileNotAvailableError for fallback=False where it has none.
+func TestSockMethods(t *testing.T) {
+	run(t, `
+import tempfile
+
+BIG = bytes(range(256)) * (4 << 12)  # 4 MiB: more than the socket buffers hold
+
+# Wine (its ntdll exports wine_get_version). Wine 11.21 hangs a TCP echo of BIG on
+# every loop, stock asyncio's selector loop included: once about 2 MB are in flight both
+# ways on a loopback connection, a send or recv on its non-blocking socket blocks for
+# good (seen in a loop of select, send and recv without asyncio). There the echo sends
+# ECHO, 1 MiB, which passes.
+WINE = sys.platform == "win32" and hasattr(__import__("ctypes").WinDLL("ntdll"), "wine_get_version")
+ECHO = BIG[:1 << 20] if WINE else BIG
+
+async def recv_exactly(loop, sock, n):
+    got = bytearray()
+    while len(got) < n:
+        chunk = await loop.sock_recv(sock, 65536)
+        assert chunk, ("EOF after", len(got))
+        got += chunk
+    return bytes(got)
+
+async def sock_methods(name):
+    loop = asyncio.get_running_loop()
+    # The stock proactor has no add_reader: what needs one is checked on the others.
+    proactor = sys.platform == "win32" and isinstance(loop, asyncio.ProactorEventLoop)
+    readers = not proactor
+
+    def no_callbacks(*socks):  # sock_* removed their readers and writers when done
+        if readers:
+            for s in socks:
+                assert loop.remove_reader(s) is False, (name, "a reader was left on", s)
+                assert loop.remove_writer(s) is False, (name, "a writer was left on", s)
+
+    # A socketpair: sock_sendall past the buffers while the other end reads with
+    # sock_recv_into, then back with sock_recv.
+    a, b = socket.socketpair()
+    a.setblocking(False)
+    b.setblocking(False)
+    async def read_into(sock, n):
+        buf, got = bytearray(65536), bytearray()
+        while len(got) < n:
+            k = await loop.sock_recv_into(sock, buf)
+            assert k, ("EOF after", len(got))
+            got += buf[:k]
+        return bytes(got)
+    sent, got = await asyncio.gather(loop.sock_sendall(a, BIG), read_into(b, len(BIG)))
+    # None, except on the stock proactor, whose sock_sendall returns its overlapped send's
+    # result: the count sent.
+    assert sent == (len(BIG) if proactor else None) and got == BIG, (name, sent, len(got))
+    await loop.sock_sendall(b, memoryview(b"back"))
+    assert await recv_exactly(loop, a, 4) == b"back", name
+    no_callbacks(a, b)
+
+    # A cancelled sock_recv (waiting: nothing to read) leaves no reader: the data sent
+    # afterwards is there for the next receive, and a reader added on the fd is called.
+    task = asyncio.ensure_future(loop.sock_recv(b, 100))
+    await asyncio.sleep(0.05)
+    assert not task.done(), name
+    task.cancel()
+    try:
+        await task
+    except asyncio.CancelledError:
+        pass
+    else:
+        raise AssertionError((name, "sock_recv was not cancelled"))
+    await asyncio.sleep(0)
+    no_callbacks(b)
+    if readers:
+        called = loop.create_future()
+        loop.add_reader(b, lambda: called.done() or called.set_result(b.recv(100)))
+        a.send(b"after")
+        assert await asyncio.wait_for(called, 5) == b"after", name
+        assert loop.remove_reader(b) is True, name
+    else:
+        a.send(b"after")
+        assert await asyncio.wait_for(loop.sock_recv(b, 100), 5) == b"after", name
+    a.close()
+    b.close()
+
+    # TCP: sock_accept waits for sock_connect, by address and by name; then an echo.
+    lst = socket.socket()
+    lst.bind(("127.0.0.1", 0))
+    lst.listen(8)
+    lst.setblocking(False)
+    port = lst.getsockname()[1]
+    # By name too, except on the stock proactor, whose sock_connect resolves nothing
+    # (ConnectEx fails with WSAEINVAL).
+    for host in ("127.0.0.1",) if proactor else ("127.0.0.1", "localhost"):
+        accepting = asyncio.ensure_future(loop.sock_accept(lst))
+        await asyncio.sleep(0.05)
+        assert not accepting.done(), name
+        c = socket.socket()
+        c.setblocking(False)
+        r = await loop.sock_connect(c, (host, port))  # the stock proactor returns the socket
+        assert r is (c if proactor else None), (name, host, r)
+        conn, addr = await asyncio.wait_for(accepting, 5)
+        assert addr == c.getsockname() and conn.getpeername() == c.getsockname(), (name, addr)
+        assert conn.gettimeout() == 0, (name, "an accepted socket is non-blocking")
+        async def echo_server():
+            buf = bytearray(65536)
+            while k := await loop.sock_recv_into(conn, buf):
+                await loop.sock_sendall(conn, buf[:k])
+            conn.close()
+        server = asyncio.ensure_future(echo_server())
+        _, got = await asyncio.gather(loop.sock_sendall(c, ECHO), recv_exactly(loop, c, len(ECHO)))
+        assert got == ECHO, (name, host, len(got))
+        c.shutdown(socket.SHUT_WR)
+        await asyncio.wait_for(server, 5)
+        assert await loop.sock_recv(c, 100) == b"", (name, host)
+        no_callbacks(c, lst)
+        c.close()
+    lst.close()
+
+    # A refused connect: a port nobody listens on.
+    free = socket.socket()
+    free.bind(("127.0.0.1", 0))
+    refused_port = free.getsockname()[1]
+    free.close()
+    c = socket.socket()
+    c.setblocking(False)
+    try:
+        await asyncio.wait_for(loop.sock_connect(c, ("127.0.0.1", refused_port)), 10)
+    except ConnectionRefusedError:
+        pass
+    else:
+        raise AssertionError((name, "connected to a closed port"))
+    no_callbacks(c)
+    c.close()
+
+    # UDP: sock_recvfrom waiting for sock_sendto, then sock_recvfrom_into.
+    u1, u2 = socket.socket(type=socket.SOCK_DGRAM), socket.socket(type=socket.SOCK_DGRAM)
+    for u in (u1, u2):
+        u.bind(("127.0.0.1", 0))
+        u.setblocking(False)
+    receiving = asyncio.ensure_future(loop.sock_recvfrom(u2, 100))
+    await asyncio.sleep(0.05)
+    assert not receiving.done(), name
+    assert await loop.sock_sendto(u1, b"datagram", u2.getsockname()) == 8, name
+    assert await asyncio.wait_for(receiving, 5) == (b"datagram", u1.getsockname()), name
+    buf = bytearray(100)
+    receiving = asyncio.ensure_future(loop.sock_recvfrom_into(u2, buf, 5))
+    await asyncio.sleep(0.05)
+    assert await loop.sock_sendto(u1, b"abc", u2.getsockname()) == 3, name
+    assert await asyncio.wait_for(receiving, 5) == (3, u1.getsockname()), name
+    assert buf[:3] == b"abc", (name, buf[:3])
+    no_callbacks(u1, u2)
+    u1.close()
+    u2.close()
+
+    # A blocking socket, in debug mode: ValueError (the proactor checks connects only).
+    blocking = socket.socket()
+    loop.set_debug(True)
+    try:
+        calls = [lambda: loop.sock_connect(blocking, ("127.0.0.1", refused_port))]
+        if readers:
+            calls += [lambda: loop.sock_recv(blocking, 1), lambda: loop.sock_sendall(blocking, b"x"),
+                      lambda: loop.sock_accept(blocking)]
+        for call in calls:
+            try:
+                await call()
+            except ValueError as e:
+                assert "non-blocking" in str(e), (name, e)
+            else:
+                raise AssertionError((name, "a blocking socket was taken"))
+    finally:
+        loop.set_debug(False)
+    blocking.close()
+
+    # sock_sendfile, natively where the loop has a native path: os.sendfile on Unix (every
+    # loop here, GoEventLoop's being the unix selector loop's), TransmitFile on the stock
+    # proactor. GoEventLoop and asyncio's selector loop on Windows have none: there
+    # sock_sendfile is the fallback (the file read in the executor, sent with
+    # sock_sendall), and fallback=False raises SendfileNotAvailableError. Over TCP, with
+    # both ends' buffers bounded, so that BIG is many times what they hold.
+    native = sys.platform != "win32" or proactor
+    lst = socket.socket()
+    lst.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 65536)  # the accepted socket's
+    lst.bind(("127.0.0.1", 0))
+    lst.listen(1)
+    a = socket.socket()
+    a.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 65536)
+    a.connect(lst.getsockname())
+    b, _ = lst.accept()
+    lst.close()
+    a.setblocking(False)
+    b.setblocking(False)
+    with tempfile.TemporaryFile() as f:
+        f.write(BIG)
+        f.flush()
+        # The file from an offset, then a count of it from another; the file's position
+        # after each is where the bytes sent end.
+        n, got = await asyncio.gather(loop.sock_sendfile(a, f, 100, fallback=not native),
+                                      recv_exactly(loop, b, len(BIG) - 100))
+        assert n == len(BIG) - 100 and got == BIG[100:], (name, n, len(got))
+        assert f.tell() == len(BIG), (name, f.tell())
+        n, got = await asyncio.gather(loop.sock_sendfile(a, f, 10, 1000, fallback=not native),
+                                      recv_exactly(loop, b, 1000))
+        assert n == 1000 and got == BIG[10:1010], (name, n)
+        assert f.tell() == 1010, (name, f.tell())
+        no_callbacks(a, b)
+        if not native:
+            try:
+                await loop.sock_sendfile(a, f, 0, 10, fallback=False)
+            except asyncio.SendfileNotAvailableError:
+                pass
+            else:
+                raise AssertionError((name, "a file was sent natively"))
+            assert f.tell() == 1010, (name, f.tell())
+        if sys.platform != "win32":
+            # A cancelled native sock_sendfile (waiting: the other end reads nothing)
+            # removes its writer and leaves the file's position where it was: os.sendfile
+            # reads at an offset of its own, and the unix loop sets the position only when
+            # the send ends (done or failed), or when its writer runs after the cancel.
+            f.seek(5)
+            task = asyncio.ensure_future(loop.sock_sendfile(a, f, 100, fallback=False))
+            await asyncio.sleep(0.05)
+            assert not task.done(), name
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+            else:
+                raise AssertionError((name, "sock_sendfile was not cancelled"))
+            no_callbacks(a)
+            assert f.tell() == 5, (name, f.tell())
+            # What was sent before the cancel is the file's from the offset on: more than
+            # nothing and less than all of it.
+            a.shutdown(socket.SHUT_WR)
+            got = bytearray()
+            while chunk := await loop.sock_recv(b, 65536):
+                got += chunk
+            assert 0 < len(got) < len(BIG) - 100 and got == BIG[100:100 + len(got)], (name, len(got))
+    no_callbacks(a, b)
+    a.close()
+    b.close()
+
+loops = {"asyncio.SelectorEventLoop": asyncio.SelectorEventLoop,
+         "asyncio.EventLoop": asyncio.EventLoop, **LOOPS}
+for name, factory in loops.items():
+    loop = factory()
+    errors = []  # an exception in a callback: asyncio only logs it
+    loop.set_exception_handler(lambda loop, ctx: errors.append(ctx))
+    try:
+        loop.run_until_complete(sock_methods(name))
+    except Exception as e:
+        import traceback
+        raise AssertionError("%s: %r\n%s" % (name, e, traceback.format_exc())) from e
+    finally:
+        loop.close()
+    assert not errors, (name, errors)
+`)
+}
+
 // A loop waiting for Go has released its thread state: other goroutines enter Python.
 func TestLoopReleasesThreadState(t *testing.T) {
 	started := make(chan struct{})

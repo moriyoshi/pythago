@@ -49,7 +49,9 @@
 //
 // The scope's spec_version is 2.4: once the client has gone away, send() raises
 // pythago_asgi.ClientDisconnected (an OSError), for HTTP as for WebSockets, which is how
-// Starlette's StreamingResponse stops its generator. It is not logged as the
+// Starlette's StreamingResponse stops its generator; also before the loop has delivered
+// the disconnect, which it never would to an application whose sends never wait (they
+// never let it run), once Go is done with the request. It is not logged as the
 // application's error, nor is an exception raised in direct response to it (its
 // __cause__ or __context__), as Starlette's ClientDisconnect is; one raised while that is
 // handled is.
@@ -227,6 +229,9 @@ type Server struct {
 	// onRestart, when set (tests only: export_test.go, before the server serves), runs in
 	// detach on the worker's thread when the slot restarts, with the backoff it waits.
 	onRestart func(index int, delay time.Duration)
+	// onDrop, when set (tests only: export_test.go, before the server serves), runs on a
+	// response's goroutine each time it drops a queue array (keepQuiet).
+	onDrop func()
 }
 
 // slot is a worker index: the worker attached last, and its restarts.
@@ -267,7 +272,7 @@ type worker struct {
 
 	// The holder's own (no lock: one holder at a time).
 	spare []*request                // pending's other array, swapped in by Serve
-	args  []any                     // a batch's serve_inline arguments
+	args  []py.Arg                  // a batch's serve_inline arguments (appendInline)
 	addrs map[addrKey][2]*py.Object // server addresses' host and port objects (serverAddr)
 }
 
@@ -433,7 +438,9 @@ func (w *worker) Serve() {
 		}
 		// The values are converted (strings and bytes copied) before serve_inline runs:
 		// nothing Python keeps refers to Go memory, and the requests may be recycled.
-		r, err := w.serve.Call(args...)
+		// Tagged (py.Arg), none is boxed: as an any, each string, byte slice and int of
+		// 256 or more (h, the client's port) was an allocation.
+		r, err := w.serve.CallArgs(args...)
 		clear(args)
 		w.args = args[:0]
 		for i, q := range batch {
@@ -497,7 +504,7 @@ func (w *worker) Lock() {
 // inlineArgs are the values of an inline request that ServeHTTP prepares and the holder
 // passes to serve_inline (appendInline). The byte slices share request.buf.
 type inlineArgs struct {
-	method, version, scheme any // constants (*py.Object), or a string
+	method, version, scheme py.Arg // constants (py.Obj), or a py.Str (constArg)
 	rawPath, query, headers []byte
 	path                    string
 	client                  bool // clientHost and clientPort are set
@@ -519,7 +526,7 @@ func (q *request) prepare(r *http.Request, hlen int, body []byte, more bool) {
 	buf = packHeaders(buf, r)
 	n, m := len(rawPath), len(rawPath)+len(r.URL.RawQuery)
 	in := &q.in
-	in.method, in.version, in.scheme = constant(r.Method), constant(version), constant(scheme)
+	in.method, in.version, in.scheme = constArg(r.Method), constArg(version), constArg(scheme)
 	in.rawPath, in.query, in.headers = buf[:n:n], buf[n:m:m], buf[m:]
 	in.path = validPath(r.URL.Path)
 	in.clientHost, in.clientPort, in.client = splitAddr(r.RemoteAddr)
@@ -533,22 +540,28 @@ func (q *request) prepare(r *http.Request, hlen int, body []byte, more bool) {
 // server's address are Python objects made once, which saves creating them per request
 // (and on free-threaded builds, the strings are immortal and the port is the worker's
 // own: no reference counts shared between workers). The holder calls it, attached.
-func (w *worker) appendInline(args []any, q *request) []any {
+//
+// The arguments are py.Arg values, which box nothing: a Str or Bytes refers to q's
+// memory (request.buf, the body's chunk) until CallArgs copies it, which the queue's
+// reference to q (submit) outlives.
+func (w *worker) appendInline(args []py.Arg, q *request) []py.Arg {
 	in := &q.in
-	var ch, cp any
+	var ch, cp py.Arg // None
 	if in.client {
-		ch, cp = in.clientHost, in.clientPort
+		ch, cp = py.Str(in.clientHost), py.Int(int64(in.clientPort))
 	}
 	sh, sp := w.serverAddr(in.local)
-	return append(args, q.h, in.method, in.version, in.scheme, in.rawPath, in.path, bytesArg(in.query),
-		in.headers, ch, cp, sh, sp, bodyArg(in), in.more, q.offered)
+	return append(args, py.Int(q.h), in.method, in.version, in.scheme, py.Bytes(in.rawPath),
+		py.Str(in.path), bytesArg(in.query), py.Bytes(in.headers), ch, cp, sh, sp, bodyArg(in),
+		py.Bool(in.more), py.Bool(q.offered))
 }
 
 // bodyArg is the body's argument: its fused slot, which the conversion makes the bytes
-// object in place, else the body (copied).
-func bodyArg(in *inlineArgs) any {
+// object in place (py.Any: a pointer, not boxed; From's own conversion), else the body
+// (copied).
+func bodyArg(in *inlineArgs) py.Arg {
 	if in.fused != nil {
-		return in.fused
+		return py.Any(in.fused)
 	}
 	return bytesArg(in.body)
 }
@@ -643,11 +656,11 @@ func readFusedBody(body io.Reader, n int64, limit int) (fb *fusion.Bytes, data [
 }
 
 // bytesArg is b as an argument: the shared empty bytes object when b is empty.
-func bytesArg(b []byte) any {
+func bytesArg(b []byte) py.Arg {
 	if len(b) == 0 {
-		return constants.empty
+		return py.Obj(constants.empty)
 	}
-	return b
+	return py.Bytes(b)
 }
 
 // constants are Python objects for strings most requests carry (methods, HTTP versions,
@@ -710,6 +723,14 @@ func constant(s string) any {
 	return s
 }
 
+// constArg is constant as an argument of CallArgs: s's constant object, or s, unboxed.
+func constArg(s string) py.Arg {
+	if o := constants.strs[s]; o != nil {
+		return py.Obj(o)
+	}
+	return py.Str(s)
+}
+
 // addrKey identifies a TCP address without formatting it.
 type addrKey struct {
 	ip   [16]byte
@@ -724,10 +745,11 @@ const maxAddrs = 64
 // serverAddr returns the host and port of the server's address (the scope's "server") as
 // objects the worker made once per address: the host interned, the port the worker's own
 // (an int cannot be made immortal; one shared by all workers would have its reference
-// count contended). The holder calls it, attached.
-func (w *worker) serverAddr(a net.Addr) (host, port any) {
+// count contended), as arguments of CallArgs (appendInline): None for none, and the
+// address's host and port, unboxed, for one not cached. The holder calls it, attached.
+func (w *worker) serverAddr(a net.Addr) (host, port py.Arg) {
 	if a == nil {
-		return nil, nil
+		return py.Arg{}, py.Arg{}
 	}
 	ta, ok := a.(*net.TCPAddr)
 	var k addrKey
@@ -735,32 +757,32 @@ func (w *worker) serverAddr(a net.Addr) (host, port any) {
 		copy(k.ip[:], ta.IP)
 		k.n, k.port, k.zone = len(ta.IP), ta.Port, ta.Zone
 		if hp, ok := w.addrs[k]; ok {
-			return hp[0], hp[1]
+			return py.Obj(hp[0]), py.Obj(hp[1])
 		}
 	} else {
 		ok = false
 	}
 	h, p, valid := splitAddr(a.String())
 	if !valid {
-		return nil, nil
+		return py.Arg{}, py.Arg{}
 	}
 	if !ok || len(w.addrs) >= maxAddrs {
-		return h, p
+		return py.Str(h), py.Int(int64(p))
 	}
 	ho, err := internString(h)
 	if err != nil {
-		return h, p
+		return py.Str(h), py.Int(int64(p))
 	}
 	po, err := py.From(p)
 	if err != nil {
 		ho.Close()
-		return h, p
+		return py.Str(h), py.Int(int64(p))
 	}
 	if w.addrs == nil {
 		w.addrs = map[addrKey][2]*py.Object{}
 	}
 	w.addrs[k] = [2]*py.Object{ho, po}
-	return ho, po
+	return py.Obj(ho), py.Obj(po)
 }
 
 var (
@@ -1193,13 +1215,15 @@ type request struct {
 	queue []action
 	// spare is the response's goroutine's: queue's other array, which it swaps in as it
 	// takes the queue (Python queues into one array while it performs the other's)
-	spare    []action
-	quiet    int       // the response's goroutine's: swaps in a row that used little of their array
-	ring     chunkRing // small body chunks after the first (bodyAction)
-	queued   int       // response bytes queued and not yet written
-	draining bool      // send() waits for queued to fall to the low-water mark
-	dead     bool      // the handler returned: Python's actions are dropped
-	kick     chan struct{}
+	spare []action
+	// quietSince is the response's goroutine's: since when its swaps have used little of
+	// their arrays (zero while they do not)
+	quietSince time.Time
+	ring       chunkRing // small body chunks after the first (bodyAction)
+	queued     int       // response bytes queued and not yet written
+	draining   bool      // send() waits for queued to fall to the low-water mark
+	dead       bool      // the handler returned: Python's actions are dropped
+	kick       chan struct{}
 	// passed: ServeHTTP is passing the request to wk (submit or the post), and checks
 	// whether wk detached only after it set this; before, it may still go to another
 	// worker (reassign), and detachWorker's walk leaves it alone.
@@ -1738,12 +1762,16 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				if a.obj != nil {
 					wk.release(a.obj)
 				}
-				q.written(len(a.data), a.ring)
 				if err != nil {
+					// Only the "x": a "d" before it could resume a send() waiting for the
+					// drain as if the client had drained, should the loop take it alone,
+					// and the send in flight would not be the one that raises.
+					q.unqueued(len(a.data), a.ring)
 					releaseRest(wk, acts[i+1:])
 					wk.loop.Post(wk.token, py.Tuple{"x", q.h})
 					return
 				}
+				q.written(len(a.data), a.ring)
 				if !a.more && !trailers {
 					releaseRest(wk, acts[i+1:])
 					return
@@ -1831,15 +1859,23 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// All done: the next swap gives this array back to Python. A burst of small
 		// chunks grows the two arrays to what it queues between two swaps (up to
 		// HighWater's worth), and they are kept while it goes on, also while it
-		// alternates large and small batches (backpressure); once maxQuiet swaps in a
-		// row used little of them, the stream has calmed down, and it drops them.
-		if c := cap(acts); c > minKeptActions && len(acts) < c/8 {
-			if q.quiet++; q.quiet >= maxQuiet {
-				q.quiet = 0
-				continue
+		// alternates large and small batches (backpressure); once its swaps have used
+		// little of them for keepQuiet, the stream has calmed down, and it drops them
+		// (the other array at its next swap). A count of swaps in a row was no measure
+		// of that: a burst's swaps come microseconds apart, and a run of small ones
+		// between two that the scheduler let grow (a busy host, Wine) dropped an array
+		// that the next large one grew again, its garbage as much as the burst's.
+		switch c := cap(acts); {
+		case c <= minKeptActions: // kept however little it is used
+		case len(acts) >= c/8:
+			q.quietSince = time.Time{}
+		case q.quietSince.IsZero():
+			q.quietSince = time.Now()
+		case time.Since(q.quietSince) >= time.Duration(keepQuiet.Load()):
+			if s.onDrop != nil {
+				s.onDrop()
 			}
-		} else {
-			q.quiet = 0
+			continue
 		}
 		clear(acts)
 		q.spare = acts[:0]
@@ -1847,11 +1883,13 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 // A response keeps a queue array of up to minKeptActions however little it uses it, and
-// a larger one until maxQuiet swaps in a row used less than an eighth of their array.
-const (
-	minKeptActions = 64
-	maxQuiet       = 32
-)
+// a larger one until its swaps have used less than an eighth of their arrays for
+// keepQuiet (nanoseconds; set by the tests).
+const minKeptActions = 64
+
+var keepQuiet atomic.Int64
+
+func init() { keepQuiet.Store(int64(time.Second)) }
 
 // unavailable answers a request the server does not serve because it is shutting down.
 func unavailable(w http.ResponseWriter) {
@@ -1917,19 +1955,25 @@ func (s *Server) finish(q *request) {
 // written accounts for body bytes sent, and tells a waiting send() when enough drained;
 // ring gives back their room in the chunk ring (action.ring).
 func (q *request) written(n int, ring uint32) {
+	if q.unqueued(n, ring) {
+		q.wk.loop.Post(q.wk.token, py.Tuple{"d", q.h})
+	}
+}
+
+// unqueued accounts for body bytes that left the queue, and reports whether a waiting
+// send() is to be told that enough drained (written).
+func (q *request) unqueued(n int, ring uint32) (wake bool) {
 	q.mu.Lock()
 	if ring != 0 {
 		q.ring.give(ring)
 	}
 	q.queued -= n
-	wake := q.draining && q.queued <= q.srv.opts.HighWater/4
+	wake = q.draining && q.queued <= q.srv.opts.HighWater/4
 	if wake {
 		q.draining = false
 	}
 	q.mu.Unlock()
-	if wake {
-		q.wk.loop.Post(q.wk.token, py.Tuple{"d", q.h})
-	}
+	return wake
 }
 
 // readFirstChunk is readChunk for the request's first chunk, whose length is known when
@@ -2347,11 +2391,14 @@ func module() map[string]any {
 			q.push(st)
 			return nil, nil
 		}),
-		// body(server, h, data, more) -> whether send() should wait for the client
+		// body(server, h, data, more) -> whether send() should wait for the client, or
+		// None once the request is over (gone): send() raises ClientDisconnected then,
+		// although the loop may not have delivered the "x" yet, which it never would to
+		// an application whose sends never wait (it never yields to the loop).
 		"body": py.Func(func(a []*py.Object, _ py.Kwargs) (any, error) {
 			q := reqOf(a)
 			if q == nil {
-				return false, nil
+				return nil, nil
 			}
 			defer q.unref()
 			b, err := bodyAction(q, a[2], a[3])
@@ -2361,11 +2408,11 @@ func module() map[string]any {
 			return q.queueBody(b), nil
 		}),
 		// respond(server, h, status, headers, count, trailers, data, more): start and the
-		// first body in one call, which is how most responses go.
+		// first body in one call, which is how most responses go; returns as body does.
 		"respond": py.Func(func(a []*py.Object, _ py.Kwargs) (any, error) {
 			q := reqOf(a)
 			if q == nil {
-				return false, nil
+				return nil, nil
 			}
 			defer q.unref()
 			st, err := startAction(q, a[2], a[3], a[4], a[5])
@@ -2407,11 +2454,12 @@ func module() map[string]any {
 			q.push(act)
 			return nil, nil
 		}),
-		// ws_send(server, h, is_text, data) -> whether send() should wait for the client
+		// ws_send(server, h, is_text, data) -> whether send() should wait for the client,
+		// or None once the connection is over, as body
 		"ws_send": py.Func(func(a []*py.Object, _ py.Kwargs) (any, error) {
 			q := reqOf(a)
 			if q == nil {
-				return false, nil
+				return nil, nil
 			}
 			defer q.unref()
 			act, err := wsSendAction(a[2], a[3])

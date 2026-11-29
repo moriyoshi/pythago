@@ -98,3 +98,95 @@ func BenchmarkPollIteration(b *testing.B) {
 		})
 	}
 }
+
+// selPollCase is a GoSelector select: k readiness events posted (as watchers post them,
+// fds below 256, which Go boxes for free), then one sel_poll with timeout.
+type selPollCase struct {
+	k       int
+	timeout time.Duration
+}
+
+func (c selPollCase) String() string { return fmt.Sprintf("events=%d/timeout=%v", c.k, c.timeout) }
+
+var selPollCases = []selPollCase{{0, 0}, {0, time.Microsecond}, {1, 0}, {8, 0}}
+
+// newTestSelector is a GoSelector's selector (sel_new) with k watchers, which are never
+// started: the test posts their readiness itself.
+func newTestSelector(k int) (*selector, []*selFD) {
+	s := &selector{batch: newBatch[selEvent](), fds: map[int]*selFD{}}
+	ws := make([]*selFD, k)
+	for i := range ws {
+		w := &selFD{s: s, fd: 3 + i}
+		for dir := range 2 {
+			w.kick[dir], w.rearm[dir] = make(chan struct{}, 1), make(chan struct{}, 1)
+		}
+		ws[i] = w
+	}
+	return s, ws
+}
+
+// iterate runs n selects of c on s, on the select thread (attached), and closes each
+// list as Python's return would take it.
+func (c selPollCase) iterate(s *selector, ws []*selFD, n int) {
+	for range n {
+		for i, w := range ws {
+			s.notify(selEvent{w, i % 2})
+		}
+		res := s.poll(c.timeout)
+		if got, _ := res.Len(); got != 2*c.k {
+			panic(fmt.Sprintf("sel_poll returned %d items, want %d", got, 2*c.k))
+		}
+		res.Close()
+	}
+}
+
+// TestSelPollAllocs pins what a GoSelector select allocates in Go: nothing, waiting or
+// not, whatever it returns. Its list is flat (fd, mask per event) and reused (py.ListResult),
+// and the queue's array is recycled. It was 4 per call (the []any's box, py.From's
+// object, its cleanup's two), 2 per event (the tuple's array and its box), plus the
+// list's items and the queue's array that the posts grew anew after every call: 8
+// events 25 allocations (920 B) a select. An fd of 256 or more is boxed, 8 B.
+func TestSelPollAllocs(t *testing.T) {
+	for _, c := range selPollCases {
+		t.Run(c.String(), func(t *testing.T) {
+			s, ws := newTestSelector(c.k)
+			var allocs, bytes float64
+			py.Do(func() error {
+				c.iterate(s, ws, 100) // warm: the arrays grow once
+				allocs = testing.AllocsPerRun(500, func() { c.iterate(s, ws, 1) })
+				const n = 2000
+				var before, after runtime.MemStats
+				runtime.ReadMemStats(&before)
+				c.iterate(s, ws, n)
+				runtime.ReadMemStats(&after)
+				bytes = float64(after.TotalAlloc-before.TotalAlloc) / n
+				return nil
+			})
+			t.Logf("a select allocates %.2f times, %.1f bytes (GOMAXPROCS %d)", allocs, bytes, runtime.GOMAXPROCS(0))
+			// 0.1 and 16 bytes of slack, as in TestPollAllocs.
+			if allocs > 0.1 {
+				t.Errorf("a select of %d events allocates %.2f times, want 0 (go test -run TestSelPollAllocs -memprofile m -memprofilerate 1 shows where)",
+					c.k, allocs)
+			}
+			if c.timeout == 0 && bytes > 16 {
+				t.Errorf("a select of %d events allocates %.1f bytes, want at most 16 (-memprofile shows where)", c.k, bytes)
+			}
+		})
+	}
+}
+
+// BenchmarkSelPoll is TestSelPollAllocs's selects; per op is per select.
+func BenchmarkSelPoll(b *testing.B) {
+	for _, c := range selPollCases {
+		b.Run(c.String(), func(b *testing.B) {
+			s, ws := newTestSelector(c.k)
+			py.Do(func() error {
+				c.iterate(s, ws, 100)
+				b.ReportAllocs()
+				b.ResetTimer()
+				c.iterate(s, ws, b.N)
+				return nil
+			})
+		})
+	}
+}

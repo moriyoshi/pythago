@@ -576,8 +576,10 @@ func (o *Object) GoString() (string, error) {
 	if o.pre != nil && o.pre.tag == pvStr {
 		return string(o.pre.payload()), nil
 	}
-	var n int64
-	p := call2(cUnicodeAsUTF8AndSize, o.p, uintptr(unsafe.Pointer(&n)))
+	cell := getOutCell() // a local would escape on every call
+	p := call2(cUnicodeAsUTF8AndSize, o.p, uintptr(unsafe.Pointer(&cell.n)))
+	n := cell.n
+	putOutCell(cell)
 	if p == 0 {
 		return "", fetchError()
 	}
@@ -595,9 +597,8 @@ func (o *Object) Bytes() ([]byte, error) {
 		p := call1(cByteArrayAsString, o.p)
 		return append([]byte(nil), unsafe.Slice((*byte)(cptr(p)), n)...), nil
 	}
-	var buf uintptr
-	var n int64
-	if int32(call3(cBytesAsStringAndSize, o.p, uintptr(unsafe.Pointer(&buf)), uintptr(unsafe.Pointer(&n)))) < 0 {
+	buf, n, ok := bytesAsStringAndSize(o.p)
+	if !ok {
 		return nil, fetchError()
 	}
 	return append([]byte(nil), unsafe.Slice((*byte)(cptr(buf)), n)...), nil
@@ -616,10 +617,19 @@ func (o *Object) UnsafeBytes() ([]byte, error) {
 	if int32(call1(cPyKind, o.p)) != kindBytes {
 		return nil, errors.New("py: UnsafeBytes needs a bytes object")
 	}
-	var buf uintptr
-	var n int64
-	if int32(call3(cBytesAsStringAndSize, o.p, uintptr(unsafe.Pointer(&buf)), uintptr(unsafe.Pointer(&n)))) < 0 {
+	buf, n, ok := bytesAsStringAndSize(o.p)
+	if !ok {
 		return nil, fetchError()
 	}
 	return unsafe.Slice((*byte)(cptr(buf)), n), nil
+}
+
+// bytesAsStringAndSize is PyBytes_AsStringAndSize(p): the contents' C address and size,
+// or ok false with the exception set.
+func bytesAsStringAndSize(p uintptr) (buf uintptr, n int64, ok bool) {
+	cell := getOutCell() // locals would escape on every call
+	ok = int32(call3(cBytesAsStringAndSize, p, uintptr(unsafe.Pointer(&cell.p)), uintptr(unsafe.Pointer(&cell.n)))) >= 0
+	buf, n = cell.p, cell.n
+	putOutCell(cell)
+	return buf, n, ok
 }

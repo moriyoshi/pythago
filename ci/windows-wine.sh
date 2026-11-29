@@ -11,9 +11,10 @@
 #   ci/windows-wine.sh gil|ft    build the windows/arm64 test binaries in $CACHE/windows-<v>
 #                                (ci/windows-build.sh; not .work, so the Linux tiers keep
 #                                theirs) and run the py, aio, asgi (inline and loop thread),
-#                                wsgi and workers tests under Wine, and py's and asgi's
-#                                again with the fusion on (PYTHAGO_TEST_FUSION=1); aio's
-#                                and asgi's with the binary wheels in run/wheels
+#                                wsgi, workers, asgiserve and wsgiserve tests under Wine,
+#                                and py's and asgi's again with the fusion on
+#                                (PYTHAGO_TEST_FUSION=1); aio's and asgi's with the
+#                                binary wheels in run/wheels
 #                                (PYTHAGO_TEST_WHEELS, relative to the working directory)
 . "$(dirname "$0")/lib.sh"
 IMAGE=pythago-wine:11.21-1 # with the x86_64 import libraries
@@ -49,7 +50,7 @@ case $cmd in
     dir=$CACHE/windows-$cmd
     "$ROOT/ci/windows-build.sh" "$cmd" arm64 "$dir" # with the prebuilt glue, as users get it
     # :1 runs asgi on the loop thread; +f with the fusion on (py.Config.FusedBytes).
-    for run in py aio asgi asgi:1 wsgi workers py+f asgi+f asgi:1+f; do
+    for run in py aio asgi asgi:1 wsgi workers asgiserve wsgiserve py+f asgi+f asgi:1+f; do
       fusion=0
       case $run in *+f) fusion=1 run=${run%+f} ;; esac
       pkg=${run%%:*} loop=0

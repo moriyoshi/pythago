@@ -14,7 +14,9 @@
 //     check_hostname with OpenSSL's common-name fallback, and failures raise
 //     ssl.SSLCertVerificationError with OpenSSL's verify codes. add_reader and add_writer
 //     (zmq.asyncio, for one) watch the fd as GoSelectorEventLoop does, and the readiness
-//     comes back in the loop's completion queue; the sock_* methods are not there.
+//     comes back in the loop's completion queue; the sock_* methods are asyncio's
+//     selector loop's, on those readers and writers (sock_sendfile: the unix selector
+//     loop's native os.sendfile on Unix, asyncio's fallback on Windows).
 //   - goaio.GoSelectorEventLoop: asyncio.SelectorEventLoop over a selector whose
 //     registrations are goroutines parked on Go's netpoller. Python makes its own socket
 //     calls, so TLS, UDP, pipes and the sock_* APIs work unchanged.

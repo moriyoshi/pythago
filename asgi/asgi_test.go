@@ -255,6 +255,7 @@ func config() py.Config {
 		"restartapp.py":  {Data: []byte(restartapp)},
 		"shutdownapp.py": {Data: []byte(shutdownapp)},
 		"sseapp.py":      {Data: []byte(sseapp)},
+		"scopeargs.py":   {Data: []byte(scopeargs)},
 	}}
 	asgi.Configure(&cfg)
 	// PYTHAGO_TEST_FUSION=1 runs the tests with the fusion on (Config.FusedBytes, 16 MiB).

@@ -27,7 +27,7 @@ esac
 gen_image "$variant" "${arches[@]}"
 cd "$ROOT"
 
-pkgs=(./py/... ./aio ./asgi ./wsgi ./workers ./internal/httpfield ./internal/h2raw ./internal/testwatch ./internal/arena ./internal/lease ./internal/fusion ./internal/testwheels ./env ./cmd/... ./internal/pbs ./internal/ghrelease ./internal/tools/... ./glue)
+pkgs=(./py/... ./aio ./asgi ./wsgi ./workers ./internal/httpfield ./internal/h2raw ./internal/testwatch ./internal/arena ./internal/lease ./internal/fusion ./internal/testwheels ./internal/consoletest ./env ./cmd/... ./internal/pbs ./internal/ghrelease ./internal/tools/... ./glue)
 baovet=() # vetted without unsafeptr: bao's generated code
 if [ "$variant" = gil ]; then # examples/hello go-generates its own CPython 3.13 image
   log "examples/hello: go generate, linux/$HOST_ARCH"
@@ -43,7 +43,7 @@ go mod download
 # directly (baoAddresses), which vet's unsafeptr rule flags; py's own go through cptr.
 vet=$({ go vet "${pkgs[@]}"; [ ${#baovet[@]} -eq 0 ] || go vet -unsafeptr=false "${baovet[@]}"; } 2>&1 | grep -v "^#\|^go: downloading" || true)
 [ -z "$vet" ] || { echo "$vet"; exit 1; }
-fmt=$(gofmt -l py aio asgi wsgi workers internal/httpfield internal/h2raw internal/testwatch internal/arena internal/lease internal/fusion internal/testwheels env cmd internal/pbs internal/ghrelease internal/tools glue examples)
+fmt=$(gofmt -l py aio asgi wsgi workers internal/httpfield internal/h2raw internal/testwatch internal/arena internal/lease internal/fusion internal/testwheels internal/consoletest env cmd internal/pbs internal/ghrelease internal/tools glue examples)
 [ -z "$fmt" ] || { echo "gofmt: $fmt"; exit 1; }
 
 log "testwatch, arena, fusion, testwheels and fetchwheels tests"

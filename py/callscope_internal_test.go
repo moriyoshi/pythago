@@ -2,6 +2,7 @@ package py
 
 import (
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/moriyoshi/pythago/internal/arena"
@@ -85,11 +86,17 @@ def large():
 // With Config.CheckBorrows, a released call scope is never reused: a borrowed argument
 // kept past its call panics even while later calls run, where with reuse it reads a
 // later call's argument. Releases poison again every time, so only a look from inside a
-// later call can tell.
+// later call can tell. Both release paths: a call that fits the inline arrays, and one
+// past them, in the lanes.
 func TestCheckBorrowsNeverReuses(t *testing.T) {
 	old := checkBorrows
 	checkBorrows = true
 	defer func() { checkBorrows = old }()
+	t.Run("inline", func(t *testing.T) { testCheckBorrowsNeverReuses(t, "keep(v, 1, 2, 3)") })
+	t.Run("lanes", func(t *testing.T) { testCheckBorrowsNeverReuses(t, "keep(v, *range(12))") })
+}
+
+func testCheckBorrowsNeverReuses(t *testing.T, call string) {
 	if err := Do(func() error {
 		var first *Object
 		var bad []string
@@ -108,10 +115,7 @@ func TestCheckBorrowsNeverReuses(t *testing.T) {
 			}
 			return nil, nil
 		}
-		g := dispatchGlobals(t, `
-def run(v):
-    keep(v, 1, 2, 3)
-`, map[string]Func{"keep": keep})
+		g := dispatchGlobals(t, "def run(v):\n    "+call+"\n", map[string]Func{"keep": keep})
 		defer g.Close()
 		run, err := g.Item("run")
 		if err != nil {
@@ -127,6 +131,49 @@ def run(v):
 		}
 		if len(bad) > 0 {
 			t.Errorf("%d of 48 later calls: %s; want errReleased", len(bad), bad[0])
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// With Config.CheckBorrows, only the scopes that lent a Func its arguments are withheld:
+// a Go→Python call (CallArgs here; Call and the builds take theirs the same way) only
+// describes values to C, so it reuses its scope as without the mode and allocates nothing,
+// past the inline arrays too, while a Python→Go call allocates a new scope every time.
+func TestCheckBorrowsReusesScopesThatLendNothing(t *testing.T) {
+	old := checkBorrows
+	checkBorrows = true
+	defer func() { checkBorrows = old }()
+	if err := Do(func() error {
+		g := dispatchGlobals(t, `
+def p1(n, x=object()):
+    for _ in range(n):
+        f(x)
+`, map[string]Func{"f": func(a []*Object, _ Kwargs) (any, error) { return a[0], nil }})
+		defer g.Close()
+		if got := goCallAllocs(t, g, "p1"); got < 0.9 {
+			t.Errorf("with CheckBorrows a Python→Go call allocates %.2f times, want at least 1 (a new scope): the mode is not on", got)
+		}
+		f, err := Eval("lambda *a: None")
+		if err != nil {
+			return err
+		}
+		defer f.Close()
+		long, b := strings.Repeat("s", 2*maxInline), []byte("b")
+		call := func() {
+			// 10 values: past the inline arrays, into the vals and bytes lanes.
+			r, err := f.CallArgs(Int(1<<40), Float(1.5), Str("short"), Str(long), Bytes(b),
+				Int(2), Int(3), Int(4), Int(5), Int(6))
+			if err != nil {
+				t.Fatal(err)
+			}
+			r.Close()
+		}
+		call()
+		if got := testing.AllocsPerRun(1000, call); got != 0 {
+			t.Errorf("with CheckBorrows a Go→Python call allocates %v times, want 0 (its scope, which lent nothing, was not reused)", got)
 		}
 		return nil
 	}); err != nil {

@@ -121,6 +121,67 @@ Open items, moved from the "Open items" section of `JOURNAL.md` on 2026-11-17. R
     marker; 2026-11-29: `TestImageCache*` pass natively on windows/amd64, 3.13 and 3.14t,
     so the marker's NTFS share modes hold on Windows itself).
   — *source: journal 2026-11-18, Windows port of py*
+- [ ] **Go runtime: checkdead on Windows without cgo (golang/go#55015, open):** a process
+  whose goroutines all wait for a Python thread that hasn't called Go yet dies with "all
+  goroutines are asleep - deadlock!" (single-process asgiserve at start-up, gil and ft).
+  Worked around 2026-11-29 (round 11) by `py/deadlock.go`'s never-firing timer
+  (`TestOnlyPythonThreadsLeft`); remove it when Go fixes the check. User decision: post
+  the reproducer and analysis to #55015 (draft:
+  `.agents-workspace/tmp/r11f/upstream-55015-comment.md`). — *source: journal
+  2026-11-29, round 11*
+- [ ] **-O startup compiles the stdlib (2026-11-29, round 11):** `Config.Files` and the
+  stdlib importer now read only `.opt-N` pycs under -O/-OO, and `pythago-dist` compiles
+  level 0 only, so `import json, asyncio, email.message, http.client` takes 0.23 s with
+  -O against 0.05 s (3.14t). Option for the user: `compileall -o 0 -o 1 -o 2` in
+  `cmd/pythago-dist` (about 20 MB more in the image), perhaps as a flag.
+- [x] **asgi `TestCloseDuringShutdown` raced in loop-thread mode (2026-11-29, round 12
+  gate, ft amd64 under qemu):** fixed in the test. It logged "Waiting for 1 running
+  task(s)", not 2: `startSleep` waited for Go to register the request
+  (`asgi.Requests`), and with `Options.LoopThread` the request reaches the loop later,
+  so a Shutdown in between counted only the WebSocket's task. `startSleep` now also
+  waits for the application's "http started" event. Control: a 100 ms sleep before the
+  HTTP post (scratch copy) fails the old test 5 of 5 with the gate's message; the new
+  test passes 5 of 5.
+- [x] **asgi `TestSendWaitingForDrainRaises` raced on 3.14t (2026-11-29, round 12 gate, ft
+  amd64 under qemu):** fixed in the test. `KeyError: 'd_since'`: /drain set `_inflight`
+  before `_since`, and the waiting check, evaluated on another thread (in parallel on
+  3.14t), could see the first without the second. /drain sets `_since` first and the
+  check reads it with `.get`. Control: a 50 ms sleep between the two assignments fails
+  the old test 5 of 5 in both modes, and the fixed one passes 5 of 5.
+- [ ] **py: a daemon thread still ending at `Finalize` can deadlock it on 3.14t, and threads
+  started in `Do` are daemons by default (2026-11-29, round 12 gate):** found by
+  `TestOnlyPythonThreadsLeft` hanging in `Py_FinalizeEx` (10 of 1,600 child runs, ft
+  only). A `threading.Thread` started inside `Do` takes the daemon flag of the Do thread's
+  `_DummyThread`, which is True, where stock code on the main thread starts non-daemon
+  threads. Finalize's stop-the-world parked the thread (`PyThread_hang_thread` from
+  `_PyThreadState_Attach`) in its exit, holding `_active_limbo_lock` in `Thread._delete`;
+  `_PyThreadState_DeleteList` then cleared the Do thread's state, whose
+  `_DeleteDummyThreadOnDel.__del__` waits for that lock (gdb, 10 of 10 hangs alike;
+  `.agents-workspace/tmp/r12-dup/tw/`). The test now starts its thread with
+  `daemon=False` (0 of 1,600). Open: whether a stock C-thread program does the same,
+  whether Do threads should not make daemon threads by default (user decision), and
+  documenting it for `Finalize`. Related: the "cleared twice" item above.
+- [ ] **py `TestPythonThreadsAvoidDoThreads` timed out once (2026-11-29, round 12 gate,
+  gil, native linux/arm64, host load around 38 on 20 cores):** "timed out waiting for the
+  Python threads to finish", after its 5 s wait for `ReadStats().Threads` to return to
+  the start. It normally takes 0.2-0.3 s (20 of 20 on ft, 10 of 10 on one core); no py
+  code changed since the previous gate, whose gil tier passed. Watch for a repeat.
+- [ ] **workers on native Windows, `TestSpawn` flake (2026-11-29, round 12 gate):** about
+  1 run in 75, predating rounds 11-12. After the victim is killed and gone, a request's
+  connect fails with WSAETIMEDOUT ("the connected party did not properly respond") while
+  the replacement starts. The "worker 0 exited (exit status 1)" line before it is the
+  victim (`Process.Kill` is `TerminateProcess(h, 1)`), not a worker failing. Not yet known
+  whether it is the dead worker's AcceptEx teardown; a diagnosis needs the failing
+  request's time against the kill. Loops of the whole package exhaust the client ports
+  (14,000 sockets in TIME_WAIT, "Only one usage of each socket address"): pause between
+  runs.
+- [x] **workers on native Windows: accepted connections closed with `CloseHandle` left
+  Winsock's record of the socket (2026-11-29, round 12):** fixed. A later socket Winsock
+  takes in on the same handle value inherited it, so getsockname on a copy of a fresh
+  IPv6 listener failed with WSAEFAULT or WSAEINVAL (`testSocketListener`, 3 in 60
+  package runs). `socketConn` now serves an `*os.File` on a duplicate of the socket and
+  closes the socket with closesocket. `TestConnCloseForgetsSocket`. Switching the copies
+  to `WSADuplicateSocket` was tried first and changed nothing (7 vs 8 failures in 400).
 - [ ] **Native Windows tier, follow-ups (2026-11-29):** `ci/windows.sh gil|ft` runs the
   windows/amd64 tests on a Windows host over ssh (`PYTHAGO_WINDOWS_AMD64_HOST`), with
   `ci/windows-run.ps1 -Fusion`. User decision: whether the GitHub Actions `windows` jobs
@@ -289,22 +350,30 @@ Added by good-sleep on 2026-11-17 (journal Work summary, 2026-11-14 to 11-17):
   - [x] **`Options.HeadFlush`'s default (2026-11-28):** the user kept "first-body".
     "suspend" costs 2-5% of plain-request throughput inline and 3-8% on the loop thread
     (HTTP A/B, journal "SSE fixes"), so it is documented for streaming apps instead.
-  - [ ] **The SSE fixes' tree is 1-2% slower on uploads than 3db7b32 (2026-11-28):** the
-    HTTP A/B (journal "SSE fixes") puts the default build at 0.96-0.99 on 16 and 256 KiB
-    uploads, about 1.00 on hello. Keeping the queue arrays across recycling did not
-    change it. Not identified; bisect round 8 and G1-G4 with an in-process upload
-    benchmark.
+  - [x] **The SSE fixes' tree is 1-2% slower on uploads than 3db7b32 (2026-11-28):**
+    measured 2026-11-30 (round 12), in process: `BenchmarkUpBisect` (ServeHTTP into
+    `uploadecho`, 16 and 256 KiB, inline and LoopThread), 3db7b32, e67858d and the round 12
+    tree interleaved, 8 rounds, cores 7-8, neighbours at most 2% busy. e67858d is 1.8%
+    slower on 16 KiB inline (paired 1.011-1.032), within 1% elsewhere; the round 12 tree
+    is +0.5% there (1.000-1.021) and 2-8% faster on the rest. Round 8 and G1-G4 share one
+    commit, so they were not separated; with the gap closed, not pursued.
   - [x] **aio's per-iteration poll allocates 4 objects (2026-11-28):** done 2026-11-28
     (round 9). poll builds a flat list (token, kind, a, b per completion) into a reused
     `py.ListResult` (no `*py.Object` and cleanup per poll), reuses its slices, the
     batch's array and its timer: an empty poll 4 → 0 allocations, 8 events 33 → 8, a
-    paced SSE event 4 → 0. Left: the token's box (8 B per completion with a token of 256
-    or more), and `sel_poll` (GoSelector) still allocates its list and a tuple per event.
+    paced SSE event 4 → 0. (Done 2026-11-29, round 11: `sel_poll` returns a flat list into
+    a reused `py.ListResult`, 0 allocations empty and with 8 events, from 4 and 25;
+    `TestSelPollAllocs`.) Left: the token's box (8 B per completion with a token of 256
+    or more), and, found by reading, evData's `[]byte` (24 B), evError's string (16 B), a
+    count or handle of 256 or more, and a GoSelector fd of 256 or more. All need a py API
+    such as `(*ListResult).BuildArgs([]py.Arg)` (user decision: new public API).
   - [x] **`Config.Files` imports trust a `.pyc` by its magic number alone (2026-11-28):**
     `get_code` validates the header as `SourceLoader.get_code` does (timestamp with
     the source's mtime and size from an Init-time table, hash per
     `--check-hash-based-pycs`) and falls back to the source; a no-mtime fs checks the size
-    only (journal "SSE fixes"). Left: `opt-N` pycs and `sys.pycache_prefix` aren't read.
+    only (journal "SSE fixes"). (Done 2026-11-29, round 11: `.opt-1`/`.opt-2` pycs are read
+    under -O/-OO and the plain one is not, as stock; `sys.pycache_prefix` is ignored on
+    purpose, since pythago writes no pyc; `TestFilesPycOptimize`.)
   - [x] **A forced stop for Windows workers (2026-11-27):** done 2026-11-28 (round 10).
     `workers.Options.Force` makes Spawn force its workers (a `'f'` byte on each worker's
     stop pipe, every OS; on Unix also a SIGINT after the SIGTERM), and `workers.Forced()`
@@ -316,9 +385,9 @@ Added by good-sleep on 2026-11-17 (journal Work summary, 2026-11-14 to 11-17):
     signal as a force (gunicorn's arbiter), and its worker `hs.Close`s. (2026-11-29: the
     console rule passes natively on windows/amd64 and under Wine, `TestConsoleCtrlC` and
     `TestConsolePipeStopThenCtrlC`; asgiserve and wsgiserve vet and build for Windows and
-    were smoke-tested there by hand, one Ctrl+C graceful, two forced.) Left: the tools'
-    own tests are Unix-only (`//go:build !windows`, they send signals); a Spawn worker
-    on Unix sees an extra fd 4.
+    were smoke-tested there by hand, one Ctrl+C graceful, two forced; round 11: their
+    `TestConsoleCtrlC*` tests type real console Ctrl+C events, natively and under Wine,
+    through `internal/consoletest`.) Left: a Spawn worker on Unix sees an extra fd 4.
   - [x] **A `run_websocket` task collected while pending logs "Exception in ASGI
     application" (2026-11-27):** done 2026-11-28 (round 8). Stock uvicorn logs it too
     (GeneratorExit, then an unraisable "Event loop is closed"), but its flow can't leave
@@ -384,8 +453,24 @@ Added by good-sleep on 2026-11-17 (journal Work summary, 2026-11-14 to 11-17):
   — *source: journal 2026-11-19, subinterpreters*
 - [x] **`GoEventLoop` has `add_reader`/`add_writer` (2026-11-21).** It keeps a GoSelector
   whose watchers post `EV_READY` into the loop's completion queue; `zmq.asyncio` runs on
-  every loop and in ASGI apps. The `sock_*` methods are still `BaseEventLoop`'s
-  (`NotImplementedError`). — *source: journal 2026-11-21, GoEventLoop readers and writers*
+  every loop and in ASGI apps. The `sock_*` methods are asyncio's selector loop's since
+  2026-11-29 (round 11, `TestSockMethods`, against stock loops). `sock_sendfile` is native
+  (`os.sendfile`) on Unix since round 12.
+- [ ] **`loop.sendfile()` on a `GoEventLoop` transport raises `RuntimeError` (2026-11-29,
+  round 12):** `_GoTransport` has no `_sendfile_compatible`, so the mode is UNSUPPORTED,
+  even with `fallback=True` (asyncio's fallback protocol needs a `_FlowControlMixin`
+  transport and `_protocol_paused`). aiohttp's `FileResponse` calls `loop.sendfile` and
+  catches only `NotImplementedError`, so it fails on GoEventLoop. Options: a fallback-
+  compatible transport, or a Go-side sendfile on the connection.
+- [x] **asgi: a send after the request was over could livelock the worker (2026-11-29,
+  round 12, found by the Wine ft tier, about 1 in 60 runs):** fixed. `body`, `respond`
+  and `ws_send` return None once the request is over, and `_Request.send` (and the
+  WebSocket send) raise `ClientDisconnected` on it; a write error no longer queues "d"
+  before "x". `TestSendAfterRequestOver`.
+- [x] **asgi: per-event garbage over 100 B/event in `TestStreamEventAllocs` (2026-11-29,
+  round 12):** the queue arrays were dropped after 32 small swaps in a row, which a burst
+  could reach. An array is now dropped after a second of light use (`keepQuiet`): Wine
+  2-19 B/event (was up to 106), Linux 5-19. `TestStreamArraysDropped`.
 - [x] **Free-threaded + fusion SIGSEGV in `TestMixedThreads` (2026-11-21, fixed in the
   glue, not bao).** `pythago_py_enter` stored the Do thread state under `owned_key` before
   `pythago_py_started` had created the key: still 0, which is the native image's TLS key
@@ -421,13 +506,13 @@ Added by good-sleep on 2026-11-17 (journal Work summary, 2026-11-14 to 11-17):
   them in the loop. — *source: journal 2026-11-21, CI 44856520533*. Fixed 2026-11-25
   (`acceptOne` in a retry loop; `TestAcceptRetriesReset`, `TestAcceptRetryErrors`), passing
   under Wine arm64 only.
-- [ ] **workers on Windows, follow-ups of the Accept retry (2026-11-25):** (done
-  2026-11-26: the addresses come from the AcceptEx buffer, `GetAcceptExSockaddrs`, no
-  getpeername; `TestAcceptAddrsFromBuffer`; whether getpeername really fails after a
-  late reset on native Windows is unverified, Wine never fails it). Under Wine a reset before the
-  AcceptEx is posted gives `ERROR_UNEXP_NET_ERR` (59), not retried (Go's own Accept fails
-  there too, `WSAENOTCONN`); check what native Windows returns. — *source: journal
-  2026-11-25, tackle-todos*
+- [x] **workers on Windows, follow-ups of the Accept retry (2026-11-25):** done 2026-11-29
+  (round 11), natively on windows/amd64: a reset before the AcceptEx is posted completes
+  with `ERROR_NETNAME_DELETED` (64), which the loop retries (`TestAcceptEarlyReset`; Wine
+  gives `ERROR_UNEXP_NET_ERR` (59), left unretried as Go's own Accept does); after
+  `SO_UPDATE_ACCEPT_CONTEXT`, getpeername succeeds even after a late reset, whose first
+  read fails with 64. — *source: journal 2026-11-25, tackle-todos; journal 2026-11-29,
+  round 11*
 
   — *source: journal 2026-11-21, CI runs 44732288299, 44784093416 and 44853895032*
 - [ ] **types-pythago, user decisions (2026-11-21):** publishing to PyPI; running
@@ -456,10 +541,12 @@ Added by good-sleep on 2026-11-17 (journal Work summary, 2026-11-14 to 11-17):
 - [ ] **Embedded wheels extracted to a cache directory** as an extension site source; deferred in PLAN M3 until there is demand. — *source: "Spike conclusions" / Decided*
 - [ ] **`py` thread start+join gap:** about 25–45 µs over stock on 3.13, noisy on 3.14t with blocked threads; explicitly not chased further. Low priority. — *source: "`py` thread start/join handshake moved to C, plus spare threads"*
 - [ ] **Only if VTs are revived**, in addition to the list above: SimpleQueue's single oldest-first wake to a pinned getter; finalizers in pool-mode `tstate_free` running carrier-blocking; "fast" pinned versus "safe" forwarded Go callbacks. — *source: "PyMutex handoff audit", "deferred-VT lock residual"*
-- [ ] **`PYTHAGO_TEST_CHECK_BORROWS=1 go test ./py` fails `TestDispatchAllocs` (2026-11-28):**
-  found in round 9, identical on e67858d; `ci/` doesn't run that mode. Either the
-  borrow checker's own allocations need excluding from the count, or the test skips
-  under it.
+- [x] **`PYTHAGO_TEST_CHECK_BORROWS=1 go test ./py` fails `TestDispatchAllocs` (2026-11-28):**
+  done 2026-11-29 (round 11). The mode withheld every released call scope, so Python→Go
+  calls allocate by design (the test skips under it), and Go→Python calls and builds,
+  which lend no Object, allocated too (`TestCallArgsNoAlloc` failed): scopes that lent
+  nothing are reused now (`TestCheckBorrowsReusesScopesThatLendNothing`). The whole
+  checked run passes; `ci/` still doesn't run it.
 - [x] **py allocations wsgi's audit found (2026-11-26):** done 2026-11-28 (round 9):
   `setValue` passes the original interface to `setObject` (no re-box over 256 B);
   `Release` and `Object.Int64`/`Go` write their C out-parameter to a pooled heap cell
@@ -469,8 +556,12 @@ Added by good-sleep on 2026-11-17 (journal Work summary, 2026-11-14 to 11-17):
   - (done 2026-11-28, round 10, the user chose a public API) `(*Object).CallArgs` with
     tagged `py.Arg` values (`Int`, `Float`, `Bool`, `Str`, `Bytes`, `Obj`, `Any`): wsgi's
     `serve` call boxes nothing, `/hello` 3 → 2 allocations, POST 6 → 4. Not yet: a
-    keyword or method form, asgi's dynamic `Call(args...)` batch, and whether `From` of a
+    keyword or method form (round 12: asgi's inline batch uses it, 7 → 2 allocations per
+    request, `TestScopeArgs`; LoopThread and WebSocket posts still box, through
+    `aio.Loop.Post(py.Tuple)`, and `readFusedBody`'s 1-byte probe escapes), and whether `From` of a
     nil `*Object` should be None or an error instead of a panic (Obj(nil) matches it);
-  - the same escape in `GoString`'s C fallback, both `Bytes` paths and `py/errors.go:108`
-    (1-2 allocations each, besides their copies); a two-word cell would cover them.
+  - (done 2026-11-29, round 11) the same escape in `GoString`'s C fallback, `Bytes`,
+    `UnsafeBytes` and `quietStr`: a pooled two-word cell (`outCells`), 1 allocation less
+    each (`py/outcell_internal_test.go`); round 12: `fetchError` 54 → 9 allocations
+    (`TestFetchErrorAllocs`), and a SystemExit subclass is one (`TestSystemExitStock`).
   — *source: journal 2026-11-26, tackle-todos round 2; journal 2026-11-28, round 9*

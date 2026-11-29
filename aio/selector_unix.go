@@ -22,10 +22,10 @@ type selEvent struct {
 
 type selector struct {
 	*batch[selEvent]
-	loop   *aioLoop // set for a loop's readers and writers (notify)
-	mu     sync.Mutex
-	fds    map[int]*selFD
-	handed []selEvent // returned by the last poll; re-armed by the next one
+	loop *aioLoop // set for a loop's readers and writers (notify)
+	mu   sync.Mutex
+	fds  map[int]*selFD
+	selPoll
 }
 
 // selFD watches one Python fd through a dup registered with Go's netpoller. Go's poller
@@ -228,23 +228,7 @@ func selectorModule(def func(string, fn)) {
 		}
 		return nil
 	})
-	def("sel_poll", func(a []*py.Object) any {
-		s := selOf(a[0])
-		for _, e := range s.handed {
-			kick(e.w.rearm[e.dir]) // Python handled these: re-check their level
-		}
-		evs := s.wait(timeoutArg(a[1]))
-		s.handed = s.handed[:0]
-		out := make([]any, 0, len(evs))
-		for _, e := range evs {
-			if e.w.closed.Load() { // unregistered (on this thread) since it was posted
-				continue
-			}
-			s.handed = append(s.handed, e)
-			out = append(out, py.Tuple{e.w.fd, 1 << e.dir})
-		}
-		return out
-	})
+	def("sel_poll", func(a []*py.Object) any { return selOf(a[0]).poll(timeoutArg(a[1])) })
 	def("sel_close", func(a []*py.Object) any {
 		s := selOf(a[0])
 		s.mu.Lock()

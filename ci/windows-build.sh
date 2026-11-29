@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Builds the Windows test binaries on Linux: a windows/<arch> test image for the variant in
 # DIR/testimage (its own module, joined to this one by DIR/go.work, as .work/testimage is
-# for the Linux tiers) and the py, aio, asgi, wsgi and workers test binaries in DIR/run.
+# for the Linux tiers) and the py, aio, asgi, wsgi and workers test binaries in DIR/run,
+# with internal/tools/asgiserve's and wsgiserve's (asgiserve.test.exe, wsgiserve.test.exe).
 # Each binary embeds the image and is its own sys.executable, and DIR/run/wheels holds the
 # binary wheels aio's and asgi's tests load (ci/test-wheels.txt, for the variant and
 # windows/<arch>; PYTHAGO_TEST_WHEELS), so DIR/run is all a Windows machine needs
@@ -23,9 +24,9 @@ purego=$(cd "$ROOT" && GOWORK=off go list -m -f '{{.Version}}' github.com/ebiten
 printf '%s\n' "module github.com/moriyoshi/pythago/internal/testimage" "" "go 1.26.0" "" \
   "require github.com/ebitengine/purego $purego" >"$dir/testimage/go.mod"
 printf '%s\n' "go 1.26.0" "" "use (" "	$ROOT" "	./testimage" ")" >"$dir/go.work"
-for pkg in py aio asgi wsgi workers; do
-  log "$pkg test binary, $variant windows/$arch"
-  (cd "$ROOT" && GOWORK=$dir/go.work GOOS=windows GOARCH=$arch go test -c -o "$dir/run/$pkg.test.exe" "./$pkg")
+for pkg in py aio asgi wsgi workers internal/tools/asgiserve internal/tools/wsgiserve; do
+  log "${pkg##*/} test binary, $variant windows/$arch"
+  (cd "$ROOT" && GOWORK=$dir/go.work GOOS=windows GOARCH=$arch go test -c -o "$dir/run/${pkg##*/}.test.exe" "./$pkg")
 done
 log "test wheels, $variant windows/$arch"
 mkdir -p "$dir/run/wheels"

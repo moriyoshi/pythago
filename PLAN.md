@@ -519,7 +519,8 @@ subinterpreter creation, fork). Windows remains.
     (`PYTHAGO_TEST_WHEELS`), in every tier: unit and qemu, Wine, darwin, native Windows.
   - **Readers and writers (2026-11-21):** `GoEventLoop.add_reader`/`add_writer` keep a
     GoSelector whose watchers post `EV_READY` into the loop's completion queue, so
-    `zmq.asyncio` runs on every loop and in ASGI apps.
+    `zmq.asyncio` runs on every loop and in ASGI apps. Since 2026-11-29 its `sock_*`
+    methods are asyncio's selector loop's, on those readers and writers.
 - **`asgi` (2026-11-16, prototype):** `asgi.Configure(&cfg)`, then
   `asgi.New("module:app", Options)` returns an `http.Handler`.
   - Workers are Python threads, each running a GoEventLoop with its own lifespan.

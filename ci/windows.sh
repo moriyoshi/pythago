@@ -3,9 +3,10 @@
 # build the windows/amd64 test binaries in $CACHE/windows-native-<variant>
 # (ci/windows-build.sh, with the prebuilt glue, as users get it), copy them to a Windows
 # host over ssh and run ci/windows-run.ps1 there with -Fusion: the py, aio, asgi (inline
-# and loop thread), wsgi and workers tests natively, and py's and asgi's again with the
-# fusion on. The host needs OpenSSH, PowerShell and tar.exe (Windows 10 1803 and later),
-# not Go: the binaries embed their image. Its default ssh shell may be PowerShell or cmd.
+# and loop thread), wsgi, workers, asgiserve and wsgiserve (internal/tools) tests
+# natively, and py's and asgi's again with the fusion on. The host needs OpenSSH,
+# PowerShell and tar.exe (Windows 10 1803 and later), not Go: the binaries embed their
+# image. Its default ssh shell may be PowerShell or cmd.
 #
 #   PYTHAGO_WINDOWS_AMD64_HOST  ssh host for windows/amd64 (required)
 #   PYTHAGO_WINDOWS_DIR         directory on the host, under its home (default:

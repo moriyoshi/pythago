@@ -334,9 +334,12 @@ from its own threads, on every loop, on several threads at once and inside ASGI 
 under load. Both loops have `add_reader` and `add_writer`: `GoEventLoop` watches the fd
 on Go's netpoller as `GoSelectorEventLoop` does, and the readiness comes back with its
 other completions. So `zmq.asyncio` (pyzmq 27.3.0, tested) works on both, including in
-ASGI apps, whose workers run `GoEventLoop`. `GoEventLoop` still has no `sock_*` methods
-(asyncio's `BaseEventLoop` raises `NotImplementedError` for them); use streams, or
-`GoSelectorEventLoop`.
+ASGI apps, whose workers run `GoEventLoop`. `GoEventLoop`'s `sock_*` methods are
+asyncio's selector loop's, on those readers and writers. On Linux and macOS
+`sock_sendfile` is the Unix selector loop's native one (`os.sendfile` when the socket is
+writable; `fallback=False` works); on Windows it uses asyncio's fallback (the file read in
+the executor, sent with `sock_sendall`). `loop.sendfile()` on a `GoEventLoop` transport is
+not supported (`RuntimeError`): Go owns those sockets.
 
 
 Go channels passed through `py.From`, function results, or `Config.Modules` become

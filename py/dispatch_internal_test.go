@@ -64,7 +64,15 @@ func goCallAllocs(t *testing.T, g *Object, name string) float64 {
 // argument and keyword name (no fixed number). Keyword names come from kwNameCache: once
 // a call site has made a call, its later calls copy no names, whether C decoded them
 // (ASCII names) or not (non-ASCII names, a new tuple per call from f(**d)).
+//
+// With Config.CheckBorrows (PYTHAGO_TEST_CHECK_BORROWS=1) no scope that lent arguments
+// is reused, by design: every call takes a new one and grows its lanes again (1 to 3
+// allocations here), so the reuse this test counts does not exist and it skips.
+// TestCheckBorrowsReusesScopesThatLendNothing measures that mode.
 func TestDispatchAllocs(t *testing.T) {
+	if checkBorrows {
+		t.Skip("Config.CheckBorrows: a Python→Go call never reuses a call scope, so it allocates by design")
+	}
 	if err := Do(func() error {
 		first := func(a []*Object, _ Kwargs) (any, error) { return a[0], nil }
 		g := dispatchGlobals(t, `

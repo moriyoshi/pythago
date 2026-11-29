@@ -61,6 +61,7 @@ async def app(scope, receive, send):
                 return
     path = scope["path"]
     if scope["type"] == "http":
+        events.append("http started")
         try:
             await asyncio.sleep(float(scope["query_string"]))
         except asyncio.CancelledError:
@@ -444,7 +445,9 @@ func TestShutdownCutByContext(t *testing.T) {
 	if !errors.Is(r.err, context.DeadlineExceeded) {
 		t.Fatalf("Shutdown: %v after %v; want context.DeadlineExceeded", r.err, r.took)
 	}
-	if r.took < limit {
+	// Windows reads its monotonic clock from the interrupt time, which moves a tick at a
+	// time (up to 15.6 ms): a wait that ended at the deadline can measure a little short.
+	if slack := 16 * time.Millisecond; r.took < limit-slack {
 		t.Errorf("Shutdown returned after %v, before its ctx ended (%v)", r.took, limit)
 	}
 	waitEvent(t, "rude cancelled") // the cut: not left to wait forever
@@ -637,9 +640,12 @@ func shutdownSet(t *testing.T, kv string) {
 }
 
 // startSleep sends GET /sleep?s and waits until the server has registered it (want
-// requests in all); the channel gets the status and body.
+// requests in all) and the application has begun it; the channel gets the status and
+// body. Registered is not begun: with Options.LoopThread the request reaches the loop
+// later, and a stop that began in between would not count its task yet.
 func startSleep(t *testing.T, s *asgi.Server, ts *httptest.Server, secs string, want int) <-chan string {
 	t.Helper()
+	began := httpStarted(t)
 	got := make(chan string, 1)
 	go func() {
 		resp, err := ts.Client().Get(ts.URL + "/sleep?" + secs)
@@ -658,7 +664,25 @@ func startSleep(t *testing.T, s *asgi.Server, ts *httptest.Server, secs string, 
 		}
 		time.Sleep(time.Millisecond)
 	}
+	for httpStarted(t) == began {
+		if time.Now().After(deadline) {
+			t.Fatalf("the application did not begin the HTTP request within %v; events %q", lostAfter, shutdownEvents(t, false))
+		}
+		time.Sleep(time.Millisecond)
+	}
 	return got
+}
+
+// httpStarted is how many HTTP requests the application has begun.
+func httpStarted(t *testing.T) int {
+	t.Helper()
+	n := 0
+	for _, e := range shutdownEvents(t, false) {
+		if e == "http started" {
+			n++
+		}
+	}
+	return n
 }
 
 // stillWaiting checks that the stop has not returned within d.

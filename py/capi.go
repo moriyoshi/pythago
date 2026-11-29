@@ -24,7 +24,7 @@ var (
 	cIncRef, cDecRef                                     uintptr
 	cSaveThread, cRestoreThread, cFinalizeEx             uintptr
 	cErrGetRaised, cErrSetRaised, cErrSetString          uintptr
-	cErrOccurred, cErrClear                              uintptr
+	cErrOccurred, cErrClear, cErrGivenExceptionMatches   uintptr
 	cObjectStr, cObjectRepr, cObjectGetAttrString        uintptr
 	cObjectSetAttrString, cObjectGetItem, cObjectSetItem uintptr
 	cObjectSize, cObjectVectorcallDict, cObjectIsTrue    uintptr
@@ -56,7 +56,7 @@ var (
 	cPyFastcall, cPyKind, cPyGILDisabled, cPyStats                 uintptr
 	cGILStateGetThisThreadState                                    uintptr
 
-	cNone, cTrue, cFalse, cExcRuntimeError uintptr
+	cNone, cTrue, cFalse, cExcRuntimeError, cExcSystemExit uintptr
 
 	floatFromDouble func(float64) uintptr
 	floatAsDouble   func(uintptr) float64
@@ -100,6 +100,7 @@ func resolve(base uintptr) error {
 		{&cFinalizeEx, "Py_FinalizeEx"},
 		{&cErrGetRaised, "PyErr_GetRaisedException"}, {&cErrSetRaised, "PyErr_SetRaisedException"},
 		{&cErrSetString, "PyErr_SetString"}, {&cErrOccurred, "PyErr_Occurred"}, {&cErrClear, "PyErr_Clear"},
+		{&cErrGivenExceptionMatches, "PyErr_GivenExceptionMatches"},
 		{&cObjectStr, "PyObject_Str"}, {&cObjectRepr, "PyObject_Repr"},
 		{&cObjectGetAttrString, "PyObject_GetAttrString"}, {&cObjectSetAttrString, "PyObject_SetAttrString"},
 		{&cObjectGetItem, "PyObject_GetItem"}, {&cObjectSetItem, "PyObject_SetItem"},
@@ -146,7 +147,7 @@ func resolve(base uintptr) error {
 		{&cGILStateGetThisThreadState, "PyGILState_GetThisThreadState"},
 
 		{&cNone, "_Py_NoneStruct"}, {&cTrue, "_Py_TrueStruct"}, {&cFalse, "_Py_FalseStruct"},
-		{&cExcRuntimeError, "PyExc_RuntimeError"},
+		{&cExcRuntimeError, "PyExc_RuntimeError"}, {&cExcSystemExit, "PyExc_SystemExit"},
 	} {
 		a, ok := lookupSymbol(syms, s.name)
 		if !ok {
@@ -158,6 +159,7 @@ func resolve(base uintptr) error {
 		return fmt.Errorf("py: the native image's glue has ABI %d, but this package needs %d: regenerate the image with the matching pythago-dist", v, glueABI)
 	}
 	cExcRuntimeError = *(*uintptr)(cptr(cExcRuntimeError)) // a PyObject* cell
+	cExcSystemExit = *(*uintptr)(cptr(cExcSystemExit))
 	initSingletons()
 	goBufReleased = (*atomic.Int64)(cptr(call0(cGoBufReleased)))
 	symbols = syms
@@ -227,6 +229,20 @@ var intCells = sync.Pool{New: func() any { return new(int32) }}
 func getIntCell() *int32 { return intCells.Get().(*int32) }
 
 func putIntCell(c *int32) { intCells.Put(c) }
+
+// outCell holds the pointer and size out-parameters of PyBytes_AsStringAndSize and the
+// size of PyUnicode_AsUTF8AndSize, pooled for the same reason as intCells. Take one with
+// getOutCell and give it back with putOutCell once its values are read.
+type outCell struct {
+	p uintptr
+	n int64
+}
+
+var outCells = sync.Pool{New: func() any { return new(outCell) }}
+
+func getOutCell() *outCell { return outCells.Get().(*outCell) }
+
+func putOutCell(c *outCell) { outCells.Put(c) }
 
 func incRef(p uintptr) { call1(cIncRef, p) }
 func decRef(p uintptr) { call1(cDecRef, p) }

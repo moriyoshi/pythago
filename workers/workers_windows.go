@@ -20,8 +20,9 @@ import (
 //     read end of a stop pipe, through SysProcAttr.AdditionalInheritedHandles; the
 //     handle values travel in handlesEnv;
 //   - the worker accepts on the socket with an overlapped AcceptEx (socketListener), and
-//     each accepted socket, overlapped, becomes an *os.File on Go's I/O completion port
-//     (socketConn): reads, writes and deadlines without a thread per connection;
+//     each accepted socket, overlapped, is served through an *os.File on a duplicate of
+//     it, on Go's I/O completion port (socketConn): reads, writes and deadlines without
+//     a thread per connection, and the socket itself is closed with closesocket;
 //   - the stop pipe's write end stays with the supervisor, which writes stopByte to ask
 //     the worker to stop and forceByte to force it (watchStop); the pipe closes when the
 //     worker exits, or the supervisor does, and the worker takes end of file for a stop.
@@ -37,6 +38,10 @@ var (
 	procWaitForMultipleObjects = kernel32.NewProc("WaitForMultipleObjects")
 	procGetOverlappedResult    = kernel32.NewProc("GetOverlappedResult")
 )
+
+// currentProcess is the pseudo-handle GetCurrentProcess returns, which is a constant: it
+// means this process, and is never closed.
+const currentProcess = syscall.Handle(^uintptr(0))
 
 // inheritedListener takes the listening socket and starts watching the stop pipe.
 func inheritedListener() (net.Listener, error) {
@@ -200,7 +205,17 @@ func (l *socketListener) acceptOne() (net.Conn, error) {
 		procClosesk.Call(uintptr(ns))
 		return nil, l.opError(err)
 	}
-	return &socketConn{File: os.NewFile(uintptr(ns), "workers-conn"), laddr: laddr, raddr: raddr}, nil
+	// The *os.File gets a duplicate of the socket, which Winsock never sees (reads,
+	// writes and deadlines are ReadFile and WriteFile on the same AFD file object), so
+	// that os.File's CloseHandle leaves nothing behind (socketConn).
+	var fh syscall.Handle
+	if err := syscall.DuplicateHandle(currentProcess, ns, currentProcess, &fh, 0, false, syscall.DUPLICATE_SAME_ACCESS); err != nil {
+		procClosesk.Call(uintptr(ns))
+		return nil, l.opError(err)
+	}
+	c := &socketConn{File: os.NewFile(uintptr(fh), "workers-conn"), sock: &acceptedSocket{h: ns}, laddr: laddr, raddr: raddr}
+	runtime.AddCleanup(c, (*acceptedSocket).close, c.sock) // Close not called
+	return c, nil
 }
 
 // rawSockaddrTCP converts an address GetAcceptExSockaddrs found; it is nil if there was
@@ -237,27 +252,57 @@ func (l *socketListener) Close() error {
 
 func (l *socketListener) Addr() net.Addr { return l.addr }
 
-// socketConn is an accepted socket as an *os.File, which Go serves through its I/O
-// completion port because the socket is overlapped.
+// socketConn is an accepted connection: an *os.File on a duplicate of the socket, which
+// Go serves through its I/O completion port because the socket is overlapped, and the
+// socket itself for what goes through Winsock (shutdown, closesocket).
+//
+// Not the socket itself in the *os.File: os.File closes it with CloseHandle, which leaves
+// Winsock's per-process record of the socket in place, and a socket that Winsock later
+// takes in rather than creates (a DuplicateHandle or WSADuplicateSocket copy) on the same
+// handle value inherits it: getsockname on a copy of an IPv6 listener then fails with
+// WSAEFAULT, natively, every time the copy lands on the value of an IPv4 socket closed
+// that way (TestConnCloseForgetsSocket; the listener tests also saw WSAEINVAL).
 type socketConn struct {
 	*os.File
+	sock         *acceptedSocket
 	laddr, raddr net.Addr
+}
+
+// acceptedSocket is the accepted socket's own handle, closed once with closesocket.
+type acceptedSocket struct {
+	mu     sync.Mutex
+	h      syscall.Handle
+	closed bool
+}
+
+func (s *acceptedSocket) close() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.closed {
+		s.closed = true
+		procClosesk.Call(uintptr(s.h))
+	}
 }
 
 func (c *socketConn) LocalAddr() net.Addr  { return c.laddr }
 func (c *socketConn) RemoteAddr() net.Addr { return c.raddr }
 
+// Close closes the connection: the *os.File's handle (once its I/O is done), and the
+// socket with closesocket. The connection itself closes with the last of the two.
+func (c *socketConn) Close() error {
+	err := c.File.Close()
+	c.sock.close()
+	return err
+}
+
 // CloseWrite shuts down the sending side, as *net.TCPConn's does.
 func (c *socketConn) CloseWrite() error {
-	rc, err := c.SyscallConn()
-	if err != nil {
-		return err
+	c.sock.mu.Lock()
+	defer c.sock.mu.Unlock()
+	if c.sock.closed {
+		return net.ErrClosed
 	}
-	var serr error
-	if err := rc.Control(func(fd uintptr) { serr = syscall.Shutdown(syscall.Handle(fd), syscall.SHUT_WR) }); err != nil {
-		return err
-	}
-	return serr
+	return syscall.Shutdown(c.sock.h, syscall.SHUT_WR)
 }
 
 func sockaddrTCP(sa syscall.Sockaddr) net.Addr {
@@ -286,8 +331,7 @@ func listenerFile(l net.Listener) (*os.File, error) {
 	}
 	var dup syscall.Handle
 	cerr := rc.Control(func(fd uintptr) {
-		p, _ := syscall.GetCurrentProcess()
-		err = syscall.DuplicateHandle(p, syscall.Handle(fd), p, &dup, 0, true, syscall.DUPLICATE_SAME_ACCESS)
+		err = syscall.DuplicateHandle(currentProcess, syscall.Handle(fd), currentProcess, &dup, 0, true, syscall.DUPLICATE_SAME_ACCESS)
 	})
 	if cerr != nil {
 		return nil, cerr
@@ -302,8 +346,7 @@ func listenerFile(l net.Listener) (*os.File, error) {
 // handles; after is to be called once the worker has started, or failed to.
 func passFiles(cmd *exec.Cmd, lf, stop *os.File) (after func(), err error) {
 	var rh syscall.Handle
-	p, _ := syscall.GetCurrentProcess()
-	if err := syscall.DuplicateHandle(p, syscall.Handle(stop.Fd()), p, &rh, 0, true, syscall.DUPLICATE_SAME_ACCESS); err != nil {
+	if err := syscall.DuplicateHandle(currentProcess, syscall.Handle(stop.Fd()), currentProcess, &rh, 0, true, syscall.DUPLICATE_SAME_ACCESS); err != nil {
 		return nil, err
 	}
 	stop.Close()

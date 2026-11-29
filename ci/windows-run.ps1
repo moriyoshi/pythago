@@ -1,8 +1,9 @@
 # Runs the Windows test binaries that ci/windows-build.sh made, on Windows: the py, aio,
-# asgi (inline and with Options.LoopThread), wsgi and workers tests, aio's and asgi's with
-# the binary wheels in DIR\run\wheels; with -Fusion, py's and asgi's (both loop modes)
-# again with the fusion on (PYTHAGO_TEST_FUSION=1), as ci/windows-wine.sh does. PowerShell,
-# so that it also runs in a Windows Server Core container, which has no bash.
+# asgi (inline and with Options.LoopThread), wsgi, workers, asgiserve and wsgiserve
+# (internal/tools) tests, aio's and asgi's with the binary wheels in DIR\run\wheels;
+# with -Fusion, py's and asgi's (both loop modes) again with the fusion on
+# (PYTHAGO_TEST_FUSION=1), as ci/windows-wine.sh does. PowerShell, so that it also runs
+# in a Windows Server Core container, which has no bash.
 #
 #   powershell -File ci/windows-run.ps1 DIR\run [-Fusion]
 param([Parameter(Mandatory = $true)][string]$Run, [switch]$Fusion)
@@ -16,7 +17,7 @@ if (-not (Test-Path (Join-Path $wheels "*.whl"))) {
 }
 $env:PYTHAGO_TEST_WHEELS = $wheels
 $failed = @()
-$runs = @("py", "aio", "asgi", "asgi:1", "wsgi", "workers")
+$runs = @("py", "aio", "asgi", "asgi:1", "wsgi", "workers", "asgiserve", "wsgiserve")
 # +f: with the fusion on (py.Config.FusedBytes).
 if ($Fusion) { $runs += @("py+f", "asgi+f", "asgi:1+f") }
 foreach ($t in $runs) {

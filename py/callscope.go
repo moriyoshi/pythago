@@ -45,7 +45,8 @@ var callScopes = sync.Pool{New: func() any {
 	return c
 }}
 
-// checkBorrows is Config.CheckBorrows: released call scopes are never reused.
+// checkBorrows is Config.CheckBorrows: released call scopes that lent a Func borrowed
+// arguments are never reused.
 var checkBorrows bool
 
 // releasedValue marks the borrowed *Object values of a released call: their accessors
@@ -58,9 +59,11 @@ const errReleased = "py: a borrowed *Object was used after the call that lent it
 func acquireCall() *callScope { return callScopes.Get().(*callScope) }
 
 // release ends the call: it poisons the borrowed Objects the call handed out, resets the
-// lanes it took from and puts the scope back (with Config.CheckBorrows, it never does:
-// the poison stays).
+// lanes it took from and puts the scope back. With Config.CheckBorrows, a scope that lent
+// Objects (a Python→Go call's) is never put back, so the poison stays; one that lent none
+// (a Go→C build or call's, which only describes values to C) is, as without it.
 func (c *callScope) release() {
+	lent := c.inline >= 0 || c.objs.Touched()
 	if c.inline >= 0 {
 		poison(c.objsIn[:c.inline])
 		c.inline = -1
@@ -81,7 +84,7 @@ func (c *callScope) release() {
 			c.bytes.Reset()
 		}
 	}
-	if !checkBorrows {
+	if !checkBorrows || !lent {
 		callScopes.Put(c)
 	}
 }

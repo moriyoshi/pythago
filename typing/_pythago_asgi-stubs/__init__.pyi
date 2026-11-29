@@ -2,7 +2,7 @@
 actions, handed to the request's goroutine. server is a Server's id, h a request's
 handle; headers are packed as b"name\\0value\\0..." with count the number of pairs.
 Calls for a request that is over do nothing (the functions answering whether send()
-should wait then return False)."""
+should wait then return None, for send() to raise ClientDisconnected)."""
 
 from collections.abc import Buffer, Callable
 
@@ -24,18 +24,20 @@ def start(
     """The response head alone (http.response.start); flush sends it now, before any
     body (Options.HeadFlush)."""
 
-def body(server: int, h: int, data: Buffer, more: bool, /) -> bool:
-    """A body chunk; returns whether send() should wait for the client (a drain event)."""
+def body(server: int, h: int, data: Buffer, more: bool, /) -> bool | None:
+    """A body chunk; returns whether send() should wait for the client (a drain event),
+    or None if the request is over."""
 
 def respond(
     server: int, h: int, status: int, headers: Buffer, count: int, trailers: bool, data: Buffer, more: bool, /
-) -> bool:
+) -> bool | None:
     """start and the first body in one call; returns as body does."""
 
 def trailers(server: int, h: int, headers: Buffer, count: int, more_trailers: bool, /) -> None: ...
 def ws_accept(server: int, h: int, subprotocol: str, headers: Buffer, count: int, /) -> None: ...
-def ws_send(server: int, h: int, is_text: bool, data: Buffer, /) -> bool:
-    """A message (text must be UTF-8); returns whether send() should wait for the client."""
+def ws_send(server: int, h: int, is_text: bool, data: Buffer, /) -> bool | None:
+    """A message (text must be UTF-8); returns whether send() should wait for the client,
+    or None if the connection is over."""
 
 def ws_close(server: int, h: int, code: int, reason: str, /) -> None:
     """Closes the WebSocket; before accept, the handshake is answered with a 403."""

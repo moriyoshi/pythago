@@ -33,8 +33,7 @@ func testSocketListener(t *testing.T, l net.Listener) *socketListener {
 	}
 	var dup syscall.Handle
 	if cerr := rc.Control(func(fd uintptr) {
-		p, _ := syscall.GetCurrentProcess()
-		err = syscall.DuplicateHandle(p, syscall.Handle(fd), p, &dup, 0, false, syscall.DUPLICATE_SAME_ACCESS)
+		err = syscall.DuplicateHandle(currentProcess, syscall.Handle(fd), currentProcess, &dup, 0, false, syscall.DUPLICATE_SAME_ACCESS)
 	}); cerr != nil {
 		t.Fatal(cerr)
 	}
@@ -404,4 +403,163 @@ func TestAcceptAddrsFromBuffer(t *testing.T) {
 	if got, want := c.RemoteAddr().String(), "192.0.2.2:"+port(cc.LocalAddr()); got != want {
 		t.Errorf("RemoteAddr %s, want %s from the AcceptEx buffer: Accept did not take it from there", got, want)
 	}
+}
+
+// underWine reports whether the test runs under Wine, whose ntdll exports
+// wine_get_version.
+func underWine() bool {
+	return syscall.NewLazyDLL("ntdll.dll").NewProc("wine_get_version").Find() == nil
+}
+
+// TestAcceptEarlyReset has a client reset its connection (SO_LINGER 0) while it waits in
+// the listen queue, before any AcceptEx is posted. On native Windows (11 24H2) AcceptEx
+// returns ERROR_IO_PENDING and its completion fails with ERROR_NETNAME_DELETED, as for a
+// reset after the AcceptEx was posted (TestAcceptRetriesReset), and Go's own Accept
+// passes over the connection; Accept must too, and return the next client's connection.
+// Wine (11.21) fails the completion with ERROR_UNEXP_NET_ERR instead, which neither
+// Accept nor Go's own retries (Go's fails with WSAENOTCONN): there the test checks for
+// exactly that error and skips.
+func TestAcceptEarlyReset(t *testing.T) {
+	const errUnexpNetErr = syscall.Errno(59) // ERROR_UNEXP_NET_ERR
+	wine := underWine()
+	reset := func(addr string) {
+		t.Helper()
+		c, err := net.Dial("tcp", addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.(*net.TCPConn).SetLinger(0)
+		c.Close()
+		time.Sleep(100 * time.Millisecond) // for the reset to reach the queued connection
+	}
+	errno := func(err error) syscall.Errno {
+		var e syscall.Errno
+		errors.As(err, &e)
+		return e
+	}
+
+	// The error itself, from one AcceptEx.
+	l, sl := testListener(t)
+	reset(l.Addr().String())
+	var posted error
+	replaceAcceptEx(t, func(ls, as syscall.Handle, buf *byte, rl, la, ra uint32, n *uint32, ov *syscall.Overlapped) error {
+		posted = syscall.AcceptEx(ls, as, buf, rl, la, ra, n, ov)
+		return posted
+	})
+	ch := make(chan acceptResult, 1)
+	go func() { c, err := sl.acceptOne(); ch <- acceptResult{c, err} }()
+	var r acceptResult
+	select {
+	case r = <-ch:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the AcceptEx for the reset connection did not complete within 10 s")
+	}
+	if r.err == nil {
+		r.c.Close()
+		t.Fatalf("AcceptEx accepted the reset connection (from %s); want it to fail", r.c.RemoteAddr())
+	}
+	t.Logf("AcceptEx returned %v (%d); its completion: %v (%d)", posted, errno(posted), r.err, errno(r.err))
+	want := syscall.ERROR_NETNAME_DELETED
+	if wine {
+		want = errUnexpNetErr
+	}
+	if got := errno(r.err); got != want {
+		t.Errorf("the AcceptEx for the reset connection failed with %v (%d); want %v (%d)", r.err, got, want, want)
+	}
+	if wine {
+		t.Skipf("Wine: the reset fails the AcceptEx with ERROR_UNEXP_NET_ERR, which Accept does not retry")
+	}
+
+	// Accept, which must pass over the reset connection.
+	calls := 0
+	replaceAcceptEx(t, func(ls, as syscall.Handle, buf *byte, rl, la, ra uint32, n *uint32, ov *syscall.Overlapped) error {
+		calls++
+		return syscall.AcceptEx(ls, as, buf, rl, la, ra, n, ov)
+	})
+	reset(l.Addr().String())
+	good, err := net.Dial("tcp", l.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer good.Close()
+	select {
+	case r = <-acceptAsync(sl):
+	case <-time.After(10 * time.Second):
+		t.Fatal("Accept did not return within 10 s")
+	}
+	if r.err != nil {
+		t.Fatalf("Accept: %v (%d) after %d AcceptEx calls, want the second client's connection: it did not pass over the reset one", r.err, errno(r.err), calls)
+	}
+	defer r.c.Close()
+	if got, want := r.c.RemoteAddr().String(), good.LocalAddr().String(); got != want {
+		t.Errorf("Accept returned a connection from %s, want the second client's %s", got, want)
+	}
+	if calls != 2 {
+		t.Errorf("%d AcceptEx calls, want 2: one for the reset connection, one for the second client's", calls)
+	}
+}
+
+// TestConnCloseForgetsSocket: closing an accepted connection must leave no record of
+// its socket in Winsock. One closed with CloseHandle (os.File's Close) leaves one, and a
+// copy that Winsock takes in on the same handle value inherits it: getsockname on a
+// copy of an IPv6 listener then fails with WSAEFAULT, natively. Windows reuses the last
+// freed handle value first, so a copy made just after the close lands on the socket's.
+func TestConnCloseForgetsSocket(t *testing.T) {
+	l6, err := net.Listen("tcp", "[::1]:0")
+	if err != nil {
+		t.Skipf("listen [::1]: %v", err)
+	}
+	defer l6.Close()
+	rc6, err := l6.(syscall.Conn).SyscallConn()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var h6 syscall.Handle
+	rc6.Control(func(fd uintptr) { h6 = syscall.Handle(fd) })
+	l, sl := testListener(t) // IPv4
+	landed := 0
+	for i := 0; i < 20; i++ {
+		res := acceptAsync(sl)
+		cc, err := net.Dial("tcp", l.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		var r acceptResult
+		select {
+		case r = <-res:
+		case <-time.After(10 * time.Second):
+			t.Fatal("Accept did not return within 10 s")
+		}
+		if r.err != nil {
+			t.Fatalf("Accept: %v", r.err)
+		}
+		sh := r.c.(*socketConn).sock.h
+		cc.Close()
+		r.c.Close()
+		// A few copies in a row, held open, in case other handles were freed meanwhile.
+		var copies []syscall.Handle
+		for range 8 {
+			var d syscall.Handle
+			if err := syscall.DuplicateHandle(currentProcess, h6, currentProcess, &d, 0, false, syscall.DUPLICATE_SAME_ACCESS); err != nil {
+				t.Fatal(err)
+			}
+			copies = append(copies, d)
+			if d == sh {
+				landed++
+			}
+			if _, err := syscall.Getsockname(d); err != nil {
+				t.Errorf("getsockname on a copy of the IPv6 listener (handle %d; the closed connection's socket was %d): %v", d, sh, err)
+			}
+		}
+		for _, d := range copies {
+			procClosesk.Call(uintptr(d))
+		}
+		if t.Failed() {
+			t.FailNow()
+		}
+	}
+	if landed == 0 {
+		t.Skip("no copy landed on a closed connection's handle value")
+	}
+	t.Logf("a copy landed on the closed connection's handle value in %d of 20 rounds", landed)
 }

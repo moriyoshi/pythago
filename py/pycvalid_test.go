@@ -1,6 +1,7 @@
 package py_test
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"io/fs"
@@ -263,17 +264,29 @@ func pycDiff(got, want map[string]map[string]string) string {
 	return b.String()
 }
 
-// dirDigest lists dir's files with their sizes and mtimes.
+// dirDigest lists dir's files with their sizes, mtimes and contents' hashes, and its
+// directories by path only: a directory's mtime moves with its entries, and on Windows
+// a DirEntry's (FindNextFile's, from the parent's index, which NTFS updates lazily) may
+// still show it as before its last entry was added. A file is stat'ed by path, which
+// Windows answers from the file itself.
 func dirDigest(t *testing.T, dir string) string {
 	t.Helper()
 	var b strings.Builder
-	err := fs.WalkDir(os.DirFS(dir), ".", func(p string, d fs.DirEntry, err error) error {
+	fsys := os.DirFS(dir)
+	err := fs.WalkDir(fsys, ".", func(p string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			if err == nil {
+				fmt.Fprintf(&b, "%s/ ", p)
+			}
+			return err
+		}
+		fi, err := fs.Stat(fsys, p)
 		if err != nil {
 			return err
 		}
-		fi, err := d.Info()
+		data, err := fs.ReadFile(fsys, p)
 		if err == nil {
-			fmt.Fprintf(&b, "%s:%d:%d ", p, fi.Size(), fi.ModTime().UnixNano())
+			fmt.Fprintf(&b, "%s:%d:%d:%x ", p, fi.Size(), fi.ModTime().UnixNano(), sha256.Sum256(data))
 		}
 		return err
 	})

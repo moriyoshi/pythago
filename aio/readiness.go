@@ -1,6 +1,10 @@
 package aio
 
-import "github.com/moriyoshi/pythago/py"
+import (
+	"time"
+
+	"github.com/moriyoshi/pythago/py"
+)
 
 // Readers and writers on GoEventLoop (add_reader, add_writer): the loop keeps a readiness
 // selector (GoSelector's watchers, selector_unix.go and selector_windows.go) whose reports
@@ -25,4 +29,44 @@ func (s *selector) notify(e selEvent) {
 		return
 	}
 	s.post(e)
+}
+
+// selPoll is what sel_poll reuses from one call to the next, on the select thread: the
+// list it returns (py.ListResult: no *py.Object and GC cleanup per call) and its flat
+// items, as the loop's poll does.
+type selPoll struct {
+	handed []selEvent // returned by the last poll; re-armed by the next one
+	res    py.ListResult
+	out    []any
+}
+
+// poll is sel_poll: the readiness reported since the last call, waiting up to timeout,
+// as a flat list, fd and mask for each event (GoSelector.select takes them two at a
+// time), which saves a tuple (and its Go boxing) per event. It re-arms the watchers
+// that the last call reported: Python handled those.
+func (s *selector) poll(timeout time.Duration) *py.Object {
+	for _, e := range s.handed {
+		kick(e.w.rearm[e.dir]) // Python handled these: re-check their level
+	}
+	s.handed = s.handed[:0]
+	evs := s.wait(timeout)
+	out := s.out[:0]
+	for _, e := range evs {
+		if e.w.closed.Load() { // unregistered (on this thread) since it was posted
+			continue
+		}
+		s.handed = append(s.handed, e)
+		out = append(out, e.w.fd, 1<<e.dir)
+	}
+	res, err := s.res.Build(out)
+	clear(out) // keep nothing alive until the next call
+	if cap(out) > 2*keepBatch {
+		out = nil
+	}
+	s.out = out
+	s.recycle(evs) // the next wait queues into their array
+	if err != nil {
+		panic(err) // raised in Python
+	}
+	return res
 }

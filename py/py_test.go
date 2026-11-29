@@ -112,6 +112,9 @@ func makeTestEnv(dir string) error {
 // The tests run against the test image in .work/testimage (see testConfig); set
 // PYTHONHOME to use an installation on disk instead.
 func TestMain(m *testing.M) {
+	if os.Getenv(threadWaitEnv) == "1" { // started by TestOnlyPythonThreadsLeft
+		os.Exit(threadWaitMain())
+	}
 	if py.IsPythonCommand() { // started by the tests below as sys.executable
 		cfg := testConfig()
 		if err := stdlibOverride(&cfg); err != nil { // PYTHAGO_TEST_STDLIB

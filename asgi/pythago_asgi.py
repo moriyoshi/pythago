@@ -585,6 +585,12 @@ class _Request:
             else:
                 wait = _g.body(self.worker.server, self.h, body, more)
                 self.flushed = False
+            if wait is None:
+                # Go is done with the request: the client left, and the loop may not have
+                # delivered that yet ("x"), which it never would while an application
+                # that never waits in send() keeps the loop from running.
+                self.on_disconnect()
+                raise ClientDisconnected("the client disconnected")
             if not more:
                 self.body_done = True
                 self.done = not self.trailers
@@ -851,9 +857,14 @@ class _WebSocket:
             if (data is None) == (text is None):
                 raise RuntimeError("websocket.send needs exactly one of bytes and text")
             if text is not None:
-                if _g.ws_send(server, h, True, text.encode("utf-8")):
-                    await self.wait_drain()
-            elif _g.ws_send(server, h, False, bytes(data)):
+                wait = _g.ws_send(server, h, True, text.encode("utf-8"))
+            else:
+                wait = _g.ws_send(server, h, False, bytes(data))
+            if wait is None:
+                # Go is done with the connection; the loop delivers its websocket.disconnect
+                # (as _Request.send).
+                raise ClientDisconnected("the WebSocket is closed")
+            if wait:
                 await self.wait_drain()
         elif kind == "websocket.accept":
             if self.state != _CONNECTING:
@@ -888,6 +899,8 @@ class _WebSocket:
             head, self.head = self.head, None
             wait = (_g.respond(server, h, *head, body, more) if head is not None
                     else _g.body(server, h, body, more))
+            if wait is None:  # Go is done with the connection (as _Request.send)
+                raise ClientDisconnected("the WebSocket is closed")
             if not more:
                 self.closed(1006, "")
             elif wait:

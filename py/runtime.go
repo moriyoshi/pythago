@@ -66,15 +66,19 @@ type Config struct {
 	// /pythago-fs as __file__; read package data with importlib.resources or
 	// pkgutil.get_data rather than open(). The tree is read once, at Init.
 	//
-	// A module's __pycache__/<name>.<cache tag>.pyc is used where CPython would use it,
-	// and the source is compiled otherwise: a timestamp-based .pyc when the source's
-	// ModTime, in whole seconds, and size match its header; a hash-based one when it is
-	// unchecked, or when its hash matches the source's (per --check-hash-based-pycs).
-	// Where the file system gives no ModTime (a zero one, as embed.FS and fstest.MapFS
-	// give), only the size is checked: a .pyc built and embedded with its source (go:embed
-	// takes __pycache__ only with the all: prefix) is used as it is. Ship checked-hash .pyc
-	// files (py_compile or compileall --invalidation-mode checked-hash) where the bytecode
-	// may be older than a source of the same size. No .pyc is ever written.
+	// A module's __pycache__/<name>.<cache tag>.pyc (.opt-1.pyc under -O, .opt-2.pyc
+	// under -OO, as importlib's cache_from_source names them; the plain one is not used
+	// then) is used where CPython would use it, and the source is compiled otherwise: a
+	// timestamp-based .pyc when the source's ModTime, in whole seconds, and size match
+	// its header; a hash-based one when it is unchecked, or when its hash matches the
+	// source's (per --check-hash-based-pycs). Where the file system gives no ModTime (a
+	// zero one, as embed.FS and fstest.MapFS give), only the size is checked: a .pyc
+	// built and embedded with its source (go:embed takes __pycache__ only with the all:
+	// prefix) is used as it is. Ship checked-hash .pyc files (py_compile or compileall
+	// --invalidation-mode checked-hash) where the bytecode may be older than a source of
+	// the same size. sys.pycache_prefix (-X pycache_prefix) does not apply: the file
+	// system's own __pycache__ is read, never a directory under the prefix. No .pyc is
+	// ever written.
 	Files fs.FS
 	// Home is a Python installation prefix on disk holding the standard library. If empty,
 	// the PYTHONHOME environment variable is used.
@@ -149,7 +153,8 @@ type Config struct {
 	// a *Object kept past its call, which a Func must not do (keep a NewRef), then always
 	// panics when used. Without it, such an Object panics only until a later call reuses
 	// its memory, and then reads that call's argument instead. It costs every Python→Go
-	// call an allocation; for tests and debugging.
+	// call at least one allocation (Go→Python calls are unaffected); for tests and
+	// debugging.
 	CheckBorrows bool
 	// FusedBytes, when positive, turns on Go-owned bytes objects (the fusion), with at most
 	// this many bytes of Go memory for them, in 1 MiB chunks made as they are needed and
@@ -296,6 +301,7 @@ func start(cfg Config, argv []string) (<-chan error, <-chan int, error) {
 	if runtime.GOOS == "windows" {
 		spares = 0 // CPython starts its own threads there (no goroutine-backed threads)
 	}
+	holdDeadlockDetector() // on Windows: Python threads call Go as threads Go did not create
 	need := maxThreads + spares + n + 256
 	if prev := debug.SetMaxThreads(need); prev > need {
 		debug.SetMaxThreads(prev) // keep a larger limit already set

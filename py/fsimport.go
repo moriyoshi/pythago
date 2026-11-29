@@ -636,6 +636,15 @@ _load()
 // GoFSLoader.get_code validates a module's .pyc as SourceLoader.get_code does, with the
 // same helpers, against the stats sourceStats recorded (mtime and size) or the source's
 // hash, and compiles the source instead when it is stale. It never writes a .pyc.
+//
+// The .pyc is the one importlib's cache_from_source names for the optimization level
+// (sys.flags.optimize: <name>.<tag>.pyc, or .opt-1.pyc under -O and .opt-2.pyc under
+// -OO; the plain one is not used then), always in __pycache__ beside the source:
+// sys.pycache_prefix is deliberately ignored. Stock CPython reads only the prefix's .pyc
+// files when it is set, which it wrote there itself after compiling sources once; a Go
+// file system's .pyc files ship with it, no .pyc is written for them under the prefix
+// (or anywhere), and the prefix is a directory on the host, so honoring it would compile
+// every module, the standard library's included, from source on every start.
 const fsImporterSrc = `
 import sys, marshal, _imp
 import _pythago_fs as _fs
@@ -689,8 +698,10 @@ class GoFSLoader:
         source = None
         tag = sys.implementation.cache_tag
         if tag is not None:
+            # cache_from_source's name, without sys.pycache_prefix (see fsImporterSrc).
             head, _, tail = self.path.rpartition("/")
-            cpath = "%s/__pycache__/%s.%s.pyc" % (head, tail[:-3], tag)
+            opt = sys.flags.optimize
+            cpath = "%s/__pycache__/%s.%s%s.pyc" % (head, tail[:-3], tag, ".opt-%d" % opt if opt else "")
             pyc = _fs.read(cpath)
             if pyc is not None:
                 exc = {"name": fullname, "path": cpath}

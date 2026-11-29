@@ -212,3 +212,14 @@ func BreakPost(s *Server, early bool) {
 // OnRestart makes f run each time one of s's slots restarts its worker, on the slot's
 // thread, with the backoff it waits first. Call it before s serves.
 func OnRestart(s *Server, f func(index int, delay time.Duration)) { s.onRestart = f }
+
+// OnDrop makes f run each time a response of s drops a queue array, on the response's
+// goroutine. Call it before s serves.
+func OnDrop(s *Server, f func()) { s.onDrop = f }
+
+// SetKeepQuiet sets how long a response's swaps use little of their queue arrays before
+// it drops them, and returns a function that restores it. Not for parallel tests.
+func SetKeepQuiet(d time.Duration) (restore func()) {
+	old := keepQuiet.Swap(int64(d))
+	return func() { keepQuiet.Store(old) }
+}

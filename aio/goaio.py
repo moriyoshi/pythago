@@ -4,7 +4,8 @@ GoEventLoop (proactor) keeps asyncio's own scheduling (BaseEventLoop: ready queu
 Tasks, Futures) while goroutines do the I/O with Go's net package (dialing and DNS
 included, so no executor threads) and queue completions. Its add_reader and add_writer
 (for code that waits on an fd's readiness, such as zmq.asyncio) watch the fd as GoSelector
-does, and the readiness comes back in the same queue.
+does, and the readiness comes back in the same queue; the sock_* methods are asyncio's
+selector loop's, on those readers and writers.
 
 GoSelector (readiness) is a selectors.BaseSelector whose registrations are goroutines
 parked on Go's netpoller; use it with asyncio.SelectorEventLoop, which then does its own
@@ -25,7 +26,7 @@ import stat
 import subprocess
 import sys
 from asyncio import (base_events, base_subprocess, constants, events, futures, protocols,
-                     sslproto, tasks, transports)
+                     selector_events, sslproto, tasks, transports)
 
 import _goaio
 import goaio_tls
@@ -199,7 +200,9 @@ class GoSelector(selectors._BaseSelectorImpl):
         if timeout is not None and timeout < 0:
             timeout = 0
         ready = []
-        for fd, mask in _goaio.sel_poll(self._id, timeout):
+        # Flat: fd, mask for each event; zip over one iterator takes them 2 at a time.
+        it = iter(_goaio.sel_poll(self._id, timeout))
+        for fd, mask in zip(it, it):
             key = self._fd_to_key.get(fd)
             if key is not None and mask & key.events:
                 ready.append((key, mask & key.events))
@@ -347,6 +350,51 @@ class GoEventLoop(base_events.BaseEventLoop):
     def remove_writer(self, fd: FileDescriptorLike) -> bool:
         """Remove a writer callback."""
         return self._remove_writer(fd)
+
+    # The sock_* methods: asyncio's selector loop's own (selector_events, the same code in
+    # 3.13 and 3.14), on the readers and writers above. They need only those, create_future,
+    # _ensure_resolved (sock_connect) and _ensure_fd_no_transport. sock_sendfile is
+    # BaseEventLoop's; its native path on Unix is the unix selector loop's (unix_events,
+    # also the same in 3.13 and 3.14): os.sendfile on add_writer's readiness, needing only
+    # create_future, add_writer and remove_writer. On Windows there is none (unix_events
+    # does not import there, and the proactor's TransmitFile needs its IOCP), so
+    # sock_sendfile falls back to reading the file in the executor and sending it with
+    # sock_sendall, and fallback=False raises SendfileNotAvailableError, as on asyncio's
+    # Windows selector loop. loop.sendfile on this loop's transports raises RuntimeError
+    # (not supported): Go owns their sockets, and asyncio's fallback needs a
+    # _FlowControlMixin transport.
+
+    def _ensure_fd_no_transport(self, fd: FileDescriptorLike) -> None:
+        # selector_events' check that fd is a descriptor or has fileno(). No transport of
+        # this loop uses a descriptor of Python's: Go owns its connections, and a pipe
+        # transport a duplicate (the pipe itself is closed).
+        if not isinstance(fd, int):
+            try:
+                int(fd.fileno())
+            except (AttributeError, TypeError, ValueError):
+                raise ValueError(f"Invalid file object: {fd!r}") from None
+
+    if not TYPE_CHECKING:  # selector_events is untyped (typeshed has only the public names)
+        _sel = selector_events.BaseSelectorEventLoop
+        sock_recv, _sock_recv = _sel.sock_recv, _sel._sock_recv
+        sock_recv_into, _sock_recv_into = _sel.sock_recv_into, _sel._sock_recv_into
+        sock_recvfrom, _sock_recvfrom = _sel.sock_recvfrom, _sel._sock_recvfrom
+        sock_recvfrom_into, _sock_recvfrom_into = _sel.sock_recvfrom_into, _sel._sock_recvfrom_into
+        sock_sendall, _sock_sendall = _sel.sock_sendall, _sel._sock_sendall
+        sock_sendto, _sock_sendto = _sel.sock_sendto, _sel._sock_sendto
+        sock_connect, _sock_connect = _sel.sock_connect, _sel._sock_connect
+        _sock_connect_cb = _sel._sock_connect_cb
+        sock_accept, _sock_accept = _sel.sock_accept, _sel._sock_accept
+        _sock_read_done, _sock_write_done = _sel._sock_read_done, _sel._sock_write_done
+        del _sel
+        if sys.platform != "win32":
+            from asyncio import unix_events
+            _unix = unix_events._UnixSelectorEventLoop
+            _sock_sendfile_native = _unix._sock_sendfile_native
+            _sock_sendfile_native_impl = _unix._sock_sendfile_native_impl
+            _sock_sendfile_update_filepos = _unix._sock_sendfile_update_filepos
+            _sock_add_cancellation_callback = _unix._sock_add_cancellation_callback
+            del _unix, unix_events
 
     def close(self) -> None:
         if self.is_closed():
