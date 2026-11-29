@@ -447,8 +447,9 @@ try:
         failures.append("the peer of a transport left open read data")
 except TimeoutError:
     failures.append("the peer of a transport left open saw no close")
+# Windows retries a connect that a reset refuses, which then takes about 2 s to fail.
 try:
-    socket.create_connection(("127.0.0.1", port), timeout=2).close()
+    socket.create_connection(("127.0.0.1", port), timeout=10).close()
 except ConnectionRefusedError:
     pass
 else:

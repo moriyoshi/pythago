@@ -43,8 +43,8 @@ func TestMain(m *testing.M) {
 		os.Exit(1)
 	}
 	if l == nil {
-		if os.Getenv(supervisorEnv) != "" {
-			superviseReporter()
+		if mode := os.Getenv(supervisorEnv); mode != "" {
+			superviseReporter(mode)
 		}
 		os.Exit(m.Run())
 	}

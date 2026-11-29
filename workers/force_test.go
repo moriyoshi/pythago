@@ -19,7 +19,8 @@ import (
 // modeEnv makes a worker of this binary a reporter (reporter), in the mode it names.
 const modeEnv = "WORKERS_TEST_MODE"
 
-// supervisorEnv makes this binary a supervisor of one reporter (superviseReporter).
+// supervisorEnv makes this binary a supervisor of one reporter (superviseReporter), in
+// the mode it names.
 const supervisorEnv = "WORKERS_TEST_SUPERVISOR"
 
 // reporter is a worker that prints what it is asked: "ready <pid>" once it watches,
@@ -27,12 +28,22 @@ const supervisorEnv = "WORKERS_TEST_SUPERVISOR"
 // Forced is closed. It ignores the stop, as a worker with a request that never ends
 // does, and exits 0 at the force, except in mode "deaf", which ignores that too (only
 // SIGKILL ends it). Mode "nosigint" ignores SIGINT, so that on Unix only the stop pipe
-// can tell it of a force.
+// can tell it of a force. Mode "console" also prints "interrupt" for each os.Interrupt
+// that reaches it, so that a test can tell a console's Ctrl+C reached it directly.
 func reporter(mode string) {
 	ctx, stop := workers.NotifyContext(context.Background())
 	defer stop()
 	if mode == "nosigint" {
 		signal.Ignore(os.Interrupt)
+	}
+	if mode == "console" {
+		sigs := make(chan os.Signal, 4)
+		signal.Notify(sigs, os.Interrupt)
+		go func() {
+			for range sigs {
+				fmt.Println("interrupt")
+			}
+		}()
 	}
 	fmt.Printf("ready %d\n", os.Getpid())
 	go func() {
@@ -52,21 +63,35 @@ func reporter(mode string) {
 }
 
 // superviseReporter runs Spawn with one reporter whose output is this process's own
-// stdout, until it is killed; it prints "supervising" first.
-func superviseReporter() {
+// stdout; it prints "supervising" first. In mode "notify" it supervises as wsgiserve
+// does: a signal stops the worker (NotifyContext) and a second SIGINT forces it
+// (Options.Force is Forced), and the reporter is in mode "console". Otherwise it runs
+// until it is killed.
+func superviseReporter(mode string) {
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		fmt.Println(err)
 		os.Exit(1)
 	}
+	ctx, opts, worker := context.Background(), workers.Options{}, "report"
+	if mode == "notify" {
+		var stop context.CancelFunc
+		ctx, stop = workers.NotifyContext(ctx)
+		defer stop()
+		opts.Force, worker = workers.Forced(), "console"
+	}
 	fmt.Println("supervising")
 	exe, _ := os.Executable()
-	err = workers.Spawn(context.Background(), l, 1, workers.Options{Command: func(int) *exec.Cmd {
+	opts.Command = func(int) *exec.Cmd {
 		cmd := exec.Command(exe)
-		cmd.Env = append(os.Environ(), modeEnv+"=report", supervisorEnv+"=")
+		cmd.Env = append(os.Environ(), modeEnv+"="+worker, supervisorEnv+"=")
 		return cmd
-	}})
+	}
+	err = workers.Spawn(ctx, l, 1, opts)
 	fmt.Println("Spawn:", err)
+	if mode == "notify" && err == nil {
+		os.Exit(0)
+	}
 	os.Exit(1)
 }
 

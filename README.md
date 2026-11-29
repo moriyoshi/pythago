@@ -751,7 +751,11 @@ objects on the arm64 Mac, as `ci/glue.sh` does the Linux ones; in GitHub Actions
 `ci/darwin-gha.sh` runs the same tiers on the macOS runner itself. `ci/windows-wine.sh
 gil|ft` runs the py, aio, asgi, wsgi and workers tests for windows/arm64 under Wine 11 in
 a container on an arm64 Linux host (`image` builds the container, `sdk` copies out the headers and import libraries the
-Windows glue DLL is built with). The `windows` CI jobs cross-build the same test binaries
+Windows glue DLL is built with). `ci/windows.sh gil|ft` builds the windows/amd64 test
+binaries on Linux, copies them to a Windows host over ssh (`PYTHAGO_WINDOWS_AMD64_HOST`;
+it needs OpenSSH, PowerShell 7 and `tar.exe`, not Go) and runs them there, with the
+fusion passes. Smart App Control blocks the unsigned test binaries, so it must be off on
+that host. The `windows` CI jobs cross-build the same test binaries
 on Linux (`ci/windows-build.sh`) and run them on Windows (`ci/windows-run.ps1`): arm64
 and amd64 natively, and amd64 (gil) in a Windows Server Core container. `PYTHAGO_MODE` selects the shared or LTO image for CI. See [`ci/`](ci) for the scripts
 and [`.agents/docs/LTM/INDEX.md`](.agents/docs/LTM/INDEX.md) for recorded results and

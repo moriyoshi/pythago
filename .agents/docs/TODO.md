@@ -108,15 +108,26 @@ Open items, moved from the "Open items" section of `JOURNAL.md` on 2026-11-17. R
   Wine 11.22 on windows/arm64 (3.13, 3.14, 3.14t; `ci/windows-wine.sh gil|ft`). Remaining:
   - (done 2026-11-18: `aio`, `asgi`, `wsgi`, `workers` pass under Wine);
   - Wine does not let os.Root refuse symlink escapes (asgi PathSendRoots sub-case skipped
-    there): check on Windows itself;
+    there): check on Windows itself. Still open after the native amd64 runs (2026-11-29):
+    there `os.Symlink` needs Developer Mode or an elevated process, so the sub-case is
+    skipped too (only the outside path and `../` are refused);
   - Windows CI jobs (windows-11-arm, windows-2025, Server Core on windows-2025) are
-    written but have not run: they need a push; windows/amd64 (prebuilt DLLs, layouts) is
-    first exercised there;
-  - check that a real console Ctrl+C reaches os/signal with `PythonSignals` off;
+    written but have not run: they need a push. (windows/amd64 itself passes natively since
+    2026-11-29: `ci/windows.sh gil|ft` on a Windows 11 24H2 host, fusion passes included);
+  - (done 2026-11-29: a real console Ctrl+C reaches os/signal with `PythonSignals` off:
+    asgiserve and wsgiserve, single and `-processes 2`, stop on one Ctrl+C typed into their
+    console, natively on windows/amd64; workers `TestConsoleCtrlC`);
   - (done 2026-11-18: `Config.ImageCacheDir`, stale images removed under an in-use
-    marker); confirm the marker's NTFS share-mode behaviour on Windows itself (the CI
-    jobs run `TestImageCache*`).
+    marker; 2026-11-29: `TestImageCache*` pass natively on windows/amd64, 3.13 and 3.14t,
+    so the marker's NTFS share modes hold on Windows itself).
   — *source: journal 2026-11-18, Windows port of py*
+- [ ] **Native Windows tier, follow-ups (2026-11-29):** `ci/windows.sh gil|ft` runs the
+  windows/amd64 tests on a Windows host over ssh (`PYTHAGO_WINDOWS_AMD64_HOST`), with
+  `ci/windows-run.ps1 -Fusion`. User decision: whether the GitHub Actions `windows` jobs
+  pass `-Fusion` too (they don't; the Wine and native tiers do). There is no native
+  windows/arm64 host. The host must have Smart App Control off (it blocks the unsigned
+  test binaries, by cloud reputation, so some run and some don't). — *source: journal
+  2026-11-29, native Windows tier*
 - [ ] **Only if VTs are revived** (frozen; see the 2026-11-15 decision):
   - Locks held by a VT deferred during a nested run still deadlock a pinned waiter. Needs Go
     callbacks off the carrier stack, with C-API calls forwarded to the VT.
@@ -302,10 +313,12 @@ Added by good-sleep on 2026-11-17 (journal Work summary, 2026-11-14 to 11-17):
     the pipe doesn't count as a signal, so a console Ctrl+C reaching a Windows worker both
     ways can't force. asgiserve's worker Closes at `Forced`; its supervisor still ignores
     a second signal (uvicorn). wsgiserve's supervisor forwards a SIGINT after its first
-    signal as a force (gunicorn's arbiter), and its worker `hs.Close`s. Left: the Windows
-    console rule is tested only on Linux (shared code); asgiserve and wsgiserve aren't
-    vetted or tested for Windows (no Windows test image); a Spawn worker on Unix sees an
-    extra fd 4.
+    signal as a force (gunicorn's arbiter), and its worker `hs.Close`s. (2026-11-29: the
+    console rule passes natively on windows/amd64 and under Wine, `TestConsoleCtrlC` and
+    `TestConsolePipeStopThenCtrlC`; asgiserve and wsgiserve vet and build for Windows and
+    were smoke-tested there by hand, one Ctrl+C graceful, two forced.) Left: the tools'
+    own tests are Unix-only (`//go:build !windows`, they send signals); a Spawn worker
+    on Unix sees an extra fd 4.
   - [x] **A `run_websocket` task collected while pending logs "Exception in ASGI
     application" (2026-11-27):** done 2026-11-28 (round 8). Stock uvicorn logs it too
     (GeneratorExit, then an unraisable "Event loop is closed"), but its flow can't leave
@@ -398,7 +411,9 @@ Added by good-sleep on 2026-11-17 (journal Work summary, 2026-11-14 to 11-17):
   - the first run on `ubuntu-26.04`/`-arm` runners (caches start cold; the other
     architecture is built, not run: `PYTHAGO_OTHER_ARCH=build`).
   - workers `TestSpawn` on native Windows: it now waits for the killed worker to be gone
-    (run 44856520533 lost a request to it); not reproducible under Wine.
+    (run 44856520533 lost a request to it); not reproducible under Wine. (2026-11-29: it
+    and `TestThreadStateFreedAtThreadExit` pass natively on windows/amd64, `ci/windows.sh`
+    gil and ft, 3 runs each; the GitHub runners remain.)
 - [x] **workers on Windows: `socketListener.Accept` returns AcceptEx's `ERROR_NETNAME_DELETED`
   and `WSAECONNRESET`** (a client reset before the accept completed), which Go's own accept
   retries (`internal/poll` `acceptOne`). `http.Server.Serve` stops on them (on Windows
@@ -422,7 +437,9 @@ Added by good-sleep on 2026-11-17 (journal Work summary, 2026-11-14 to 11-17):
 - [ ] **Native Windows CI runs the wheel tests for the first time:** pyreqwest and pyzmq
   passed only under Wine arm64 (pyzmq skipped there: libzmq's `mrs pmccntr_el0` is an
   illegal instruction under Wine, stock CPython too). The amd64 and arm64 runners, and
-  Server Core, are untested with the wheels. — *source: journal 2026-11-21, wheel tests*
+  Server Core, are untested with the wheels. (2026-11-29: both pass natively on
+  windows/amd64, pyzmq included, 3.13 and 3.14t, with `ci/windows.sh`; arm64 and Server
+  Core remain.) — *source: journal 2026-11-21, wheel tests*
 - [ ] **Upstream: pyreqwest (mimalloc) crashes when first imported on a thread that
   exits** (stock CPython 3.14t, 10/10; 0/10 from the main thread): mimalloc keeps the
   thread it initialized on as its main thread by thread pointer, and a later thread on

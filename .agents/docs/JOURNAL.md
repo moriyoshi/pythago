@@ -6544,3 +6544,109 @@ instead of turning the analyzer off, each conversion goes through one helper.
   - `ci/windows-wine.sh ft` and `ci/windows-wine.sh gil` passed. Both ran the new `workers/force_test.go` under Wine.
   - `ci/typecheck.sh` passed.
   - Logs: `.agents-workspace/tmp/r10-{unit,wine}-{ft,gil}.log`, `r10-typecheck.log`.
+
+## 2026-11-29 — Native Windows tier: windows/amd64 passes natively; a console Ctrl+C reaching a worker twice stops it once; a refused localhost connect takes 2 s on Windows
+
+- **Setup:**
+  - The user set up a native Windows x86_64 host:
+    - Windows 11 24H2 (10.0.26100), 16 cores;
+    - OpenSSH_for_Windows_9.5, PowerShell 7.6.10 as the ssh shell, `tar.exe`, no Go;
+    - Japanese locale, so remote errors come back in CP932 mojibake.
+  - Base: 64c27a2 (round 10), with this entry's changes uncommitted.
+  - Go 1.26.11. Images from PBS through `ci/windows-build.sh`: 3.13 (gil) and 3.14t (ft), windows/amd64, the prebuilt glue DLL.
+- **Host problems on the way, in order:**
+  - **No key access:** the ssh key was refused until the user minted an agent socket.
+  - **Wi-Fi:** the driver stopped after a restart. After it came back, the adapter's firewall profile dropped port 22 and ICMP until the user fixed it. Its mDNS name also failed to resolve intermittently, while its LAN address answered.
+  - **Smart App Control:** it was on (`HKLM\SYSTEM\CurrentControlSet\Control\CI\Policy` `VerifiedAndReputablePolicyState` = 1). It decides by cloud reputation, so some unsigned test binaries ran and others didn't. asgi's was refused:
+
+    ```
+    An error occurred trying to start process 'C:\Users\moriyoshi\pythago-work\gil\run\asgi.test.exe' ... (application control policy blocked this file)
+    ```
+
+    `Microsoft-Windows-CodeIntegrity/Operational` logged events 3033 and 3077 ("did not meet the Enterprise signing level requirements") for `asgi.test.exe`, `workers.test.exe` and a control binary. The user turned SAC off, and state 0 was confirmed.
+  - **Blocked first runs:** two first runs of fresh binaries coincided with those blocks (20:13:15, 20:14:48). Their output looked like the whole workers suite run without `-test.run` or `-test.v`. Those runs are not counted. Every run counted here printed its own `=== RUN` lines, or passed after SAC was off.
+  - Defender real-time protection stayed on, with tamper protection.
+- **`ci/windows.sh gil|ft` (new):**
+  - **What it does:**
+    - builds the windows/amd64 test binaries in `$CACHE/windows-native-<variant>` with `ci/windows-build.sh`;
+    - copies them as one gzipped tarball (225 MB → 92 MB; scp over Wi-Fi had moved the raw 225 MB in 82 s);
+    - unpacks with `tar.exe` and runs `ci/windows-run.ps1 -Run run -Fusion`.
+  - **Remote commands:** each goes through `pwsh -NoProfile -NonInteractive -OutputFormat Text -EncodedCommand <UTF-16LE base64>`. That gets through the host's default shell, cmd or PowerShell, with no quoting.
+    - The first draft used `-Command "..."`. The outer PowerShell would have expanded the `$` variables before the inner one saw them.
+    - Without `-OutputFormat Text` and `$ProgressPreference = 'SilentlyContinue'`, progress records and errors came back as CLIXML.
+  - **Environment:** `PYTHAGO_WINDOWS_AMD64_HOST` (required, no default) and `PYTHAGO_WINDOWS_DIR` (default `pythago-work`).
+  - **`ci/windows-run.ps1 -Fusion` (new switch):** it adds `py+f`, `asgi+f` and `asgi:1+f` with `PYTHAGO_TEST_FUSION=1`, as `ci/windows-wine.sh` does. GitHub Actions doesn't pass it, so those jobs are unchanged (a user decision in TODO).
+  - **Cost:** each connection pays about 20 s on the host to start pwsh twice; the copy itself takes 2 s.
+- **aio `TestLoopCloseOpenTransportsPython` failed natively, on both runs before the fix:**
+
+  ```
+  --- FAIL: TestLoopCloseOpenTransportsPython (2.07s)
+      close_internal_test.go:469: TimeoutError: timed out
+  ```
+
+  - **Cause:** the test expects `socket.create_connection(("127.0.0.1", port), timeout=2)` to raise `ConnectionRefusedError` on the closed server's port. Windows retries a connect that a reset refuses. Measured on the host with .NET `TcpClient.Connect("127.0.0.1", 1)`: refused after 2058, 2059 and 2032 ms. So the 2 s timeout expires first, and the uncaught `TimeoutError` fails the test.
+  - **Why nothing caught it:** Wine and Linux refuse at once, and the GitHub Windows jobs have never run.
+  - **Fix:** the timeout is 10 s, with a comment. A server that still accepts would connect at once, so the check is no weaker.
+  - **Control:** the two native runs before the fix.
+  - `aio_test.go` `TestErrors` also expects a refusal but sets no timeout.
+- **Console Ctrl+C on Windows workers (round 10's open item):**
+  - **Where the rule stood:** round 10's rule ("the stop pipe's stop byte doesn't count as a signal, so a SIGINT after it is a first signal") had been tested only on Linux (`TestPipeStopThenInterrupt`). On Windows, one console Ctrl+C reaches both the supervisor and its workers, since they share the console, so a worker gets it directly *and* as the stop byte.
+  - **Audit of how the event is sent:**
+    - `GenerateConsoleCtrlEvent(CTRL_C_EVENT, 0)` reaches every process attached to the caller's console.
+    - A helper process (the test binary with `WORKERS_TEST_CTRL_C=<pid>`) calls `FreeConsole`, `AttachConsole(pid)`, `SetConsoleCtrlHandler(NULL, TRUE)` (so it ignores its own event), then sends.
+    - A process started with `CREATE_NEW_PROCESS_GROUP` ignores Ctrl+C, and its children inherit that. sshd or a CI runner may start the test that way, so the test's supervisor and console-mode worker call `SetConsoleCtrlHandler(NULL, FALSE)` in `init`.
+  - **`TestConsoleCtrlC`** (new, `workers/console_windows_test.go`):
+    - the supervisor (`superviseReporter`'s new mode "notify": `NotifyContext`, `Options.Force = Forced()`, as wsgiserve's) runs in a hidden console of its own (`CREATE_NEW_CONSOLE`, `HideWindow`);
+    - its worker (reporter mode "console", which prints "interrupt" for each `os.Interrupt` it gets) shares that console;
+    - after one Ctrl+C the worker must print "interrupt" and "stop", and no "force" within 500 ms;
+    - a second Ctrl+C must give "force stopped=true", and the supervisor must exit 0 with `Spawn: <nil>`.
+  - **Its control was weak.** In a scratch copy where `NotifyContext` sets `signaled = true` on the stop pipe (the bug round 10 fixed), the test failed 2 of 10, then 1 of 20, then 0 of 30 runs:
+
+    ```
+    the worker printed "force stopped=true" after one Ctrl+C; want a stop only (it got the Ctrl+C directly and as the stop byte)
+    ```
+
+    The stop byte seldom reaches the worker before the console's event does. Also, the first version of the test waited for "stop" (and then "interrupt") before looking for "force". A forced worker exits before it prints either, so the control's failure read "no "stop" ... within 10 s" instead of naming the force. The checks were reordered into one loop that looks for "force" first.
+  - **`TestConsolePipeStopThenCtrlC`** (new, deterministic, the counterpart of the Unix `TestPipeStopThenInterrupt`):
+    - the test starts the worker by hand, with Spawn's side of the protocol: inheritable duplicates of the listener socket and the pipe's read end in `AdditionalInheritedHandles`, and `PYTHAGO_WORKER_HANDLES=<l>,<r>`. The worker gets a console of its own;
+    - it writes `'s'` and waits for "stop";
+    - one Ctrl+C in the worker's console must give "interrupt" and no force; a second must force.
+    - Control, the same scratch copy: 10 of 10 failed, with "the worker printed "force stopped=true" after the stop byte and one Ctrl+C".
+    - With the fix: both tests passed 10 of 10 natively, and 3 of 3 under Wine 11.21 on windows/arm64.
+- **asgiserve and wsgiserve on Windows (by hand):**
+  - Both vet and build for windows/amd64, against the native tier's test image (`GOWORK=$CACHE/windows-native-gil/go.work`). Their tests are `//go:build !windows`.
+  - **The driver:** a scratch smoke driver (`.agents-workspace/tmp/wintools/smoke/`) starts the server in a hidden console of its own, waits until `/` answers, requests `/hang?N`, and types Ctrl+C into the console with the same helper technique.
+  - **Results:**
+
+    | server | `-processes` | one Ctrl+C, `/hang?3` | two Ctrl+C 1 s apart, `/hang?30` |
+    |---|---|---|---|
+    | wsgiserve | 1 | 200 after 3.0 s; exit 0, 2.5 s after the Ctrl+C | connection cut (EOF) 1.5 s in; exit 0, 28.5 s after the force |
+    | wsgiserve | 2 | same | same |
+    | asgiserve | 1 | 200 after 3.0 s; exit 0, 2.5 s after the Ctrl+C | 500 1.5 s in; exit 0, 8 ms after the force |
+    | asgiserve | 2 | same | 500; exit 0, 16 ms after the force |
+
+  - **Reading:**
+    - wsgiserve's force cuts the connections but waits for a request inside Python, which its doc says (WSGI has no cancellation).
+    - asgiserve's force cancels the task, logs "Exception in ASGI application" with the `CancelledError` and answers 500, as uvicorn's `run_asgi` does (`except BaseException`).
+    - With `-processes 2`, asgiserve's supervisor ignores the second Ctrl+C, as uvicorn's does, but its workers get it directly from the console and force themselves.
+    - The driver's first rule for "forced" ("the request must fail and the server exit within 10 s") was wrong against both designs and was relaxed to "the request ends within 15 s".
+- **Native checks of old items:**
+  - **`TestImageCache*` (4 tests) and `TestThreadStateFreedAtThreadExit`:** run with `-test.v` on both variants, all PASS.
+  - **Wheels (pyreqwest 0.15.1, pyzmq 27.3.0 with zmq 4.3.5):** pass natively on amd64. pyzmq runs, where under Wine on arm64 it is skipped.
+  - **asgi `TestPathSendRoots`:** natively, only the outside path and `../secret.txt` were refused. `os.Symlink` needs Developer Mode or elevation on the host, so the symlink sub-case is skipped there too, and that item stays open.
+- **Gate, on the final tree, sequential:**
+
+  | tier | result | time |
+  |---|---|---|
+  | `ci/windows.sh gil` | passed | 283 s |
+  | `ci/windows.sh ft` | passed | 308 s |
+  | `ci/unit.sh gil` | passed | 1272 s |
+  | `ci/unit.sh ft` | passed | 1268 s |
+  | `ci/windows-wine.sh gil` | passed | 583 s |
+  | `ci/windows-wine.sh ft` | passed | 730 s |
+
+  Logs: `.agents-workspace/tmp/gate-win-*.log`.
+- **Carry:**
+  - A Windows test host needs Smart App Control off. Check `VerifiedAndReputablePolicyState` and the CodeIntegrity log first when an unsigned binary "fails to start".
+  - On native Windows, a refused localhost connect takes about 2 s. A test that expects a refusal needs a timeout well above that.
+  - Two signal paths to one process race. A test of how they combine has to pin the order: here, a worker with its own console. A race-dependent control that fails 0 to 20% of runs is not a control.

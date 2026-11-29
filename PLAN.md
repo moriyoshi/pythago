@@ -317,7 +317,7 @@ servers.
 | linux/arm64 | proven (3.13, 3.14t) | native here; GB10 GPU for heavy tests |
 | linux/amd64 | proven under qemu (3.13, 3.14t) | no workarounds (bao main); native CI pending |
 | darwin arm64/amd64 | proven, pure Python (3.13, 3.14t; macOS 26.5 M1, 26.6 Intel) | shared mode: PBS dylib + unity glue via bao `-darwin-dylib` (v0.0.8); C extensions: a runtime-generated, ad-hoc-signed dylib of absolute exports (done 2026-11-18; about 0.36 s per process for macOS's first-load check) |
-| windows amd64/arm64 | arm64: `py`, `aio`, `asgi`, `wsgi`, `workers` (3.13, 3.14, 3.14t; tests pass under Wine 11.22, 2026-11-18) | extract-and-load: `python3XY.dll` and the glue DLL written to a cache directory and loaded by the Windows loader; overlapped pipes and sockets on Go's I/O completion port; amd64 and native Windows CI remain |
+| windows amd64/arm64 | arm64: `py`, `aio`, `asgi`, `wsgi`, `workers` (3.13, 3.14, 3.14t; tests pass under Wine 11.22, 2026-11-18); amd64: the same, natively on Windows 11 24H2 (3.13, 3.14t, fusion passes included; `ci/windows.sh`, 2026-11-29) | extract-and-load: `python3XY.dll` and the glue DLL written to a cache directory and loaded by the Windows loader; overlapped pipes and sockets on Go's I/O completion port; native arm64 and the GitHub Actions jobs remain |
 
 ## 12. Public API (py) — current and planned
 
