@@ -347,9 +347,11 @@ asyncio's selector loop's, on those readers and writers. On Linux and macOS
 `sock_sendfile` is the Unix selector loop's native one (`os.sendfile` when the socket is
 writable; `fallback=False` works); on Windows it uses asyncio's fallback (the file read in
 the executor, sent with `sock_sendall`). `loop.sendfile()` on a `GoEventLoop` TCP
-transport is sent by the connection's Go writer with Go's `sendfile(2)` (TransmitFile on
-Windows), `fallback=False` included; a file without a descriptor, and TLS, take asyncio's
-fallback, as on asyncio's own loops. Known CPython issue: on `GoSelectorEventLoop`, which
+transport is sent by the connection's Go writer with `sendfile(2)` (TransmitFile on
+Windows), `fallback=False` included, with the file position and errors of the platform's
+stock loop. TLS transports take the fallback, as asyncio's SSL transports do
+(`fallback=False` raises), which for a regular file is a copy in Go (about 5 times
+asyncio's); a file without a descriptor takes asyncio's own fallback. Known CPython issue: on `GoSelectorEventLoop`, which
 uses asyncio's selector transports, and on asyncio's own selector loops, that fallback can
 send the wrong bytes when the peer reads slowly, because asyncio reuses its read buffer
 while the transport still holds a view of it

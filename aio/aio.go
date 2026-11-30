@@ -792,14 +792,12 @@ func (ac *aioConn) writer() {
 			}
 			continue
 		}
-		if sf := ac.file; sf != nil { // after what Python wrote before it, which went above
+		// A file goes after what Python wrote before it, which went above, and after the
+		// end of stream if write_eof came first.
+		if sf := ac.file; sf != nil && !(sf.afterEOF && !eofDone) {
 			sf.started = true
 			ac.mu.Unlock()
-			if err := ac.sendFile(sf); err != nil {
-				if !ac.aborted.Load() {
-					errno, msg := errnoOf(err)
-					ac.loop.post(completion{token: ac.token.Load(), kind: evError, n: errno, msg: msg})
-				}
+			if ac.sendFile(sf) {
 				break
 			}
 			continue

@@ -6948,3 +6948,34 @@ instead of turning the analyzer off, each conversion goes through one helper.
   - A transport that pauses reading must not deliver what arrives meanwhile, and must deliver it after resume through the loop (`call_soon`), not inside `resume_reading`: StreamReader resumes before it sets its waiter.
   - asyncio's sendfile fallback needs a `_FlowControlMixin` transport; a Go-backed transport can be one without changing its write path.
   - Re-check a TODO's premise in the audit: "only they use" was wrong for the NULL arena.
+
+### 2026-11-30 — tackle-todos round 14: GoEventLoop's transport sendfile matches each platform's stock loop; Go TLS transports copy their fallback in Go
+
+- **Context:** the user chose the `sendfile` leftovers from round 13 (TODO, `loop.sendfile()` item), handed back to the subagent that wrote the feature. Each was to match the same platform's stock loop (Unix: `_UnixSelectorEventLoop`'s native path; Windows: the proactor). Stock's sendfile code is the same in 3.13 and 3.14, Linux and Windows builds. Go 1.26.11, CPython 3.13.18 and 3.14.10t; the Intel Mac died (disk failure), so darwin ran on arm64 only.
+- **Position after a cancel:** stock differs by platform. Unix `os.sendfile` uses explicit offsets, so a cancel leaves the position; the proactor seeks to the start (`min(offset, fsize)`) on a cancel or error and to start+sent on success. GoEventLoop now does the same: on Unix Go calls sendfile(2) itself at explicit offsets through the connection's RawConn (`aio/sendfile_unix.go`) and never moves the position; on Windows Go seeks and uses TransmitFile (`sendfile_windows.go`) and Python sets the proactor's position after Go's send ends. A cancel waits for Go to end (at once, through the write deadline).
+- **Errors with nothing sent:** Unix stock turns any OSError before the first byte into `SendfileNotAvailableError("os.sendfile call failed")` after seeking to `offset` (so `fallback=True` falls back), and ENOTCONN after some bytes into `ConnectionError`; the proactor raises as is. Both match now. The Unix S_ISREG pre-check is gone (sendfile(2) refuses non-regular files, as stock). A sendfile error no longer ends the Go connection. Also: a file queued after `write_eof()` goes after the end of stream, and `write()` after it raises the platform's message ("Cannot call write() after write_eof()" on Unix, "write_eof() already called" on Windows).
+- **Go TLS transports:** they stay FALLBACK (stock SSL transports are, so `fallback=False` still raises RuntimeError), but `GoEventLoop._sendfile_fallback` copies a regular file in Go for a `_GoTLSTransport`, and anything else goes through asyncio's. It seeks to `offset` first, pauses reading, allows writes, and checks a cancel between 256 KiB blocks (no deadline on a `tls.Conn`); the position ends after the blocks whose write finished. 2098 against 435 MB/s for asyncio's fallback, median of 6 runs each, 256 MiB, interleaved, sender `taskset -c 5-7` GOMAXPROCS=3, Go TLS sink on 15-17, linux/arm64, 3.14t (scratch `TestBenchTLSSendfile`, `.agents-workspace/tmp/r14a`).
+- **`set_write_buffer_limits`:** stock's `add_flowcontrol_defaults` (the ValueError, 4×low when only low is given, pausing after a change); TLS transports get the SSL transport's 512 KiB default and `_control_app_writing` thresholds. `TestWriteBufferLimits`: TCP and TLS on all four loops against `asyncio.SelectorEventLoop`.
+- **Not copied, by design:** cancelling the proactor's TransmitFile aborts the connection (ConnectionAbortedError, winerror 1236); GoEventLoop's stays usable, as on Unix. After shutdown the proactor's TransmitFile fails with winerror 22 (PermissionError), while Go's net falls back to a send and gives WSAESHUTDOWN (BrokenPipeError); matching it would need TransmitFile outside the netpoller, losing the deadline cancel, so the test accepts any OSError there. Unix stock moves the position with `os.lseek` behind a BufferedReader, leaving stale read buffer; GoEventLoop shares that, and the test uses a separate file object there.
+- **Tests:** `TestTransportSendfile` gained the per-platform cancel position, sends after `write_eof` (both fallback modes; every loop's outcome compared with its group's stock loops), executor reads counted (none on GoEventLoop's TLS copy), and TLS flow and cancel. Cancel now runs natively on Windows.
+- **Controls** (`.agents-workspace/tmp/r14a/control.sh`): posmoves, nosnae and noeofraise fail the outcomes assertion with GoEventLoop differing (posmoves leaves position 1077933160); eofafter `('GoEventLoop', 'sent after write_eof')`; nocopy `('GoEventLoop', 19)` (19 executor reads); copynocancel `('GoEventLoop', 2883684, 33554332)`; nolimits and tlsdefaults fail `TestWriteBufferLimits`. A control for counting the in-flight block was dropped: stock can show the same result, so no test can tell them apart.
+- **Wine 11.21:** `select()` in the stock selector loop crashes with `Windows fatal exception: code 0x80000002` (STATUS_DATATYPE_MISALIGNMENT) in the new Windows cancel step; the selector loops skip it and the TLS cancel step under Wine. One `TestTransportSendfile` hang in the first iteration of a ft count=10 run did not recur in 40 runs (TODO). Two other Wine ft failures in one package run (`TestDropRace`, `TestChannelPendingResultReleased`) passed 5 of 5 on the new build and on HEAD.
+- **A gate tested half-edited code:** I started this round's agent while round 13's gate was still building from the shared tree; its Wine ft tier built `aio` at 18:40:35, after the agent's first edits (18:38-18:39), and that binary died in `TestTransportSendfile` 6 of 6 (exit 2, no output). The committed round 13 code, built from a clean copy of HEAD, passed 3 of 3. Recorded under carry.
+- **`uv`:** missing from the host mid-round; the user reinstalled it with mise (0.13.10). mise's tools are not on a non-interactive shell's PATH, so `ci/typecheck.sh` runs with `$(dirname "$(mise which uv)")` prepended.
+- **Gate** (logs `.agents-workspace/tmp/gate-r14a-*.log`):
+
+  | tier | result | time |
+  |---|---|---|
+  | `ci/unit.sh gil` | passed | 1409 s |
+  | `ci/unit.sh ft` | passed | 1402 s |
+  | `ci/windows.sh gil` | passed | 338 s |
+  | `ci/windows.sh ft` | passed | 364 s |
+  | `ci/windows-wine.sh gil` | passed | 673 s |
+  | `ci/windows-wine.sh ft` | passed | 804 s |
+  | `ci/darwin.sh gil arm64` | passed | 311 s |
+  | `ci/darwin.sh ft arm64` | passed | 317 s |
+
+  darwin/amd64 not run (no host). gofmt clean; `ci/typecheck.sh` passed.
+- **Carry:**
+  - Never start an agent that edits the shared tree while a gate is building from it: each tier builds from the tree as it is at that moment.
+  - For transport behaviour, "stock" means the same platform's stock loop: Unix and the proactor differ (cancel position, error types, aborting on cancel).

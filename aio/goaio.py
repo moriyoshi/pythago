@@ -19,6 +19,7 @@ run(coro, selector=False) is asyncio.run with one of them.
 from __future__ import annotations
 
 import asyncio
+import errno
 import io
 import os
 import selectors
@@ -401,15 +402,16 @@ class GoEventLoop(base_events.BaseEventLoop):
     async def _sendfile_native(self, transp: _GoTransport, file: Any, offset: int,
                                count: int | None) -> int:
         """loop.sendfile on a TCP connection's transport (TRY_NATIVE): the connection's Go
-        writer sends the file after what is queued, with sendfile(2) or TransmitFile where
-        Go's net package has them. As asyncio's selector and proactor loops do it, reading
+        writer sends the file after what is queued, as the platform's stock loop sends it:
+        on Unix as the unix selector loop's os.sendfile (sendfile(2) from explicit
+        offsets), on Windows as the proactor's TransmitFile. As those loops do it, reading
         is paused and write() raises until it ends; the parameters are checked as
-        sock_sendfile checks them; a file without a descriptor, or not a regular file,
-        raises SendfileNotAvailableError (BaseEventLoop.sendfile falls back then, unless
-        fallback=False); the file's position ends where the bytes sent end; an empty file
-        sends nothing. A cancel interrupts the send (Go's write deadline) and leaves the
-        connection usable: what was sent stays sent, and what is written next follows it.
-        The file's position then moves past what was sent once Go's send has ended."""
+        sock_sendfile checks them; a file without a descriptor raises
+        SendfileNotAvailableError (BaseEventLoop.sendfile falls back then, unless
+        fallback=False); an empty file sends nothing. The file's position and the errors
+        are the stock loop's (_sendfile_done). A cancel interrupts the send (Go's write
+        deadline), waits for Go's send to end, and leaves the connection usable: what was
+        sent stays sent, and what is written next follows it."""
         if transp._sendfile_active:
             raise RuntimeError("Empty waiter is already set")  # as asyncio's, for two at once
         self._check_sendfile_params(_STREAM_SOCKET, file, offset, count)
@@ -421,7 +423,9 @@ class GoEventLoop(base_events.BaseEventLoop):
             st = os.fstat(fileno)
         except OSError:
             raise exceptions.SendfileNotAvailableError("not a regular file")
-        if not stat.S_ISREG(st.st_mode):  # a pipe, a socket, a device: os.sendfile fails too
+        # On Windows Go would copy what TransmitFile refuses (a pipe): not a regular file is
+        # the fallback's. On Unix sendfile(2) refuses it, as stock's os.sendfile does.
+        if sys.platform == "win32" and not stat.S_ISREG(st.st_mode):
             raise exceptions.SendfileNotAvailableError("not a regular file")
         if not (count or st.st_size):
             return 0  # an empty file
@@ -429,22 +433,77 @@ class GoEventLoop(base_events.BaseEventLoop):
         transp.pause_reading()
         transp._sendfile_active = True
         try:
-            # A cancelled send ends in Go after its coroutine has: the next waits for it.
-            while (prev := transp._sendfile_fut) is not None:
-                await tasks.shield(prev)
             fut: asyncio.Future[tuple[int, tuple[int, str] | None]] = self.create_future()
 
             def on_sent(kind: int, sent: int, err: tuple[int, str] | None) -> None:
                 del self._handlers[token]
+                fut.set_result((sent, err))
+
+            token = self._token(on_sent)
+            try:
+                _check(_goaio.sendfile(transp._conn, token, _dup_file(fileno), offset, count or 0, 0))
+            except BaseException:
+                del self._handlers[token]
+                raise
+            try:
+                sent, err = await tasks.shield(fut)
+            except exceptions.CancelledError:
+                _goaio.sendfile_cancel(transp._conn)
+                # Go's send ends at once (the deadline); it moves no position on Unix, and
+                # on Windows the proactor's position (the start) is set once it has.
+                while not fut.done():
+                    try:
+                        await tasks.shield(fut)
+                    except exceptions.CancelledError:
+                        pass
+                if sys.platform == "win32":
+                    file.seek(min(offset, st.st_size))
+                raise
+            return _sendfile_done(file, fileno, offset, st.st_size, sent, err)
+        finally:
+            transp._sendfile_active = False
+            if resume_reading:
+                transp.resume_reading()
+
+    async def _sendfile_fallback(self, transp: transports.Transport, file: Any, offset: int,
+                                 count: int | None) -> int:
+        """loop.sendfile's fallback: asyncio's, except for a regular file on a connection
+        whose TLS is Go's, which Go copies in blocks on the connection's writer instead of
+        asyncio's executor reads and transport writes (about 5 times the throughput), with
+        their semantics: the file's position at offset first, and after it where the
+        blocks written end, once any was; reading paused meanwhile; writes allowed (they
+        go after the file); a cancel at once, which leaves the position after the blocks
+        written by then (the block being written still goes, as data asyncio's transport
+        buffered does); a failed write ends the connection and raises ConnectionError."""
+        if not isinstance(transp, _GoTLSTransport) or transp.is_closing():
+            return await super()._sendfile_fallback(transp, file, offset, count)  # type: ignore[misc]
+        try:
+            fileno = file.fileno()
+            st = os.fstat(fileno)
+        except (AttributeError, io.UnsupportedOperation, OSError):
+            return await super()._sendfile_fallback(transp, file, offset, count)  # type: ignore[misc]
+        if not stat.S_ISREG(st.st_mode):
+            return await super()._sendfile_fallback(transp, file, offset, count)  # type: ignore[misc]
+        file.seek(offset)
+        resume_reading = transp.is_reading()
+        transp.pause_reading()
+        sent = 0
+        try:
+            # A cancelled copy ends in Go after its coroutine has: the next waits for it.
+            while (prev := transp._sendfile_fut) is not None:
+                await tasks.shield(prev)
+            fut: asyncio.Future[tuple[int, tuple[int, str] | None]] = self.create_future()
+
+            def on_sent(kind: int, n: int, err: tuple[int, str] | None) -> None:
+                del self._handlers[token]
                 if transp._sendfile_fut is fut:
                     transp._sendfile_fut = None
-                fut.set_result((sent, err))
+                fut.set_result((n, err))
 
             token = self._token(on_sent)
             transp._sendfile_fut = fut
             try:
-                file.seek(offset)  # Go sends from the position, which the duplicate shares
-                _check(_goaio.sendfile(transp._conn, token, _dup_file(fileno), count or 0))
+                _check(_goaio.sendfile(transp._conn, token, _dup_file(fileno), offset, count or 0, 1))
             except BaseException:
                 del self._handlers[token]
                 transp._sendfile_fut = None
@@ -452,14 +511,17 @@ class GoEventLoop(base_events.BaseEventLoop):
             try:
                 sent, err = await tasks.shield(fut)
             except exceptions.CancelledError:
-                _goaio.sendfile_cancel(transp._conn)
+                sent = _goaio.sendfile_cancel(transp._conn)
                 raise
-            file.seek(offset + sent)
             if err is not None:
-                raise _error(*err)
+                exc = _error(*err)
+                if transp.is_closing():  # the write failed: asyncio's drain raises this
+                    raise ConnectionError("Connection closed by peer") from exc
+                raise exc
             return sent
         finally:
-            transp._sendfile_active = False
+            if sent:
+                file.seek(offset + sent)
             if resume_reading:
                 transp.resume_reading()
 
@@ -643,6 +705,7 @@ class GoEventLoop(base_events.BaseEventLoop):
             transport = cls(self, conn, protocol, extra=extra)
         # loop.sendfile is for sockets, as on asyncio's pipe transports: RuntimeError.
         transport._sendfile_compatible = constants._SendfileMode.UNSUPPORTED
+        transport._raise_after_eof = False
         if waiter is not None:  # after connection_made, which the transport schedules
             self.call_soon(futures._set_result_unless_cancelled, waiter, None)  # type: ignore[attr-defined]
         return transport
@@ -693,6 +756,12 @@ def _client_context(ssl: bool | _ssl.SSLContext, server_hostname: str | None) ->
     return ctx
 
 
+# write() after write_eof() on a socket transport: asyncio's selector loop's message, or
+# its proactor's on Windows.
+_WRITE_AFTER_EOF = ("write_eof() already called" if sys.platform == "win32"
+                    else "Cannot call write() after write_eof()")
+
+
 class _GoTransport(transports._FlowControlMixin):
     # A _FlowControlMixin, with its _protocol_paused and limits (_high_water, _low_water),
     # as asyncio's own transports are: loop.sendfile's fallback (BaseEventLoop's
@@ -700,6 +769,13 @@ class _GoTransport(transports._FlowControlMixin):
     _start_tls_compatible = True  # loop.start_tls wraps it in asyncio's SSLProtocol
     # loop.sendfile: GoEventLoop._sendfile_native, falling back to asyncio's own.
     _sendfile_compatible = constants._SendfileMode.TRY_NATIVE
+    _raise_after_eof = True  # a socket's; a pipe's write_eof closes it (_pipe_transport)
+    # The default high-water mark of the write buffer, in KiB: asyncio's for a socket.
+    _write_high_kb = 64
+
+    if TYPE_CHECKING:  # _FlowControlMixin's, which typeshed leaves out
+        def _maybe_pause_protocol(self) -> None: ...
+        def _maybe_resume_protocol(self) -> None: ...
 
     def __init__(self, loop: GoEventLoop, conn: int, protocol: Any,
                  server: _GoServer | None = None, extra: dict[str, Any] | None = None,
@@ -714,9 +790,11 @@ class _GoTransport(transports._FlowControlMixin):
         self._protocol_paused = False
         self._reading = True
         self._buffered = 0
-        self._high_water, self._low_water = 64 * 1024, 16 * 1024
+        self._high_water, self._low_water = sslproto.add_flowcontrol_defaults(
+            None, None, self._write_high_kb)
         self._sendfile_active = False  # loop.sendfile's native send: write() raises
-        self._sendfile_fut: asyncio.Future[Any] | None = None  # Go's send, until it ends
+        self._eof_written = False  # write_eof: write() raises, as on asyncio's transports
+        self._sendfile_fut: asyncio.Future[Any] | None = None  # a TLS copy, until it ends
         self._token = loop._token(self._on_event)
         # A BufferedProtocol gets zero-copy reads: Go reads straight into the buffer that
         # get_buffer returns (read_into). The mode is fixed here; set_protocol to the other
@@ -837,6 +915,8 @@ class _GoTransport(transports._FlowControlMixin):
                 self._server._detach(self)
 
     def write(self, data: bytes | bytearray | memoryview) -> None:
+        if self._eof_written:
+            raise RuntimeError(_WRITE_AFTER_EOF)
         if self._sendfile_active:
             raise RuntimeError("unable to write; sendfile is in progress")
         if self._closing or self._lost or not data:
@@ -855,6 +935,7 @@ class _GoTransport(transports._FlowControlMixin):
     def write_eof(self) -> None:
         if self._closing or self._lost:
             return
+        self._eof_written = self._raise_after_eof
         _goaio.write_eof(self._conn)
 
     def get_write_buffer_size(self) -> int:
@@ -864,9 +945,17 @@ class _GoTransport(transports._FlowControlMixin):
         return (self._low_water, self._high_water)
 
     def set_write_buffer_limits(self, high: int | None = None, low: int | None = None) -> None:
-        self._high_water = 64 * 1024 if high is None else high
-        self._low_water = self._high_water // 4 if low is None else low
+        # As asyncio's: the defaults (_FlowControlMixin's for a socket, an SSL
+        # transport's for TLS), ValueError unless high >= low >= 0, and pause_writing at
+        # once if the buffer is above the new high-water mark (and, as an SSL transport
+        # does it, resume_writing at once if it is at or below the new low-water mark).
+        self._high_water, self._low_water = sslproto.add_flowcontrol_defaults(
+            high, low, self._write_high_kb)
         _goaio.set_low_water(self._conn, self._token, self._low_water)
+        self._limits_changed()
+
+    def _limits_changed(self) -> None:
+        self._maybe_pause_protocol()
 
     def is_reading(self) -> bool:
         return self._reading
@@ -1001,6 +1090,17 @@ class _GoTLSTransport(_GoTransport):
     # loop.sendfile: asyncio's fallback (the file read in the executor and written), as
     # on asyncio's SSL transports; fallback=False raises RuntimeError.
     _sendfile_compatible = constants._SendfileMode.FALLBACK
+    _write_high_kb = constants.FLOW_CONTROL_HIGH_WATER_SSL_WRITE  # an SSL transport's
+
+    def _limits_changed(self) -> None:
+        # SSLProtocol._control_app_writing's thresholds: at or above high, at or below low.
+        size = self.get_write_buffer_size()
+        if size >= self._high_water and not self._protocol_paused:
+            self._protocol_paused = True
+            self._protocol.pause_writing()
+        elif size <= self._low_water and self._protocol_paused:
+            self._protocol_paused = False
+            self._protocol.resume_writing()
 
     def __init__(self, loop: GoEventLoop, conn: int, protocol: Any, sslcontext: _ssl.SSLContext,
                  server_side: bool, server_hostname: str | None,
@@ -1042,6 +1142,35 @@ class _GoWritePipeTransport(_GoTransport):
                 self.close()
             return
         super()._on_event(kind, a, b)
+
+
+def _sendfile_done(file: Any, fileno: int, offset: int, size: int, sent: int,
+                   err: tuple[int, str] | None) -> int:
+    """The end of GoEventLoop._sendfile_native as the platform's stock loop ends it."""
+    if sys.platform == "win32":
+        # The proactor (_sock_sendfile_native): the position where the bytes sent end, or
+        # the start after a failure; the failure is raised as it is.
+        start = min(offset, size)
+        if err is not None:
+            file.seek(start)
+            raise _error(*err)
+        file.seek(start + sent)
+        return sent
+    # The unix selector loop (_sock_sendfile_native_impl): the descriptor's position (not
+    # the file object's) where the bytes sent end; a failure before any byte is
+    # SendfileNotAvailableError (the fallback's, unless fallback=False), ENOTCONN after
+    # some is ConnectionError.
+    os.lseek(fileno, offset + sent, os.SEEK_SET)
+    if err is None:
+        return sent
+    if not sent:
+        raise exceptions.SendfileNotAvailableError("os.sendfile call failed")
+    exc = _error(*err)
+    if err[0] == errno.ENOTCONN:
+        new_exc = ConnectionError("socket is not connected", errno.ENOTCONN)
+        new_exc.__cause__ = exc
+        raise new_exc
+    raise exc
 
 
 class _StreamSocket:

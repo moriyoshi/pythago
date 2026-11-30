@@ -790,25 +790,93 @@ async def sendfile_steps(name, path, f):
         await until(lambda: client.data == before + how.encode())
         assert tr.is_reading() and tr.get_protocol() is client, (name, how, "restored")
 
-    if not WIN:
-        # A cancelled send (waiting: the peer reads nothing) ends, and the connection
-        # goes on: what was sent is the file's from the offset, and what is written next
-        # follows it.
+    # A cancelled send (waiting: the peer reads nothing) ends, and the connection goes
+    # on: what was sent is the file's from the offset, and what is written next follows
+    # it. The file's position after it is the platform's stock loop's (outcomes): on Unix
+    # where it was (os.sendfile reads at offsets of its own), on Windows the offset (the
+    # proactor seeks there, and back there once TransmitFile ends), and asyncio's fallback
+    # leaves it where the blocks it wrote end. Wine 11.21 crashes in select() there
+    # (STATUS_DATATYPE_MISALIGNMENT) for the selector loops, whose send is asyncio's
+    # fallback on Windows: they skip it on Wine, and go on on a connection of their own.
+    wine_selector = WINE and isinstance(loop, asyncio.SelectorEventLoop)
+    if wine_selector:
+        outcome = ["skipped"]
+    else:
         peer.tr.pause_reading()
-        task = asyncio.ensure_future(loop.sendfile(tr, f, 0))
+        f.seek(5)
+        task = asyncio.ensure_future(loop.sendfile(tr, f, 3))
         await asyncio.sleep(0.2)
         assert not task.done(), name
         task.cancel()
         await raises(asyncio.CancelledError, task)
+        outcome = [f.tell() if native else f.tell() > 3]
+    if wine_selector or tr.is_closing():
+        # asyncio's proactor: cancelling TransmitFile aborts the connection
+        # (ConnectionAbortedError, ERROR_CONNECTION_ABORTED). GoEventLoop's goes on there
+        # too, as on Unix. The rest on a connection of its own.
+        assert wine_selector or WIN and not isinstance(loop, (asyncio.SelectorEventLoop, goaio.GoEventLoop)), name
+        server.close()
+        server, tr, client, peer = await connect(loop)
+        tr.write_eof()
+    else:
         assert tr.is_reading(), name
         tr.write(b"after")
-        tr.write_eof()
         peer.tr.resume_reading()
+        tr.write_eof()
         await asyncio.wait_for(peer.eof, 30)
         got = bytes(peer.data)
         assert got.endswith(b"after"), (name, got[-20:])
         part = got[:-5]
-        assert 0 < len(part) < len(BIG) and part == BIG[:len(part)], (name, len(part))
+        assert 0 < len(part) < len(BIG) - 3 and same(part, BIG[3:3 + len(part)], not native), (name, len(part))
+    try:
+        tr.write(b"x")
+    except RuntimeError as e:
+        outcome.append(str(e))  # the platform's message, as on asyncio's transports
+    # A send after write_eof fails before any byte is sent: on Unix as the unix loop's
+    # os.sendfile fails (EPIPE), SendfileNotAvailableError, which falls back unless
+    # fallback=False, and asyncio's fallback then fails to write; on Windows as the
+    # proactor's TransmitFile fails, the error as it is. Which OSError differs there:
+    # the proactor's TransmitFile fails with ERROR_BAD_COMMAND (PermissionError), while
+    # Go's net package, when TransmitFile fails before any byte, sends instead, and that
+    # fails as a send after shutdown does (WSAESHUTDOWN, BrokenPipeError).
+    def kind(e):
+        if WIN and native and isinstance(e, OSError):
+            return "OSError"
+        return type(e).__name__, getattr(e, "errno", None)
+    for fallback in (False, True):
+        f.seek(5)
+        try:
+            await loop.sendfile(tr, f, 11, 1000, fallback=fallback)
+        except Exception as e:
+            outcome.append((fallback, kind(e), f.tell()))
+        else:
+            raise AssertionError((name, "sent after write_eof"))
+    tr.close()
+    server.close()
+    # Right after write_eof too, behind data the peer does not read yet: the end of
+    # stream goes first (asyncio's shuts down once the buffer is empty, which sendfile
+    # waits for), and the file never reaches the peer. Not behind data for the selector
+    # loops on Wine (see the flow control). A file object of its own: on Unix the failure
+    # moves the descriptor's position under f's read buffer (os.lseek, as the unix loop
+    # does), which a later f.seek into that buffer would not see.
+    server, tr, client, peer = await connect(loop)
+    ahead = b"" if WINE and isinstance(loop, asyncio.SelectorEventLoop) else BIG
+    peer.tr.pause_reading()
+    tr.write(ahead)
+    tr.write_eof()
+    with open(path, "rb") as g:
+        task = asyncio.ensure_future(loop.sendfile(tr, g, 0, 1000, fallback=False))
+        await asyncio.sleep(0.1)
+        peer.tr.resume_reading()
+        try:
+            await asyncio.wait_for(task, 30)
+        except Exception as e:
+            outcome.append(kind(e))
+        else:
+            raise AssertionError((name, "sent after write_eof"))
+    await asyncio.wait_for(peer.eof, 30)
+    assert peer.data == ahead, (name, len(peer.data))
+    outcomes.setdefault("native" if native else "fallback", {})[name] = outcome
     tr.close()
     await raises(RuntimeError, loop.sendfile(tr, f), "closing")
     server.close()
@@ -827,9 +895,38 @@ async def sendfile_steps(name, path, f):
     server, tr, client, peer = await connect(loop, tls=True)
     if name == "GoEventLoop":
         assert type(tr).__name__ == "_GoTLSTransport", type(tr)
+    # GoEventLoop's fallback copies in Go: asyncio's reads each block in the executor.
+    reads = []
+    run_in_executor = loop.run_in_executor
+    loop.run_in_executor = lambda *a: reads.append(a) or run_in_executor(*a)
     assert await loop.sendfile(tr, f, 100, 300000) == 300000 and f.tell() == 300100, name
+    del loop.run_in_executor
+    assert bool(reads) == (name != "GoEventLoop"), (name, len(reads))
     assert await peer.take(300000) == BIG[100:300100], name
     await raises(RuntimeError, loop.sendfile(tr, f, fallback=False), "fallback is disabled")
+    # A peer that does not read: the fallback waits; a cancel ends it at once, with the
+    # file's position where the blocks it counted end (asyncio's counts one once its
+    # drain is done; the one it was draining still goes, uncounted), and what is written
+    # next follows what went.
+    # Not the selector loops on Wine (see the cancel above).
+    if not wine_selector:
+        peer.tr.pause_reading()
+        task = asyncio.ensure_future(loop.sendfile(tr, f, 100, len(BIG)))
+        await asyncio.sleep(0.2)
+        assert not task.done(), name
+        task.cancel()
+        await raises(asyncio.CancelledError, task)
+        pos = f.tell()
+        assert 100 < pos < 100 + len(BIG), (name, pos)
+        assert tr.is_reading() and not tr.is_closing(), name
+        tr.write(b"after")
+        peer.tr.resume_reading()
+        tr.close()
+        await asyncio.wait_for(peer.eof, 30)
+        got = bytes(peer.data)
+        assert got.endswith(b"after"), (name, got[-20:])
+        part = got[:-5]
+        assert pos - 100 <= len(part) < len(BIG) - 100 and part == BIG[100:100 + len(part)], (name, pos, len(part))
     tr.close()
     server.close()
 
@@ -839,6 +936,7 @@ with tempfile.TemporaryDirectory() as d:
         out.write(BIG)
     loops = {"asyncio.SelectorEventLoop": asyncio.SelectorEventLoop,
              "asyncio.EventLoop": asyncio.EventLoop, **LOOPS}
+    outcomes = {}  # what may differ between platforms, by loop: the same for every loop
     for name, factory in loops.items():
         loop = factory()
         errors = []  # an exception in a callback: asyncio only logs it
@@ -851,6 +949,53 @@ with tempfile.TemporaryDirectory() as d:
         finally:
             loop.close()
         assert not errors, (name, errors)
+    for group in outcomes.values():  # each with a stock loop
+        assert len(set(map(repr, group.values()))) == 1, group
+    print("sendfile outcomes:", outcomes)
+`)
+}
+
+// TestWriteBufferLimits: a transport's write-buffer limits are asyncio's on every loop,
+// for TCP and for TLS (an SSL transport's defaults): the defaults, what one limit given
+// makes of the other, and ValueError unless high >= low >= 0.
+func TestWriteBufferLimits(t *testing.T) {
+	pki := testPKI(t, t.TempDir())
+	run(t, fmt.Sprintf("PKI = %s\n", pyDict(pki))+`
+import ssl
+
+async def limits(tls):
+    loop = asyncio.get_running_loop()
+    sctx = cctx = None
+    if tls:
+        sctx = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
+        sctx.load_cert_chain(PKI["server"], PKI["server_key"])
+        cctx = ssl.create_default_context(cafile=PKI["ca"])
+    server = await loop.create_server(asyncio.Protocol, "127.0.0.1", 0, ssl=sctx)
+    tr, _ = await loop.create_connection(asyncio.Protocol, "127.0.0.1",
+                                         server.sockets[0].getsockname()[1], ssl=cctx,
+                                         server_hostname="localhost" if tls else None)
+    got = [tr.get_write_buffer_limits()]
+    for kw in ({"low": 100}, {"high": 100}, {"high": 1000, "low": 10}, {"high": 0}, {},
+               {"high": 1, "low": 2}, {"low": -1}, {"high": -1}, {"high": 5, "low": -1}):
+        try:
+            tr.set_write_buffer_limits(**kw)
+        except ValueError as e:
+            got.append(str(e))
+        else:
+            got.append(tr.get_write_buffer_limits())
+    tr.close()
+    server.close()
+    return got
+
+results = {}
+for name, factory in {"asyncio.SelectorEventLoop": asyncio.SelectorEventLoop,
+                      "asyncio.EventLoop": asyncio.EventLoop, **LOOPS}.items():
+    for tls in (False, True):
+        results[(name, tls)] = asyncio.run(asyncio.wait_for(limits(tls), 30), loop_factory=factory)
+for (name, tls), got in results.items():
+    assert got == results[("asyncio.SelectorEventLoop", tls)], (name, tls, got, results[("asyncio.SelectorEventLoop", tls)])
+assert results[("asyncio.SelectorEventLoop", False)][0] == (16384, 65536), results
+assert "must be >= 0" in results[("asyncio.SelectorEventLoop", True)][-1], results
 `)
 }
 

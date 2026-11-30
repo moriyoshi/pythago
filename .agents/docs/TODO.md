@@ -223,6 +223,16 @@ Open items, moved from the "Open items" section of `JOURNAL.md` on 2026-11-17. R
   closes the socket with closesocket. `TestConnCloseForgetsSocket`. Switching the copies
   to `WSADuplicateSocket` was tried first and changed nothing (7 vs 8 failures in 400).
   The second source was Go's own `syscall.LoadConnectEx` (item above).
+- [x] **`uv` was missing on the Linux host (2026-11-30):** the user reinstalled it with mise
+  (uv 0.13.10). mise's tools are not on a non-interactive shell's PATH: prepend
+  `$(dirname "$(mise which uv)")` before `ci/typecheck.sh`. It passes on the round 14 tree.
+- [ ] **darwin/amd64 has no host (2026-11-30):** the Intel Mac died (disk failure, user).
+  `ci/darwin.sh gil|ft` without arguments still tries both architectures: run it with
+  `arm64` until there is a replacement. darwin glue objects (amd64 included) are built and
+  checked on the arm64 Mac, unaffected. darwin/amd64 tests now rely on the GitHub Actions
+  `macos-26-intel` job, unverified until a push (see "darwin in GitHub Actions"). User
+  decisions: a replacement host, or dropping amd64 from `ci/darwin.sh`'s default (and its
+  host-name defaults, which the no-host-names rule wants gone anyway).
 - [ ] **Native Windows tier, follow-ups (2026-11-29):** `ci/windows.sh gil|ft` runs the
   windows/amd64 tests on a Windows host over ssh (`PYTHAGO_WINDOWS_AMD64_HOST`), with
   `ci/windows-run.ps1 -Fusion`. User decision: whether the GitHub Actions `windows` jobs
@@ -535,11 +545,29 @@ Added by good-sleep on 2026-11-17 (journal Work summary, 2026-11-14 to 11-17):
   `TestIOProxy//proxy?via=streams/post-1MiB`). `TestTransportSendfile`,
   `TestReadsWhilePaused` (stock selector and EventLoop against both Go loops; seven
   controls, `.agents-workspace/tmp/r13a/`).
-  - [ ] Left: after a cancel the file position is offset+sent (as the proactor; the stock
-    Unix loop leaves it); a send error with nothing sent raises the OSError, not
-    `SendfileNotAvailableError`; Go-side sendfile for Go TLS transports (now the
-    fallback); `set_write_buffer_limits` lacks stock's ValueError check; cancel untested
-    on Windows.
+  - [x] Leftovers done 2026-11-30 (round 14), matching each platform's stock loop (stock's
+    sendfile code is the same in 3.13 and 3.14): a cancel leaves the position (Unix: Go
+    calls sendfile(2) at explicit offsets through the RawConn) or sets the proactor's
+    (Windows); an OSError before the first byte is `SendfileNotAvailableError` on Unix
+    (ENOTCONN after bytes `ConnectionError`) and raised as is on Windows; the S_ISREG
+    pre-check is gone (sendfile(2) refuses non-regular files, as stock); a file queued
+    after `write_eof()` goes after the end of stream, and `write()` after it raises the
+    platform's message; Go TLS transports stay FALLBACK but copy in Go (2098 against
+    435 MB/s, 256 MiB, median of 6), cancelling between 256 KiB blocks;
+    `set_write_buffer_limits` is stock's (`add_flowcontrol_defaults`; TLS 512 KiB);
+    cancel tested natively on Windows. `TestWriteBufferLimits`; controls in
+    `.agents-workspace/tmp/r14a/control.sh`.
+  - [ ] Not copied from stock, by design: cancelling the proactor's TransmitFile aborts the
+    connection (ConnectionAbortedError, winerror 1236); GoEventLoop's stays usable. After
+    shutdown the proactor's TransmitFile fails with winerror 22 (PermissionError), Go's
+    falls back to a send and gives WSAESHUTDOWN (BrokenPipeError): matching it would need
+    TransmitFile outside the netpoller. Unix stock's `os.lseek` behind a BufferedReader
+    leaves stale read buffer (GoEventLoop shares it).
+  - [ ] Under Wine 11.21: `select()` in the stock selector loop crashes with
+    `Windows fatal exception: code 0x80000002` (STATUS_DATATYPE_MISALIGNMENT) in the
+    Windows cancel step, so the selector loops skip it and the TLS cancel step under Wine.
+    One `TestTransportSendfile` hang in the first iteration of a ft count=10 run did not
+    recur in 40 runs; watch it.
 - [ ] **CPython: asyncio's sendfile fallback sends the wrong bytes on selector transports
   under backpressure (found 2026-11-30, round 13) — already reported, python/cpython#160321**
   (open since 2026-10-22; it names "the `loop.sendfile()` fallback reuses one bytearray for
