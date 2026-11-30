@@ -43,7 +43,9 @@ go mod download
 # directly (baoAddresses), which vet's unsafeptr rule flags; py's own go through cptr.
 vet=$({ go vet "${pkgs[@]}"; [ ${#baovet[@]} -eq 0 ] || go vet -unsafeptr=false "${baovet[@]}"; } 2>&1 | grep -v "^#\|^go: downloading" || true)
 [ -z "$vet" ] || { echo "$vet"; exit 1; }
-fmt=$(gofmt -l py aio asgi wsgi workers internal/httpfield internal/h2raw internal/testwatch internal/arena internal/lease internal/fusion internal/testwheels internal/consoletest env cmd internal/pbs internal/ghrelease internal/tools glue examples)
+# The pinned toolchain's gofmt, not whichever is first on PATH: gofmt's alignment rules
+# change between Go releases.
+fmt=$("$(go env GOROOT)/bin/gofmt" -l py aio asgi wsgi workers internal/httpfield internal/h2raw internal/testwatch internal/arena internal/lease internal/fusion internal/testwheels internal/consoletest env cmd internal/pbs internal/ghrelease internal/tools glue examples)
 [ -z "$fmt" ] || { echo "gofmt: $fmt"; exit 1; }
 
 log "testwatch, arena, fusion, testwheels and fetchwheels tests"

@@ -917,7 +917,11 @@ async def sendfile_steps(name, path, f):
         task.cancel()
         await raises(asyncio.CancelledError, task)
         pos = f.tell()
-        assert 100 < pos < 100 + len(BIG), (name, pos)
+        # asyncio's fallback counts a block once its drain is done, while the transport
+        # may still hold it; GoEventLoop's Go copy only once the socket took all of it,
+        # so with the peer paused and a small send buffer (GitHub's windows/arm64 runner)
+        # it may count none. Counting more than went is what the end checks.
+        assert (100 <= pos if name == "GoEventLoop" else 100 < pos) and pos < 100 + len(BIG), (name, pos)
         assert tr.is_reading() and not tr.is_closing(), name
         tr.write(b"after")
         peer.tr.resume_reading()

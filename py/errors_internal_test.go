@@ -167,8 +167,8 @@ func TestFetchErrorTypes(t *testing.T) {
 			t.Fatal(err)
 		}
 		for src, want := range map[string]string{
-			"int('x')":                      "ValueError",
-			"__import__('json').loads('{')": "json.decoder.JSONDecodeError",
+			"int('x')":                                   "ValueError",
+			"__import__('json').loads('{')":              "json.decoder.JSONDecodeError",
 			"(_ for _ in ()).throw(_TbOuter.Inner('m'))": "__main__._TbOuter.Inner",
 		} {
 			_, err := Eval(src)

@@ -233,6 +233,27 @@ Open items, moved from the "Open items" section of `JOURNAL.md` on 2026-11-17. R
   `macos-26-intel` job, unverified until a push (see "darwin in GitHub Actions"). User
   decisions: a replacement host, or dropping amd64 from `ci/darwin.sh`'s default (and its
   host-name defaults, which the no-host-names rule wants gone anyway).
+- [ ] **GitHub Actions failures (2026-12-01, runs 46391375862 for b07bee7 and 46433112781
+  for 8e548fc; the last green run was 2026-11-21, and the commits in between were never
+  run):**
+  - every `unit` job: `gofmt: py/errors_internal_test.go`, since round 12. Local checks used
+    mise's Go 1.27.4 gofmt from PATH, which aligns that map literal differently. Fixed:
+    the file is reformatted with go1.26.11's gofmt, and `ci/unit.sh` now calls
+    `$(go env GOROOT)/bin/gofmt`.
+  - `windows (amd64 Server Core, gil)`: Docker is not running on the runner ("failed to
+    connect to the docker API at npipe:////./pipe/docker_engine"); a workflow problem.
+  - windows amd64 (gil, ft), since b07bee7 or earlier: `TestCloseFullSendBufferTLS` ("the
+    writer closed without waiting to send close_notify: close is not graceful") and
+    `TestSendWaitingForDrainRaises` ("raised ClientDisconnected at 7; want at 6"). Neither
+    reproduces on the native Windows 11 host or under Wine.
+  - `TestTransportSendfile` (new in round 14): on windows amd64, after a cancel
+    GoEventLoop's connection is closing (`aio_test.go` step "cancelling TransmitFile
+    aborts the connection"), likely Go's TransmitFile on Server editions aborting as the
+    proactor's does (unverified); on windows/arm64 the TLS cancel step counted no block
+    (`('GoEventLoop', 100)`), which is correct for GoEventLoop's Go copy with a small send
+    buffer: the assertion now allows it.
+  - `TestPyreqwestLoops/pythago` on windows/arm64 ft: a connect error, once.
+  Being investigated on a debug branch (user's go-ahead).
 - [ ] **Native Windows tier, follow-ups (2026-11-29):** `ci/windows.sh gil|ft` runs the
   windows/amd64 tests on a Windows host over ssh (`PYTHAGO_WINDOWS_AMD64_HOST`), with
   `ci/windows-run.ps1 -Fusion`. User decision: whether the GitHub Actions `windows` jobs
