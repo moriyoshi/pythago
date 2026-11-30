@@ -13,3 +13,7 @@ with a dot). To run one, copy this directory back to `internal/spike`.
 Generated output is not kept. `s1/pyembed` is the bao image that s1, s23, s4, s5, saio,
 salloc, smn, statrepro, sthreads and svt import. It is `s1/build.sh`'s `<out-pkg-dir>`, so
 run that script into `s1/pyembed` first.
+
+`sinline -cres` (`sinline/cres_spike.go`, `-tags pythago_spike`) needs `py.SpikeCombiner`
+(`py/spike_combiner.go`) and the glue's `pythago_comb_*` functions. Both were removed on
+2026-11-30; to run it, take them from git history before that date.

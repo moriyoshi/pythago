@@ -31,6 +31,7 @@ EV_FILLED: Final = 8
 EV_GO: Final = 9
 EV_EXITED: Final = 10
 EV_READY: Final = 11
+EV_SENT: Final = 12
 
 class ChannelClosed(Exception):
     """A receive on a closed and drained Go channel."""

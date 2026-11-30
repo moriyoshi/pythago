@@ -609,6 +609,318 @@ for name, factory in loops.items():
 `)
 }
 
+// TestTransportSendfile: loop.sendfile on a transport does on GoEventLoop what it does on
+// asyncio's own loops, and the same assertions run on them all: the count sent, offset
+// and count, the file's position after, writes before and after the file in order, a
+// count past the end; fallback=False (natively everywhere but asyncio's selector loop on
+// Windows, which raises SendfileNotAvailableError); asyncio's fallback for a file without
+// a descriptor, and SendfileNotAvailableError for it with fallback=False; ValueError and
+// TypeError for a text file and bad parameters; flow control, natively and in the
+// fallback (the send waits for a peer that does not read; a write during a native send
+// raises; data from the peer during the send reaches the protocol after it, not the
+// fallback's protocol); a cancel (Unix) that leaves the connection usable; RuntimeError
+// for a closing transport and for pipes; over TLS, the fallback, and RuntimeError with
+// fallback=False.
+func TestTransportSendfile(t *testing.T) {
+	pki := testPKI(t, t.TempDir())
+	run(t, fmt.Sprintf("PKI = %s\n", pyDict(pki))+`
+import io, ssl, tempfile
+
+BIG = os.urandom(32 << 20)  # many times what the socket buffers hold
+WIN = sys.platform == "win32"
+# Wine (its ntdll exports wine_get_version), as in TestSockMethods: see the flow control.
+WINE = WIN and hasattr(__import__("ctypes").WinDLL("ntdll"), "wine_get_version")
+
+class Peer(asyncio.Protocol):
+    """The receiving end: what arrives, and a wait for an amount of it."""
+    def __init__(self, peers):
+        self.peers, self.data, self.want = peers, bytearray(), None
+    def connection_made(self, tr):
+        self.tr, self.eof = tr, asyncio.get_running_loop().create_future()
+        self.peers.put_nowait(self)
+    def data_received(self, data):
+        self.data += data
+        if self.want is not None and len(self.data) >= self.want[0] and not self.want[1].done():
+            self.want[1].set_result(None)
+    def eof_received(self):
+        self.eof.set_result(None)
+    async def take(self, n):
+        if len(self.data) < n:
+            self.want = (n, asyncio.get_running_loop().create_future())
+            await asyncio.wait_for(self.want[1], 30)
+            self.want = None
+        got = bytes(self.data[:n])
+        del self.data[:n]
+        return got
+
+class Client(asyncio.Protocol):
+    def __init__(self):
+        self.data = bytearray()
+    def connection_made(self, tr):
+        self.tr = tr
+    def data_received(self, data):
+        self.data += data
+
+async def until(pred):
+    for _ in range(1000):
+        if pred():
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError("timed out")
+
+async def connect(loop, tls=False):
+    sctx = cctx = None
+    if tls:
+        sctx = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
+        sctx.load_cert_chain(PKI["server"], PKI["server_key"])
+        cctx = ssl.create_default_context(cafile=PKI["ca"])
+    peers = asyncio.Queue()
+    server = await loop.create_server(lambda: Peer(peers), "127.0.0.1", 0, ssl=sctx)
+    port = server.sockets[0].getsockname()[1]
+    tr, client = await loop.create_connection(Client, "127.0.0.1", port, ssl=cctx,
+                                              server_hostname="localhost" if tls else None)
+    return server, tr, client, await asyncio.wait_for(peers.get(), 10)
+
+async def raises(exc, coro, text=""):
+    try:
+        await coro
+    except exc as e:
+        assert text in str(e), (exc, text, e)
+    else:
+        raise AssertionError(("no", exc, text))
+
+async def transport_sendfile(name, path):
+    # Closed however the steps end: Windows removes no open file (TemporaryDirectory).
+    with open(path, "rb") as f:
+        await sendfile_steps(name, path, f)
+
+async def sendfile_steps(name, path, f):
+    loop = asyncio.get_running_loop()
+    # sendfile(2) or TransmitFile: everywhere but asyncio's selector loop on Windows
+    # (GoSelectorEventLoop's too), whose fallback=False raises SendfileNotAvailableError.
+    native = not (WIN and isinstance(loop, asyncio.SelectorEventLoop))
+    # asyncio's fallback (BaseEventLoop._sendfile_fallback) writes a memoryview of the
+    # one buffer it reads every chunk into, and the selector loop's transport keeps
+    # what it cannot send at once as that memoryview, not a copy (3.13, 3.14): under
+    # backpressure the bytes it sends later are a later chunk's. There only the count of
+    # what a fallback sent is compared. GoEventLoop's transports copy, as the proactor's.
+    aliased = isinstance(loop, asyncio.SelectorEventLoop)
+    def same(got, want, fallback):
+        if fallback and aliased:
+            return len(got) == len(want)
+        return got == want
+    server, tr, client, peer = await connect(loop)
+    # From an offset, then a count from another, between writes, then a count past the
+    # end: the file's position after each is where the bytes sent end.
+    tr.write(b"head")
+    assert await loop.sendfile(tr, f, 100) == len(BIG) - 100, name
+    assert f.tell() == len(BIG), (name, f.tell())
+    assert await loop.sendfile(tr, f, 10, 1000) == 1000, name
+    assert f.tell() == 1010, (name, f.tell())
+    assert await loop.sendfile(tr, f, len(BIG) - 10, 1000) == 10, name
+    assert f.tell() == len(BIG), (name, f.tell())
+    tr.write(b"tail")
+    want = b"head" + BIG[100:] + BIG[10:1010] + BIG[-10:] + b"tail"
+    assert same(await peer.take(len(want)), want, not native), name
+    assert tr.is_reading() and tr.get_protocol() is client, name
+
+    try:
+        n = await loop.sendfile(tr, f, 3, 5000, fallback=False)
+    except asyncio.SendfileNotAvailableError:
+        assert not native, name
+    else:
+        assert native and n == 5000 and f.tell() == 5003, (name, n, f.tell())
+        assert await peer.take(5000) == BIG[3:5003], name
+
+    # A file without a descriptor: asyncio's fallback, and no native send.
+    mem = io.BytesIO(BIG[:300000])
+    assert await loop.sendfile(tr, mem, 7) == 300000 - 7 and mem.tell() == 300000, name
+    assert same(await peer.take(300000 - 7), BIG[7:300000], True), name
+    await raises(asyncio.SendfileNotAvailableError, loop.sendfile(tr, mem, fallback=False))
+
+    # A text file and bad parameters, with or without the fallback.
+    with open(path, "r") as text:
+        for fallback in (True, False):
+            await raises(ValueError, loop.sendfile(tr, text, fallback=fallback), "binary mode")
+            await raises(ValueError, loop.sendfile(tr, f, 0, 0, fallback=fallback), "count")
+            await raises(ValueError, loop.sendfile(tr, f, -1, fallback=fallback), "offset")
+            await raises(TypeError, loop.sendfile(tr, f, "1", fallback=fallback), "offset")
+    assert tr.is_reading(), name
+
+    # Empty: nothing sent.
+    with tempfile.TemporaryFile() as empty:
+        assert await loop.sendfile(tr, empty) == 0, name
+
+    # Flow control: the send waits for a peer that does not read. Reading is paused on
+    # this end meanwhile, so what the peer sends arrives after the send ends; a write
+    # during a native send raises. Wine 11.21: asyncio's selector transports (the stock
+    # selector loop's and GoSelectorEventLoop's, Python's sockets) stall for good once a
+    # peer that does not read has a few MB in flight (TestSockMethods' echo), and a paused
+    # peer takes more than 4 MiB at once there. So on Wine the selector loops send 1 MiB
+    # over a connection whose buffers are bounded to 64 KiB, which it still is many
+    # times; the other loops (GoEventLoop, the proactor) send BIG. The second send there
+    # (the BytesIO, after the peer resumed and paused again) stalls even so, the loop
+    # waiting in select() past its timeout: on Wine the selector loops skip it.
+    flow, hows = BIG, ("file", "fallback")
+    if WINE and isinstance(loop, asyncio.SelectorEventLoop):
+        flow, hows = BIG[:1 << 20], ("file",)
+        tr.get_extra_info("socket").setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 65536)
+        peer.tr.get_extra_info("socket").setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 65536)
+    for how in hows:
+        src = f if how == "file" else io.BytesIO(flow)
+        peer.tr.pause_reading()
+        task = asyncio.ensure_future(loop.sendfile(tr, src, 0, len(flow)))
+        await asyncio.sleep(0.2)
+        assert not task.done(), (name, how, "done while the peer reads nothing")
+        if how == "file" and native:
+            try:
+                tr.write(b"x")
+            except RuntimeError as e:
+                assert "sendfile is in progress" in str(e), (name, e)
+            else:
+                raise AssertionError((name, "a write during sendfile"))
+        before = bytes(client.data)
+        peer.tr.write(how.encode())
+        await asyncio.sleep(0.1)
+        assert client.data == before, (name, how, client.data)
+        peer.tr.resume_reading()
+        assert await asyncio.wait_for(task, 30) == len(flow), (name, how, "count")
+        assert src.tell() == len(flow), (name, how, "position", src.tell())
+        assert same(await peer.take(len(flow)), flow, how == "fallback" or not native), (name, how, "data")
+        await until(lambda: client.data == before + how.encode())
+        assert tr.is_reading() and tr.get_protocol() is client, (name, how, "restored")
+
+    if not WIN:
+        # A cancelled send (waiting: the peer reads nothing) ends, and the connection
+        # goes on: what was sent is the file's from the offset, and what is written next
+        # follows it.
+        peer.tr.pause_reading()
+        task = asyncio.ensure_future(loop.sendfile(tr, f, 0))
+        await asyncio.sleep(0.2)
+        assert not task.done(), name
+        task.cancel()
+        await raises(asyncio.CancelledError, task)
+        assert tr.is_reading(), name
+        tr.write(b"after")
+        tr.write_eof()
+        peer.tr.resume_reading()
+        await asyncio.wait_for(peer.eof, 30)
+        got = bytes(peer.data)
+        assert got.endswith(b"after"), (name, got[-20:])
+        part = got[:-5]
+        assert 0 < len(part) < len(BIG) and part == BIG[:len(part)], (name, len(part))
+    tr.close()
+    await raises(RuntimeError, loop.sendfile(tr, f), "closing")
+    server.close()
+
+    if not WIN:  # pipes: no sendfile
+        r, w = os.pipe()
+        wtr, _ = await loop.connect_write_pipe(asyncio.Protocol, os.fdopen(w, "wb"))
+        rtr, _ = await loop.connect_read_pipe(asyncio.Protocol, os.fdopen(r, "rb"))
+        for ptr in (wtr, rtr):
+            await raises(RuntimeError, loop.sendfile(ptr, f), "not supported")
+        wtr.close()
+        rtr.close()
+
+    # TLS: asyncio's fallback (crypto/tls's transport on GoEventLoop), and RuntimeError
+    # with fallback=False.
+    server, tr, client, peer = await connect(loop, tls=True)
+    if name == "GoEventLoop":
+        assert type(tr).__name__ == "_GoTLSTransport", type(tr)
+    assert await loop.sendfile(tr, f, 100, 300000) == 300000 and f.tell() == 300100, name
+    assert await peer.take(300000) == BIG[100:300100], name
+    await raises(RuntimeError, loop.sendfile(tr, f, fallback=False), "fallback is disabled")
+    tr.close()
+    server.close()
+
+with tempfile.TemporaryDirectory() as d:
+    path = os.path.join(d, "big")
+    with open(path, "wb") as out:
+        out.write(BIG)
+    loops = {"asyncio.SelectorEventLoop": asyncio.SelectorEventLoop,
+             "asyncio.EventLoop": asyncio.EventLoop, **LOOPS}
+    for name, factory in loops.items():
+        loop = factory()
+        errors = []  # an exception in a callback: asyncio only logs it
+        loop.set_exception_handler(lambda loop, ctx: errors.append(ctx))
+        try:
+            loop.run_until_complete(asyncio.wait_for(transport_sendfile(name, path), 120))
+        except Exception as e:
+            import traceback
+            raise AssertionError("%s: %r\n%s" % (name, e, traceback.format_exc())) from e
+        finally:
+            loop.close()
+        assert not errors, (name, errors)
+`)
+}
+
+// TestReadsWhilePaused: what a transport reads while reading is paused reaches the
+// protocol only once it resumes, from the loop and not from inside resume_reading, on
+// every loop. GoEventLoop holds what its reader had in flight when pause_reading came;
+// StreamReader._wait_for_data resumes reading before it sets the waiter that
+// data_received wakes, so a delivery from inside resume_reading paused the transport
+// again with nobody to wake, and readexactly past the buffer limit waited for good.
+func TestReadsWhilePaused(t *testing.T) {
+	run(t, `
+DATA = os.urandom(4 << 20)
+
+async def paused_reads(name):
+    loop = asyncio.get_running_loop()
+    async def serve(reader, writer):
+        writer.write(DATA)
+        await writer.drain()
+        writer.close()
+    server = await asyncio.start_server(serve, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    reader, writer = await asyncio.open_connection("127.0.0.1", port)
+    await asyncio.sleep(0.2)  # the StreamReader fills past its limit and pauses reading
+    got = await asyncio.wait_for(reader.readexactly(len(DATA)), 20)
+    assert got == DATA, (name, len(got))
+    assert await reader.read() == b"", name
+    writer.close()
+    server.close()
+
+    # A plain protocol: nothing between pause_reading and resume_reading, then all of it
+    # in order, once the loop runs.
+    class Pausing(asyncio.Protocol):
+        def __init__(self):
+            self.data, self.paused, self.eof = bytearray(), False, loop.create_future()
+        def connection_made(self, tr):
+            self.tr = tr
+        def data_received(self, data):
+            assert not self.paused, (name, "data while paused")
+            self.data += data
+            if len(self.data) >= 1 << 20 and not hasattr(self, "resumed"):
+                self.paused = True
+                self.tr.pause_reading()
+                def resume():
+                    self.paused, self.resumed = False, len(self.data)
+                    self.tr.resume_reading()
+                    assert len(self.data) == self.resumed, (name, "data inside resume_reading")
+                loop.call_later(0.2, resume)
+        def eof_received(self):
+            self.eof.set_result(bytes(self.data))
+    server = await asyncio.start_server(serve, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    tr, proto = await loop.create_connection(Pausing, "127.0.0.1", port)
+    assert await asyncio.wait_for(proto.eof, 20) == DATA, name
+    tr.close()
+    server.close()
+
+loops = {"asyncio.SelectorEventLoop": asyncio.SelectorEventLoop,
+         "asyncio.EventLoop": asyncio.EventLoop, **LOOPS}
+for name, factory in loops.items():
+    loop = factory()
+    errors = []
+    loop.set_exception_handler(lambda loop, ctx: errors.append(ctx))
+    try:
+        loop.run_until_complete(paused_reads(name))
+    finally:
+        loop.close()
+    assert not errors, (name, errors)
+`)
+}
+
 // A loop waiting for Go has released its thread state: other goroutines enter Python.
 func TestLoopReleasesThreadState(t *testing.T) {
 	started := make(chan struct{})

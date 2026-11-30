@@ -346,8 +346,15 @@ ASGI apps, whose workers run `GoEventLoop`. `GoEventLoop`'s `sock_*` methods are
 asyncio's selector loop's, on those readers and writers. On Linux and macOS
 `sock_sendfile` is the Unix selector loop's native one (`os.sendfile` when the socket is
 writable; `fallback=False` works); on Windows it uses asyncio's fallback (the file read in
-the executor, sent with `sock_sendall`). `loop.sendfile()` on a `GoEventLoop` transport is
-not supported (`RuntimeError`): Go owns those sockets.
+the executor, sent with `sock_sendall`). `loop.sendfile()` on a `GoEventLoop` TCP
+transport is sent by the connection's Go writer with Go's `sendfile(2)` (TransmitFile on
+Windows), `fallback=False` included; a file without a descriptor, and TLS, take asyncio's
+fallback, as on asyncio's own loops. Known CPython issue: on `GoSelectorEventLoop`, which
+uses asyncio's selector transports, and on asyncio's own selector loops, that fallback can
+send the wrong bytes when the peer reads slowly, because asyncio reuses its read buffer
+while the transport still holds a view of it
+([gh-160321](https://github.com/python/cpython/issues/160321), open). `GoEventLoop`'s
+transports copy what they are given and are not affected.
 
 
 Go channels passed through `py.From`, function results, or `Config.Modules` become

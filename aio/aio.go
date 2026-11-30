@@ -16,7 +16,8 @@
 //     (zmq.asyncio, for one) watch the fd as GoSelectorEventLoop does, and the readiness
 //     comes back in the loop's completion queue; the sock_* methods are asyncio's
 //     selector loop's, on those readers and writers (sock_sendfile: the unix selector
-//     loop's native os.sendfile on Unix, asyncio's fallback on Windows).
+//     loop's native os.sendfile on Unix, asyncio's fallback on Windows). loop.sendfile
+//     on a TCP transport is the connection's writer goroutine's (sendfile.go).
 //   - goaio.GoSelectorEventLoop: asyncio.SelectorEventLoop over a selector whose
 //     registrations are goroutines parked on Go's netpoller. Python makes its own socket
 //     calls, so TLS, UDP, pipes and the sock_* APIs work unchanged.
@@ -408,6 +409,7 @@ const (
 	evGo     // a Go value for a callback, from Loop.Post
 	evExited // a child process exited: n is its exit code
 	evReady  // an fd watched for a reader or writer (add_reader) is ready: val is its selEvent
+	evSent   // a file was sent (sendfile): n bytes, and val the failure's errno (msg) or nil
 )
 
 type completion struct {
@@ -637,6 +639,11 @@ func (l *aioLoop) poll(timeout time.Duration) *py.Object {
 			}
 		case evResolved:
 			x = c.addrs
+		case evSent:
+			x = c.n
+			if c.msg != "" {
+				y = py.Tuple{c.val, c.msg}
+			}
 		default:
 			x = c.n
 		}
@@ -728,6 +735,7 @@ type aioConn struct {
 	reads      chan readReq    // BufferedProtocol reads, one at a time
 	credits    chan struct{}   // EV_DATA events posted and not yet polled (dataInFlight)
 	rbuf       py.Buffer       // reused by every read_into: one read is in flight at a time
+	file       *sendFile       // a file to send after the queue (goaio sendfile; under mu)
 	rc         syscall.RawConn // the descriptor's, set by newConn (nil for TLS)
 	nb         *nbConn         // under a TLS connection, set by newConn
 }
@@ -748,7 +756,7 @@ func (ac *aioConn) writer() {
 	eofDone := false
 	for {
 		ac.mu.Lock()
-		for len(ac.queue) == 0 && !ac.closing && !(ac.eofWanted && !eofDone) && !ac.aborted.Load() {
+		for len(ac.queue) == 0 && ac.file == nil && !ac.closing && !(ac.eofWanted && !eofDone) && !ac.aborted.Load() {
 			ac.mu.Unlock()
 			<-ac.wake
 			ac.mu.Lock()
@@ -784,6 +792,18 @@ func (ac *aioConn) writer() {
 			}
 			continue
 		}
+		if sf := ac.file; sf != nil { // after what Python wrote before it, which went above
+			sf.started = true
+			ac.mu.Unlock()
+			if err := ac.sendFile(sf); err != nil {
+				if !ac.aborted.Load() {
+					errno, msg := errnoOf(err)
+					ac.loop.post(completion{token: ac.token.Load(), kind: evError, n: errno, msg: msg})
+				}
+				break
+			}
+			continue
+		}
 		if ac.eofWanted && !eofDone {
 			ac.mu.Unlock()
 			eofDone = true
@@ -806,14 +826,17 @@ func (ac *aioConn) writer() {
 	// queues nothing once the writer is done.
 	ac.mu.Lock()
 	ac.finished = true
-	objs, t := ac.objs, ac.flushTimer
-	ac.queue, ac.objs = nil, nil
+	objs, t, sf := ac.objs, ac.flushTimer, ac.file
+	ac.queue, ac.objs, ac.file = nil, nil, nil
 	ac.mu.Unlock()
 	if t != nil {
 		t.Stop()
 	}
 	if len(objs) > 0 {
 		releaseObjects(ac.loop, objs)
+	}
+	if sf != nil { // never started: the connection failed or was aborted first
+		sf.done(ac.loop, 0, net.ErrClosed)
 	}
 	ac.loop.untrack(ac.h)
 	close(ac.stop) // a paused reader, or one waiting for a buffer or a credit, stops too
@@ -1034,6 +1057,7 @@ func module() map[string]any {
 		return nil
 	})
 	tlsModule(def, loopOf, connOf)
+	sendfileModule(def, connOf)
 	// pipe(loop, fd) -> conn: fd (a duplicate, which Go now owns) as a connection.
 	def("pipe", func(a []*py.Object) any {
 		h, err := newPipe(loopOf(a[0]), int(intArg(a, 1)))

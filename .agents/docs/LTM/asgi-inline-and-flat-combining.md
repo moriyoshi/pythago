@@ -189,15 +189,16 @@ Combining plateaus at about 167k, about 6 µs of serialized time per request aga
   lock held 65%. Host load average was 5-7 from other projects.
 
 ### Rejected: a C-resident combiner
-Experimental code: glue `pythago_comb_*`, `py/spike_combiner.go` (`-tags pythago_spike`),
-`sinline -cres`. Request goroutines pushed jobs (tagged-value arguments; with a NULL arena,
-str and bytes payloads are addresses of Go memory) onto a lock-free stack with one Go→C
-call, waking the combiner by futex only if asleep. One Python thread ran
+Experimental code, removed on 2026-11-30 before a release (it is in git history): glue
+`pythago_comb_*`, `py/spike_combiner.go` (`-tags pythago_spike`), `sinline -cres`. Request
+goroutines pushed jobs (tagged-value arguments; with a NULL arena, str and bytes payloads
+are addresses of Go memory) onto a lock-free stack with one Go→C call, waking the combiner by futex only if asleep. One Python thread ran
 `pythago_comb_run` and never returned to Go: it built all arguments in C, called
 `run_batch(*args)` once and pushed the result. Completer goroutines waited in C
 (`pythago_comb_take`) holding neither GIL nor P, then woke the requests; consumed results
 went back to the combiner, which released them under the GIL. `value_new` gained the NULL-arena path
-(instead of undefined `NULL + offset`), and `PYTHAGO_PY_ABI`/`glueABI` went to 3.
+(instead of undefined `NULL + offset`), and `PYTHAGO_PY_ABI`/`glueABI` went to 3. The removal
+took that path out again; an empty payload still never reads the arena.
 
 - Combiner counters (4 cores, 512 connections, about 153k req/s): `run_batch` 1.75 µs,
   argument building in C 0.14 µs, handing off 0.37 µs per request. Asleep 78% of the

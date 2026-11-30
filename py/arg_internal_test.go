@@ -6,6 +6,7 @@ import (
 	"math"
 	"strings"
 	"testing"
+	"unsafe"
 )
 
 // argCase is a Go value and the Arg for it, which convert the same way.
@@ -428,5 +429,40 @@ func benchServe(b *testing.B, call func(f, app, base *Object, h int64, packed []
 		return nil
 	}); err != nil {
 		b.Fatal(err)
+	}
+}
+
+// TestBuildNilArena: Go passes C a NULL arena when it copied no payload (a new call
+// scope's byte lane has no memory yet), so pythago_py_build and pythago_py_call build
+// empty str and bytes payloads without reading the arena.
+func TestBuildNilArena(t *testing.T) {
+	if sc := callScopes.New().(*callScope); unsafe.SliceData(sc.bytes.Rest()) != nil {
+		t.Fatal("a new call scope's arena is not nil: this test no longer covers what callers pass")
+	}
+	if err := Do(func() error {
+		items := []pyValue{{tag: pvStr}, {tag: pvBytes}, {tag: pvInt, a: 7}}
+		check := func(what string, p uintptr) {
+			o, err := result(p)
+			if err != nil {
+				t.Errorf("%s with a NULL arena: %v", what, err)
+				return
+			}
+			defer o.Close()
+			if r, err := o.Repr(); err != nil || r != "('', b'', 7)" {
+				t.Errorf("%s with a NULL arena = %s (%v), want ('', b'', 7)", what, r, err)
+			}
+		}
+		check("pythago_py_build", call4(cPyBuild, buildTuple, uintptr(len(items)),
+			uintptr(unsafe.Pointer(unsafe.SliceData(items))), 0))
+		f, err := Eval("lambda *a: a")
+		if err != nil {
+			return err
+		}
+		defer f.Close()
+		check("pythago_py_call", call5(cPyCall, f.p, uintptr(len(items)),
+			uintptr(unsafe.Pointer(unsafe.SliceData(items))), 0, 0))
+		return nil
+	}); err != nil {
+		t.Fatal(err)
 	}
 }

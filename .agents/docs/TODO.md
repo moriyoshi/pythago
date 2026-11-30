@@ -241,7 +241,15 @@ Open items, moved from the "Open items" section of `JOURNAL.md` on 2026-11-17. R
     callbacks, use ≥ 64 KiB stack guards.
   - Socket edge cases: sticky O_NONBLOCK, MSG_WAITALL, short sends, one dup per wait.
   - amd64 context switch, darwin validation.
-- [ ] **Remove the experimental combiner before a release:** the glue's `pythago_comb_*` functions and `value_new`'s NULL-arena path that only they use (and `py/spike_combiner.go`), unless the combiner design is revived. *source: JOURNAL "A C-resident combiner is slower than combining from Go"*
+- [x] **Remove the experimental combiner before a release:** done 2026-11-30 (round 13, user
+  approval): the glue's `pythago_comb_*` section (214 lines) and `py/spike_combiner.go` are
+  gone; glue/prebuilt rebuilt and reproduced (`ci/glue.sh`, `ci/darwin.sh glue`), ABI
+  unchanged (6: no shared structure changed). Correction to this item's premise: a NULL
+  arena is not combiner-only (Go passes one whenever no payload is non-empty, a call
+  scope's lane starting without memory); what only the combiner used was reading a
+  payload as an address. `value_new` now reads `""` for an empty payload and an arena
+  offset otherwise. `TestBuildNilArena` (control: a glue raising on a NULL arena fails it,
+  and no other py test). The attic's `sinline -cres` needs the code from git history.
 - [ ] **Finalize hang after asgi tests on darwin/amd64 3.14t (seen once, old binary):**
   not reproduced in 890 runs of the current tree (2026-11-18). `internal/testwatch` now
   fails a hung Init or Finalize after a bound with native threads and goroutines, so a
@@ -514,12 +522,42 @@ Added by good-sleep on 2026-11-17 (journal Work summary, 2026-11-14 to 11-17):
   every loop and in ASGI apps. The `sock_*` methods are asyncio's selector loop's since
   2026-11-29 (round 11, `TestSockMethods`, against stock loops). `sock_sendfile` is native
   (`os.sendfile`) on Unix since round 12.
-- [ ] **`loop.sendfile()` on a `GoEventLoop` transport raises `RuntimeError` (2026-11-29,
-  round 12):** `_GoTransport` has no `_sendfile_compatible`, so the mode is UNSUPPORTED,
-  even with `fallback=True` (asyncio's fallback protocol needs a `_FlowControlMixin`
-  transport and `_protocol_paused`). aiohttp's `FileResponse` calls `loop.sendfile` and
-  catches only `NotImplementedError`, so it fails on GoEventLoop. Options: a fallback-
-  compatible transport, or a Go-side sendfile on the connection.
+- [x] **`loop.sendfile()` on a `GoEventLoop` transport raises `RuntimeError` (2026-11-29,
+  round 12):** done 2026-11-30 (round 13). Native: `_GoTransport` is `TRY_NATIVE` and
+  `GoEventLoop._sendfile_native` hands the connection's Go writer a duplicate of the
+  file's descriptor (a handle on Windows), sent after what is queued through `io.Copy` →
+  `TCPConn.ReadFrom` (sendfile(2) on Linux, TransmitFile on Windows); reading pauses and
+  `write()` raises during it, as stock. Fallback: `_GoTransport` is a
+  `transports._FlowControlMixin`, so asyncio's `_SendfileFallbackProtocol` takes it; Go
+  TLS transports are FALLBACK and pipes UNSUPPORTED, as stock. Behaviour change: data and
+  EOF arriving while reading is paused are held and delivered with `call_soon` on resume,
+  as the proactor does (delivering them inside `resume_reading` hung
+  `TestIOProxy//proxy?via=streams/post-1MiB`). `TestTransportSendfile`,
+  `TestReadsWhilePaused` (stock selector and EventLoop against both Go loops; seven
+  controls, `.agents-workspace/tmp/r13a/`).
+  - [ ] Left: after a cancel the file position is offset+sent (as the proactor; the stock
+    Unix loop leaves it); a send error with nothing sent raises the OSError, not
+    `SendfileNotAvailableError`; Go-side sendfile for Go TLS transports (now the
+    fallback); `set_write_buffer_limits` lacks stock's ValueError check; cancel untested
+    on Windows.
+- [ ] **CPython: asyncio's sendfile fallback sends the wrong bytes on selector transports
+  under backpressure (found 2026-11-30, round 13) — already reported, python/cpython#160321**
+  (open since 2026-10-22; it names "the `loop.sendfile()` fallback reuses one bytearray for
+  every block, with only `drain()` in between"). Cause: the zero-copy writes of GH-91166
+  (3.12) queue a bytearray's view, not a copy; `_sendfile_fallback` (main c52b7a85d4f5,
+  `Lib/asyncio/base_events.py` L1307-1333) `readinto`s the same buffer after `drain()`,
+  which waits only while writing is paused (above high water). Core developers favour
+  documenting over copying; PR 159504 (gh-159503) documented "data must not be mutated
+  while being sent", which the fallback itself still violates; no PR fixes the fallback
+  (the only one touching it, gh-152097, enlarged its buffer to 256 KiB).
+  `TestTransportSendfile` compares only lengths for fallback sends on stock selector loops.
+  **Not ours to fix (user, 2026-11-30): wait for upstream.** Commented there 2026-11-30 at
+  the user's request (issuecomment-7274035860): still failing on main 21f63a889466, and a
+  zero-copy fix (reuse a buffer once `get_write_buffer_size()` shows its block sent), in
+  prose without code; local evidence in `.agents-workspace/tmp/r13cp/`. Documented in README.md (it
+  affects `GoSelectorEventLoop` and asyncio's selector loops; `GoEventLoop` copies). When
+  CPython fixes it, compare the fallback's bytes on the stock selector loops again in
+  `TestTransportSendfile`, and drop the README note for the fixed versions.
 - [x] **asgi: a send after the request was over could livelock the worker (2026-11-29,
   round 12, found by the Wine ft tier, about 1 in 60 runs):** fixed. `body`, `respond`
   and `ws_send` return None once the request is over, and `_Request.send` (and the

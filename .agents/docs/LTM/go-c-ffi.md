@@ -173,9 +173,12 @@ Files: `glue/pythago_py.c` (`pythago_py_build`, `value_new`, `values_release`),
 - **Pooled scratch:** `buildPool` (`sync.Pool`) of item and arena buffers, capped at
   `maxPooledItems = 4096` and `maxPooledArena = 64 << 10` so one huge container does not
   pin memory. Unpooled, arena growth cost about 4.5 allocations per build.
-- `value_new` treats a NULL arena as "the payload is an address" (used by callers that
-  pass Go memory directly) instead of computing `NULL + offset`, which is undefined
-  behaviour in C. That layout change took the ABI to 3.
+- A str or bytes payload is always an offset into the arena. Go passes a NULL arena when
+  it copied no payload (a new call scope's byte lane has no memory yet), so `value_new`
+  never reads the arena for an empty payload instead of computing `NULL + offset`, which
+  is undefined behaviour in C (`TestBuildNilArena`). ABI 3 had also let a NULL arena mean
+  "the payload is an address", for the experimental C-resident combiner only; that path
+  went with the combiner on 2026-11-30, without an ABI change (no shared layout changed).
 
 ### `Object.Call` in one C call: `pythago_py_call`
 - `CallKw` used to convert each argument with `From` (a C call and a GC cleanup each)
