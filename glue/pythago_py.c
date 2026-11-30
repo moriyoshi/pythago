@@ -122,6 +122,12 @@ void pythago_py_stopping(void)
 
 int pythago_py_depth(void) { return depth; }
 
+/* Whether the thread state attached on this OS thread is the one Do created for it
+ * (owned): the thread runs Python for Go, as a program's own threads do under CPython.
+ * Not a Python thread's own (pythago_py_thread_main), nor one that a C thread made with
+ * PyGILState_Ensure. py makes such a thread's threading identity non-daemon. */
+int pythago_py_do_thread(void) { return owned != NULL && PyThreadState_GetUnchecked() == owned; }
+
 /* pythago_py_enter attaches this OS thread's thread state, creating one if it has none.
  * slot says whether the caller (an outer py.Do) holds an admission slot. It returns 1
  * when it attached (pythago_py_leave(1, slot) detaches again), 0 when a thread state was
@@ -529,8 +535,9 @@ enum {
  * pythago_value, and the fusion's struct pythago_fusion_config and pythago_fusion_cell).
  * py/capi.go checks it at Init, so a stale native image fails clearly instead of
  * misreading memory; change both together. 4: every argument and keyword name is
- * decoded, into memory passed by pointer. 5: the fusion (Go-owned bytes). */
-#define PYTHAGO_PY_ABI 5
+ * decoded, into memory passed by pointer. 5: the fusion (Go-owned bytes). 6:
+ * pythago_py_do_thread, which py binds after checking this. */
+#define PYTHAGO_PY_ABI 6
 
 int pythago_py_abi(void)
 {

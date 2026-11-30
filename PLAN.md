@@ -219,6 +219,11 @@ its index digest. That is how the amd64 build on arm64 works
   attaches that thread's cached thread state, which a pthread-key destructor frees when the
   thread exits.
   - It nests: inside `Do`, inside Go functions called from Python, and inside `Release`.
+  - A Do thread's `threading` identity (a `_DummyThread`) is non-daemon, like a stock
+    main thread's (2026-11-30, `pythago_py_do_thread`): threads started inside `Do`
+    default to non-daemon, and `Finalize` joins them. Other dummies stay daemon, as in
+    stock. On 3.14t a daemon thread still running at `Finalize` can deadlock it, so
+    programs stop and join their daemon threads first.
 - **`py.Release(fn)`** detaches the thread state and gives back the admission slot around
   blocking Go code.
 - **The thread cap** (`Config.MaxThreads`, `SetThreadLimit`) raises "can't start new

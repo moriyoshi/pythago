@@ -52,6 +52,7 @@ var (
 	cPyInstallModule, cConfigSetSignals, cPyFsInstall              uintptr
 	cPySetSpawn, cPySetLimit                                       uintptr
 	cPyStarted, cPyStopping, cPyDepth, cPyEnter, cPyLeave          uintptr
+	cPyDoThread                                                    uintptr
 	cPyRelease, cPyReacquire, cPyThreadMain, cPySetCallback        uintptr
 	cPyFastcall, cPyKind, cPyGILDisabled, cPyStats                 uintptr
 	cGILStateGetThisThreadState                                    uintptr
@@ -65,8 +66,8 @@ var (
 // glueABI is the glue's PYTHAGO_PY_ABI this package is written for: the layout of
 // callFrame and pyValue, and of the fusion's structures (internal/fusion's cell and
 // cConfig). 4: every argument and keyword name is decoded, into memory C passes by
-// pointer. 5: the fusion (Config.FusedBytes).
-const glueABI = 5
+// pointer. 5: the fusion (Config.FusedBytes). 6: pythago_py_do_thread.
+const glueABI = 6
 
 // symbols maps every pythago_symtab name to its address; the extension shim exports the
 // C API (^_?Py) part of it.
@@ -157,6 +158,12 @@ func resolve(base uintptr) error {
 	}
 	if v := int32(call0(cPyABI)); v != glueABI {
 		return fmt.Errorf("py: the native image's glue has ABI %d, but this package needs %d: regenerate the image with the matching pythago-dist", v, glueABI)
+	}
+	// After the ABI check, so that an older image fails it rather than this lookup.
+	if a, ok := lookupSymbol(syms, "pythago_py_do_thread"); ok {
+		cPyDoThread = a
+	} else {
+		return fmt.Errorf("py: pythago_py_do_thread is missing from pythago_symtab")
 	}
 	cExcRuntimeError = *(*uintptr)(cptr(cExcRuntimeError)) // a PyObject* cell
 	cExcSystemExit = *(*uintptr)(cptr(cExcSystemExit))

@@ -295,13 +295,35 @@ func TestLoopCloseAbortsOpen(t *testing.T) {
 	flushing, fh := connPair(t, ln, l)
 	defer flushing.Close()
 	fc := lookup[*aioConn](fh)
+	// More than the socket takes: Windows's loopback can buffer 16 MiB and more for a peer
+	// that never reads, so add 16 MiB at a time until the writer is stuck (its queue
+	// stays non-empty), which it then stays.
 	payload := make([]byte, 16<<20)
 	for i := range payload {
 		payload[i] = byte(i)
 	}
+	stuck := func() bool {
+		fc.mu.Lock()
+		defer fc.mu.Unlock()
+		return fc.queued > 0
+	}
+	sent := 0 // queued in all
+	for {
+		if sent >= 512<<20 {
+			t.Fatalf("the writer took %d MiB from a peer that does not read without blocking", sent>>20)
+		}
+		fc.mu.Lock()
+		fc.queue = append(fc.queue, payload)
+		fc.queued += int64(len(payload))
+		fc.mu.Unlock()
+		sent += len(payload)
+		kick(fc.wake)
+		time.Sleep(100 * time.Millisecond)
+		if stuck() {
+			break
+		}
+	}
 	fc.mu.Lock()
-	fc.queue = append(fc.queue, payload)
-	fc.queued += int64(len(payload))
 	fc.closing = true // goaio close
 	fc.mu.Unlock()
 	kick(fc.wake)
@@ -360,9 +382,9 @@ func TestLoopCloseAbortsOpen(t *testing.T) {
 	// The closed connection's writer flushes all that was written, then closes.
 	flushing.SetReadDeadline(time.Now().Add(20 * time.Second))
 	got, err := io.ReadAll(flushing)
-	if err != nil || len(got) != len(payload) {
+	if err != nil || len(got) != sent {
 		t.Errorf("the peer of the connection closed before the loop read %d of %d bytes (%v): close_loop cut its flush",
-			len(got), len(payload), err)
+			len(got), sent, err)
 	}
 	if !exited(fc.stop) {
 		t.Error("the closed connection's writer did not exit after its flush")

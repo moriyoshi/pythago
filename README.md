@@ -105,6 +105,14 @@ blocking Go work. The runtime keeps at most one Python thread state per OS threa
 threads, and `Config.SpareThreads` controls the pool of threads ready for new Python
 threads. `py.Do` can be nested, including from Go callbacks invoked by Python.
 
+A `threading.Thread` started inside `py.Do` is non-daemon unless it is started with
+`daemon=True`, as one started from a stock program's main thread is. `py.Finalize`
+joins non-daemon threads, so it waits for such a thread to end, and parks daemon
+threads still running wherever they are. On free-threaded CPython (3.14t), a daemon
+thread parked while it holds a lock that finalization needs makes `py.Finalize` hang.
+Before calling `py.Finalize`, stop and join daemon threads, for example by setting a
+`threading.Event` they watch and joining them inside `py.Do`.
+
 ### Imports and native extensions
 
 Pythago installs an import finder that serves the embedded standard library and

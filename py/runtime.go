@@ -325,7 +325,7 @@ func mainThread(cfg Config, spares int, argv []string, errc chan<- error, rcc ch
 		return
 	}
 	initializeNativeUnicode()
-	if err := setup(cfg); err != nil {
+	if err := setup(cfg, argv == nil); err != nil {
 		errc <- err
 		return
 	}
@@ -385,9 +385,10 @@ del _install
 
 // setup marks child processes started from sys.executable (through os.environ, so both
 // Python's view and the C environment change), installs the signal shim, activates the
-// environment, creates Config.Modules, sets the multiprocessing start method, and runs
-// Config.Setup.
-func setup(cfg Config) error {
+// environment, creates Config.Modules, sets the multiprocessing start method, makes Do
+// threads non-daemon (embedded: not when the process runs a Python command line), and
+// runs Config.Setup.
+func setup(cfg Config, embedded bool) error {
 	if int32(call0(cPyInstallModule)) != 0 {
 		return fetchError()
 	}
@@ -441,6 +442,11 @@ func setup(cfg Config) error {
 	}
 	if err := setStartMethod(cfg.MultiprocessingStart); err != nil {
 		return err
+	}
+	if embedded {
+		if err := installDoThreads(); err != nil {
+			return err
+		}
 	}
 	if cfg.Setup != nil {
 		return cfg.Setup()
@@ -571,9 +577,59 @@ _fix()
 del _fix
 `
 
+// doThreadsSrc makes the threading identity of a Do thread (a _DummyThread, as for any
+// thread that threading did not start) non-daemon, as the main thread's is: a thread
+// started inside Do then defaults to non-daemon, as one started from a stock program's
+// own code does, and Finalize joins it. Dummies of other threads (a C extension's own
+// threads) stay daemon, as in stock CPython.
+const doThreadsSrc = `
+def _fix():
+    import threading
+    from _pythago_thread import do_thread
+    init = threading._DummyThread.__init__
+    def __init__(self, *args, **kwargs):
+        init(self, *args, **kwargs)
+        if do_thread():
+            self._daemonic = False
+    __init__.__qualname__ = init.__qualname__
+    __init__.__doc__ = init.__doc__
+    threading._DummyThread.__init__ = __init__
+_fix()
+del _fix
+`
+
+// installDoThreads adds _pythago_thread (do_thread: whether the calling OS thread is a Do
+// thread, pythago_py_do_thread) and runs doThreadsSrc.
+func installDoThreads() error {
+	m, err := NewModule("_pythago_thread", map[string]any{
+		"do_thread": Func(func([]*Object, Kwargs) (any, error) {
+			return int32(call0(cPyDoThread)) != 0, nil
+		}),
+	})
+	if err != nil {
+		return err
+	}
+	m.Close()
+	return Exec(doThreadsSrc)
+}
+
 // Finalize waits for goroutines inside Do to leave, then finalizes the interpreter:
-// Python joins its non-daemon threads and runs atexit handlers. Daemon threads still
-// running are parked forever.
+// Python joins its non-daemon threads and runs atexit handlers. A thread started inside
+// Do is non-daemon unless started with daemon=True, as one started from a stock
+// program's main thread is, so Finalize waits for it to end.
+//
+// Daemon threads still running are parked forever, wherever they are. On free-threaded
+// CPython (3.14t), one parked while it holds a lock that finalization then needs makes
+// Finalize wait forever: a daemon thread whose function had just returned, parked in
+// threading's own bookkeeping, did so, and a lock of the application's that an object's
+// __del__ takes can too. So before Finalize, stop and join your daemon threads: have
+// each watch a threading.Event, set it, and join the thread, in a Do:
+//
+//	py.Do(func() error { return py.Exec("stop.set()\nworker.join()") })
+//	py.Finalize()
+//
+// Or start the thread non-daemon (the default inside Do) and have it end on the same
+// signal; a non-daemon thread that never ends makes Finalize wait for it instead.
 func Finalize() error {
 	if !state.CompareAndSwap(stateRunning, stateFinalizing) {
 		return ErrNotRunning

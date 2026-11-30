@@ -38,18 +38,18 @@ func threadWaitMain() int {
 		return 1
 	}
 	// The thread sleeps first (releasing the GIL), so that Do has returned and the main
-	// goroutine waits before the thread calls Go. daemon=False, which Py_FinalizeEx joins:
-	// a thread started in Do is a daemon by default (it takes the daemon flag of the Do
-	// thread's _DummyThread), and one still ending when Finalize stops the world is parked
-	// for good, maybe holding threading's _active_limbo_lock in Thread._delete. Clearing
-	// the Do thread's state then runs _DeleteDummyThreadOnDel.__del__, which waits for that
-	// lock forever (3.14t, about 1 run in 160).
+	// goroutine waits before the thread calls Go. Started inside Do, it is non-daemon
+	// (doThreadsSrc), so Finalize joins it. As a daemon it could still be ending when
+	// Finalize stopped the world, parked holding threading's _active_limbo_lock in
+	// Thread._delete; clearing the Do thread's state then ran
+	// _DeleteDummyThreadOnDel.__del__, which waited for that lock forever (3.14t, about 1
+	// run in 160).
 	err := py.Do(func() error {
 		return py.Exec("import threading, time, _threadwait\n" +
 			"def _run():\n" +
 			"    time.sleep(0.5)\n" +
 			"    _threadwait.done('called')\n" +
-			"threading.Thread(target=_run, daemon=False).start()\n")
+			"threading.Thread(target=_run).start()\n")
 	})
 	if err != nil {
 		fmt.Println("Do:", err)

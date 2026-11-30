@@ -148,33 +148,73 @@ Open items, moved from the "Open items" section of `JOURNAL.md` on 2026-11-17. R
   3.14t), could see the first without the second. /drain sets `_since` first and the
   check reads it with `.get`. Control: a 50 ms sleep between the two assignments fails
   the old test 5 of 5 in both modes, and the fixed one passes 5 of 5.
-- [ ] **py: a daemon thread still ending at `Finalize` can deadlock it on 3.14t, and threads
-  started in `Do` are daemons by default (2026-11-29, round 12 gate):** found by
+- [x] **py: a daemon thread still ending at `Finalize` can deadlock it on 3.14t, and threads
+  started in `Do` were daemons by default (2026-11-29, round 12 gate):** found by
   `TestOnlyPythonThreadsLeft` hanging in `Py_FinalizeEx` (10 of 1,600 child runs, ft
-  only). A `threading.Thread` started inside `Do` takes the daemon flag of the Do thread's
-  `_DummyThread`, which is True, where stock code on the main thread starts non-daemon
-  threads. Finalize's stop-the-world parked the thread (`PyThread_hang_thread` from
-  `_PyThreadState_Attach`) in its exit, holding `_active_limbo_lock` in `Thread._delete`;
-  `_PyThreadState_DeleteList` then cleared the Do thread's state, whose
-  `_DeleteDummyThreadOnDel.__del__` waits for that lock (gdb, 10 of 10 hangs alike;
-  `.agents-workspace/tmp/r12-dup/tw/`). The test now starts its thread with
-  `daemon=False` (0 of 1,600). Open: whether a stock C-thread program does the same,
-  whether Do threads should not make daemon threads by default (user decision), and
-  documenting it for `Finalize`. Related: the "cleared twice" item above.
+  only; gdb: the thread parked holding `_active_limbo_lock` in `Thread._delete`, the main
+  thread in `_DeleteDummyThreadOnDel.__del__` waiting for it). Done 2026-11-30 (user
+  decisions): a Do thread's `_DummyThread` is non-daemon (`pythago_py_do_thread`, glue
+  ABI 6; `doThreadsSrc`), so a thread started inside Do defaults to non-daemon as one
+  from a stock main thread does, and Finalize joins it; other dummies (a C extension's
+  threads, raw `_thread` threads) stay daemon. `TestDoThreadsAreNotDaemon`. `Finalize`'s
+  doc and README say to stop and join daemon threads before Finalize. Costs about
+  0.65 ms of Init on 3.14t (the `threading` import; 3.13 on Linux and macOS imports it
+  already, for the start method). Not checked: whether a stock C-thread program
+  deadlocks the same way.
+- [ ] **asgi `TestWheelsUnderLoad` SIGSEGV once (2026-11-30, `ci/unit.sh ft`, amd64 under
+  qemu, loop thread):** during the test's first `import pyreqwest.client, zmq` in `Do`
+  (`wheels_test.go:160`), at an address in an extension library. Not reproduced: 0 of 40
+  runs of the test and 0 of 8 package runs with the Do-thread daemon change, 0 of 40 and
+  0 of 8 without it, interleaved. Log: `.agents-workspace/tmp/gate-r13-unit-ft.log`.
+  Watch for a repeat; the 2026-11-21 pyreqwest SIGSEGV (mimalloc's main heap) was a
+  different mechanism.
 - [ ] **py `TestPythonThreadsAvoidDoThreads` timed out once (2026-11-29, round 12 gate,
   gil, native linux/arm64, host load around 38 on 20 cores):** "timed out waiting for the
   Python threads to finish", after its 5 s wait for `ReadStats().Threads` to return to
   the start. It normally takes 0.2-0.3 s (20 of 20 on ft, 10 of 10 on one core); no py
   code changed since the previous gate, whose gil tier passed. Watch for a repeat.
-- [ ] **workers on native Windows, `TestSpawn` flake (2026-11-29, round 12 gate):** about
-  1 run in 75, predating rounds 11-12. After the victim is killed and gone, a request's
-  connect fails with WSAETIMEDOUT ("the connected party did not properly respond") while
-  the replacement starts. The "worker 0 exited (exit status 1)" line before it is the
-  victim (`Process.Kill` is `TerminateProcess(h, 1)`), not a worker failing. Not yet known
-  whether it is the dead worker's AcceptEx teardown; a diagnosis needs the failing
-  request's time against the kill. Loops of the whole package exhaust the client ports
-  (14,000 sockets in TIME_WAIT, "Only one usage of each socket address"): pause between
-  runs.
+- [x] **workers on native Windows, `TestSpawn` flake (2026-11-29, round 12 gate):** fixed in
+  the test 2026-11-30; Windows TCP, not workers. (1) WSAETIMEDOUT after about 1 s: the
+  test's ~1,000 orderly-closed connections leave the worker's ends in TIME_WAIT, and
+  Windows can give a new connect a client port whose old pair with the listener is still
+  in TIME_WAIT, then not answer its SYN (netstat: `SYN_SENT` beside `TIME_WAIT` for the
+  same pair, 3 of 3 failures; a plain `net.Listen` listener does it too, 40 of 40 after a
+  10 MB request). The client now resets each connection (`SO_LINGER 0`): 0 of 870 runs,
+  against 4 of 485. (2) `alive()` read the exit code, which `TerminateProcess` sets before
+  the process's handles close, so a victim's pending AcceptEx could still take and reset
+  a connection ("wsarecv: An existing connection was forcibly closed", the 2026-11-21
+  windows/arm64 failure); it now waits on the process object: 0 of 300 resets, against 2
+  of 300. TestSpawn 200 of 200 natively. Evidence: `.agents-workspace/tmp/r13s/`.
+- [x] **workers on native Windows: the listener tests' getsockname flake, second source
+  (reopened and fixed 2026-11-30):** Go's `syscall.LoadConnectEx` (Go 1.26.11 to 1.27.4)
+  opens an IPv4 socket to look up ConnectEx, calls `WSAIoctl` on it, and closes it with
+  `CloseHandle`, leaving Winsock's record (IPv4, stream, unbound) at that handle value;
+  a DuplicateHandle or WSADuplicateSocket copy that later lands there inherits it. Found
+  with cdb on the host (`ws2_32!DSOCKET::AssociateSocketHandle`, `closesocket`,
+  `CloseHandle` breakpoints): the failing value's only socket close was
+  `syscall.LoadConnectEx.func1`'s CloseHandle. The workers tests now run
+  `ClearConnectExRecord` before any test dials (LoadConnectEx, then 16 sockets opened and
+  closed, which take the freed values and replace the record; fixed upstream in
+  `00be0f2640a1`, not yet released).
+  `TestConnectExRecordCleared`
+  (fresh processes): right after LoadConnectEx the first copy fails, after the clear none
+  does; control (no sockets after LoadConnectEx) fails 3 of 3. Evidence:
+  `.agents-workspace/tmp/r13l/`.
+- [ ] **Go upstream: `syscall.LoadConnectEx` closes its socket with `CloseHandle` —
+  already fixed on master (2026-11-30):** commit `00be0f2640a1` (2026-09-11, CL 828685,
+  "internal/syscall,internal/poll: use closesocket to close temporary sockets"; it fixes
+  #73696, #77611, #75282, #78066, and the WSASendMsg/WSARecvMsg loader too) is not in
+  go1.26.11 or go1.27.4. golang/go#83503, filed 2026-11-30 from this session without the
+  user asking, was a duplicate that wrongly said tip has the bug; closed the same day
+  (user's go-ahead) with a comment pointing to the fix. `ClearConnectExRecord` can go
+  once the minimum Go contains `00be0f2640a1`.
+- [ ] **py/workers: the LoadConnectEx record in real programs (2026-11-30, user decision):**
+  any program that dials and later takes in a socket copy on Windows can hit it, e.g.
+  Python's `socket.fromshare` (WSASocket from protocol info; multiprocessing passes
+  sockets this way) in a py program that used `net.Dial`. A worker's inherited listener
+  cannot (its handle value is taken from the start). A process-wide mitigation like
+  `ClearConnectExRecord` at `py.Init` or in workers is possible; it must call WSAStartup
+  first, or LoadConnectEx keeps a WSANOTINITIALISED error for good.
 - [x] **workers on native Windows: accepted connections closed with `CloseHandle` left
   Winsock's record of the socket (2026-11-29, round 12):** fixed. A later socket Winsock
   takes in on the same handle value inherited it, so getsockname on a copy of a fresh
@@ -182,6 +222,7 @@ Open items, moved from the "Open items" section of `JOURNAL.md` on 2026-11-17. R
   package runs). `socketConn` now serves an `*os.File` on a duplicate of the socket and
   closes the socket with closesocket. `TestConnCloseForgetsSocket`. Switching the copies
   to `WSADuplicateSocket` was tried first and changed nothing (7 vs 8 failures in 400).
+  The second source was Go's own `syscall.LoadConnectEx` (item above).
 - [ ] **Native Windows tier, follow-ups (2026-11-29):** `ci/windows.sh gil|ft` runs the
   windows/amd64 tests on a Windows host over ssh (`PYTHAGO_WINDOWS_AMD64_HOST`), with
   `ci/windows-run.ps1 -Fusion`. User decision: whether the GitHub Actions `windows` jobs
@@ -209,6 +250,23 @@ Open items, moved from the "Open items" section of `JOURNAL.md` on 2026-11-17. R
   libpython symbol names (bao-local `bao_<hash>_local_N`): a symbol map from bao, if
   wanted. Evidence: `.agents-workspace/tmp/r3/maclhang/`. — *source: journal
   2026-11-18, Finalize hang; journal 2026-11-18, TestMain watchdog*
+- [x] **aio `TestLoopCloseAbortsOpen` flaked on native Windows (2026-11-30):** fixed in the
+  test. Its "flushing" transport was given 16 MiB for a peer that never reads, on the
+  assumption that the socket cannot take that much; Windows's loopback sometimes did (2
+  of 20 package runs, 149 of 200 to 0 of 200 in one process), the writer finished before
+  the close, and the connection was no longer tracked. Fixed socket buffers do not bound
+  it (with SO_SNDBUF/SO_RCVBUF 64 KiB, 1 MiB still drained 49 of 50 times). The test now
+  queues 16 MiB at a time until the writer's queue stays non-empty, and checks that the
+  peer reads all of it. Control: a 1 MiB one-shot payload fails 48 of 50 natively; the
+  same in 1 MiB chunks with the loop 0 of 50; the fix 0 of 50.
+- [ ] **Wine 11.21: wineserver assertion in `set_fd_events` under the aio tests (2026-11-30,
+  ft, arm64):** `wineserver: server/fd.c:1612: set_fd_events: Assertion
+  'poll_users[user] == fd' failed.`, once in a few runs of the whole aio package; the
+  test process then hangs for good (wineserver gone, so `-test.timeout` cannot end it).
+  The same loop saw `TestSockMethods` fail once (message not kept) and
+  `TestChannelPendingResultReleased` count -1 once in the gate. Log:
+  `.agents-workspace/tmp/r12-dup/wineaio/hang-wineserver-assert.log`. A Wine defect; a
+  report to WineHQ would need a reproducer outside pythago.
 - [ ] **Wine 11.22 arm64 regression zeroes V16-V31 on SetThreadContext without
   CONTEXT_FLOATING_POINT (reported 2026-11-20):** Wine commit `5484caec5e` (MR !12587), still at
   master 2026-11-18; 11.21 is clean and a one-hunk revert fixes it (journal 2026-11-19).

@@ -90,7 +90,28 @@ func TestSpawn(t *testing.T) {
 		<-done
 	}()
 
-	client := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}, Timeout: 10 * time.Second}
+	// A new connection for each request, so that both workers get some, and each closed
+	// with a reset (SO_LINGER 0), so that neither end keeps it in TIME_WAIT. With an
+	// orderly close the worker's end of most of them does, since it closes first; once
+	// TIME_WAIT has taken most of the ephemeral ports (this test makes about a thousand
+	// connections, and loops of it or of the package keep up to 120 s of them), Windows
+	// gives a new connection a client port whose connection to this listener is still in
+	// TIME_WAIT, and does not answer its SYN unless its initial sequence number is beyond
+	// the old connection's: the connect fails after about 1 s with WSAETIMEDOUT ("the
+	// connected party did not properly respond"), about 1 run in 100 natively. A plain
+	// net.Listen listener does the same; it is not the workers'.
+	dial := func(ctx context.Context, network, addr string) (net.Conn, error) {
+		c, err := (&net.Dialer{}).DialContext(ctx, network, addr)
+		if err != nil {
+			return nil, err
+		}
+		if err := c.(*net.TCPConn).SetLinger(0); err != nil {
+			c.Close()
+			return nil, err
+		}
+		return c, nil
+	}
+	client := &http.Client{Transport: &http.Transport{DisableKeepAlives: true, DialContext: dial}, Timeout: 10 * time.Second}
 	ask := func() (info, error) {
 		var w info
 		resp, err := client.Get("http://" + l.Addr().String() + "/")
