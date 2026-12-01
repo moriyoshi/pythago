@@ -314,7 +314,8 @@ Open items, moved from the "Open items" section of `JOURNAL.md` on 2026-11-17. R
   'poll_users[user] == fd' failed.`, once in a few runs of the whole aio package; the
   test process then hangs for good (wineserver gone, so `-test.timeout` cannot end it).
   The same loop saw `TestSockMethods` fail once (message not kept) and
-  `TestChannelPendingResultReleased` count -1 once in the gate. Log:
+  `TestChannelPendingResultReleased` count -1 once in the gate (that one was the test's
+  own race, on every platform, fixed 2026-12-01; journal). Log:
   `.agents-workspace/tmp/r12-dup/wineaio/hang-wineserver-assert.log`. A Wine defect; a
   report to WineHQ would need a reproducer outside pythago.
 - [ ] **Wine 11.22 arm64 regression zeroes V16-V31 on SetThreadContext without

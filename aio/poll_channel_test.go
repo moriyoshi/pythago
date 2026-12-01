@@ -43,17 +43,21 @@ async def receive(i):
     await host.signal.send(i)
     assert await task is host.x
 
-async def main():
-    x = host.x
-    # One first: one reference to the last value received outlives its receive (it
-    # did before poll's list was flat too); that does not grow, and is not a leak.
-    await receive(0)
+async def settle():
+    # When the receive's task finished after main awaited it, main runs in the loop step
+    # that the task's completion woke it in, and that step's Handle holds the task (its
+    # argument), whose result is x, until the step ends. When the task finished first,
+    # nothing does. Yield once so that neither count includes that step's reference.
+    await asyncio.sleep(0)
     gc.collect()
-    before = sys.getrefcount(x)
+    return sys.getrefcount(host.x)
+
+async def main():
+    await receive(0)  # one first, so that nothing the first receive sets up counts
+    before = await settle()
     for i in range(100):
         await receive(i)
-    gc.collect()
-    after = sys.getrefcount(x)
+    after = await settle()
     assert after == before, f"{after - before} references to the value leaked in 100 receives"
 goaio.run(main())
 `)
