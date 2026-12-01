@@ -84,6 +84,16 @@ class GoEventLoop(base_events.BaseEventLoop):
     _id: int
     def _token(self, handler: Callable[[int, Any, Any], None]) -> int: ...
     def __init__(self) -> None: ...
+    def set_sendfile_buffered(self, flag: bool) -> None:
+        """Whether loop.sendfile on this loop's TCP transports copies the file through a
+        buffer on Windows rather than with TransmitFile. By default (False) Go's net
+        package sends it: with TransmitFile on server editions (product type not
+        VER_NT_WORKSTATION), where cancelling the send aborts the connection, as the
+        proactor's cancel does, and through a buffer on client editions, where a cancel
+        leaves it usable. True copies on every edition: no zero copy on server editions,
+        and a cancel leaves the connection usable. On Unix it changes nothing."""
+    def get_sendfile_buffered(self) -> bool:
+        """What set_sendfile_buffered set (False by default)."""
     def add_reader(
         self, fd: FileDescriptorLike, callback: Callable[[Unpack[_Ts]], object], *args: Unpack[_Ts]
     ) -> None: ...

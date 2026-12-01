@@ -128,6 +128,21 @@ jobs:
         if: ${{ !matrix.target.servercore }}
         shell: pwsh
         run: ./ci/windows-run.ps1 -Run windows-run
+      # The Docker Engine service is at times stopped when a windows-2025 job starts
+      # (actions/runner-images#13729, the workaround pinned there): start it, and wait
+      # for the daemon.
+      - name: Docker Engine
+        if: ${{ matrix.target.servercore }}
+        shell: pwsh
+        run: |
+          Write-Host "docker service: $((Get-Service docker).Status)"
+          if ((Get-Service docker).Status -ne "Running") { Start-Service docker }
+          for ($i = 0; $i -lt 60; $i++) {
+            docker version *> $null
+            if ($LASTEXITCODE -eq 0) { break }
+            Start-Sleep 2
+          }
+          docker version
       - name: Tests in Windows Server Core
         if: ${{ matrix.target.servercore }}
         shell: pwsh

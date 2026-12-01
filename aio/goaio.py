@@ -235,6 +235,23 @@ class GoEventLoop(base_events.BaseEventLoop):
         self._next_token = 0
         self._channel_ops: dict[int, int] = {}
         self._fd_selector: GoSelector | None = None  # readers and writers, made by the first
+        self._sendfile_buffered = False
+
+    def set_sendfile_buffered(self, flag: bool) -> None:
+        """Whether loop.sendfile on this loop's TCP transports copies the file through a
+        buffer on Windows rather than with TransmitFile. By default (False) Go's net
+        package sends it: with TransmitFile on server editions (product type not
+        VER_NT_WORKSTATION), where cancelling the send aborts the connection, as the
+        proactor's cancel does, and through a buffer on client editions, where a cancel
+        leaves it usable. True copies on every edition: no zero copy on server editions,
+        and a cancel leaves the connection usable. On Unix it changes nothing: a cancel of
+        sendfile(2) leaves the connection usable there. A send in progress keeps the mode
+        it started with."""
+        self._sendfile_buffered = bool(flag)
+
+    def get_sendfile_buffered(self) -> bool:
+        """What set_sendfile_buffered set (False by default)."""
+        return self._sendfile_buffered
 
     def _token(self, handler: _Handler) -> int:
         self._next_token += 1
@@ -404,14 +421,17 @@ class GoEventLoop(base_events.BaseEventLoop):
         """loop.sendfile on a TCP connection's transport (TRY_NATIVE): the connection's Go
         writer sends the file after what is queued, as the platform's stock loop sends it:
         on Unix as the unix selector loop's os.sendfile (sendfile(2) from explicit
-        offsets), on Windows as the proactor's TransmitFile. As those loops do it, reading
-        is paused and write() raises until it ends; the parameters are checked as
+        offsets), on Windows as the proactor's TransmitFile, from the file's position (Go's
+        net package's TransmitFile on server editions, a copy through a buffer on client
+        editions, or always with set_sendfile_buffered). As those loops do it, reading is
+        paused and write() raises until it ends; the parameters are checked as
         sock_sendfile checks them; a file without a descriptor raises
         SendfileNotAvailableError (BaseEventLoop.sendfile falls back then, unless
         fallback=False); an empty file sends nothing. The file's position and the errors
         are the stock loop's (_sendfile_done). A cancel interrupts the send (Go's write
-        deadline), waits for Go's send to end, and leaves the connection usable: what was
-        sent stays sent, and what is written next follows it."""
+        deadline) and waits for Go's send to end. It leaves the connection usable (what
+        was sent stays sent, and what is written next follows it) except with TransmitFile,
+        whose cancel aborts the connection, as the proactor's does."""
         if transp._sendfile_active:
             raise RuntimeError("Empty waiter is already set")  # as asyncio's, for two at once
         self._check_sendfile_params(_STREAM_SOCKET, file, offset, count)
@@ -423,8 +443,9 @@ class GoEventLoop(base_events.BaseEventLoop):
             st = os.fstat(fileno)
         except OSError:
             raise exceptions.SendfileNotAvailableError("not a regular file")
-        # On Windows Go would copy what TransmitFile refuses (a pipe): not a regular file is
-        # the fallback's. On Unix sendfile(2) refuses it, as stock's os.sendfile does.
+        # On Windows Go would copy a pipe, which the proactor's TransmitFile refuses: not a
+        # regular file is the fallback's. On Unix sendfile(2) refuses it, as stock's
+        # os.sendfile does.
         if sys.platform == "win32" and not stat.S_ISREG(st.st_mode):
             raise exceptions.SendfileNotAvailableError("not a regular file")
         if not (count or st.st_size):
@@ -441,7 +462,8 @@ class GoEventLoop(base_events.BaseEventLoop):
 
             token = self._token(on_sent)
             try:
-                _check(_goaio.sendfile(transp._conn, token, _dup_file(fileno), offset, count or 0, 0))
+                _check(_goaio.sendfile(transp._conn, token, _dup_file(fileno), offset, count or 0, 0,
+                                       int(self._sendfile_buffered)))
             except BaseException:
                 del self._handlers[token]
                 raise
@@ -503,7 +525,7 @@ class GoEventLoop(base_events.BaseEventLoop):
             token = self._token(on_sent)
             transp._sendfile_fut = fut
             try:
-                _check(_goaio.sendfile(transp._conn, token, _dup_file(fileno), offset, count or 0, 1))
+                _check(_goaio.sendfile(transp._conn, token, _dup_file(fileno), offset, count or 0, 1, 0))
             except BaseException:
                 del self._handlers[token]
                 transp._sendfile_fut = None

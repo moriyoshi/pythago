@@ -6979,3 +6979,55 @@ instead of turning the analyzer off, each conversion goes through one helper.
 - **Carry:**
   - Never start an agent that edits the shared tree while a gate is building from it: each tier builds from the tree as it is at that moment.
   - For transport behaviour, "stock" means the same platform's stock loop: Unix and the proactor differ (cancel position, error types, aborting on cancel).
+
+### 2026-12-01 — GitHub's windows-2025 (Windows Server 2025) aborts a connection on a cancelled TransmitFile, and completes a held-back send when the peer resets; Docker is at times stopped there
+
+- **Context:** the caller asked a subagent to fix the failures that occurred only on GitHub's Windows runners in runs 46391375862 (b07bee7) and 46433112781 (8e548fc). The same tests pass on a native Windows 11 host, under Wine and on `windows-11-arm`, so they were reproduced with diagnostics on a debug branch (`debug/windows-ci`: runs 46446669642, 46448260978, 46449432613, 46450920608). The runners: `windows-2025` is Windows Server 2025 Datacenter 10.0.26100 (ProductType 3); `windows-11-arm` is Windows 11 Enterprise 10.0.26200 (ProductType 1). Go 1.26.11.
+- **Docker:** `windows (amd64 Server Core, gil)` failed before any test:
+
+  ```
+  failed to connect to the docker API at npipe:////./pipe/docker_engine; check if the path is correct and if the daemon is running: open //./pipe/docker_engine: The system cannot find the file specified.
+  ```
+
+  Docker 29.7.2 is installed on the image, but its service is at times stopped when a job starts (actions/runner-images#13729, open since 2026-02: the Hyper-V switch fails to come up on the first boot; a restart fixes it, the workaround pinned there). The workflow now starts the service if it is not running and waits for `docker version`. In the debug runs the service was already running, so the start was not exercised; `docker run` with the ltsc2025 image then passed the whole `ci/windows-run.ps1` (the image pull takes about 5 minutes).
+- **A cancelled TransmitFile aborts the connection; a cancelled send does not.** Go's net package uses TransmitFile only where `SupportUnlimitedTransmitFile` (server editions), and a buffered copy (WSASend) elsewhere. A scratch test on the runner (an `io.Copy` of a 64 MiB file to a peer that does not read, cancelled after 300 ms with a write deadline) gave:
+
+  ```
+  copy: n=0 err=readfrom tcp ...: write tcp ...: i/o timeout after 301ms; file position 98309
+  write after: n=0 err=write tcp ...: wsasend: An established connection was aborted by the software in your host machine. (errno 10053)
+  ```
+
+  The same copy with the file wrapped (no ReadFrom: a buffered copy) left the connection usable: the next write went, and the peer read everything up to it. So GoEventLoop's `loop.sendfile` cancel (`sendfile_cancel`'s write deadline) aborted the connection on windows-2025 only, and `TestTransportSendfile` failed at the step that expects only the proactor to abort (`AssertionError: GoEventLoop`, `sendfile_steps` line 228). It passed on Windows 11 because Go copies there.
+  - First fix, superseded before it landed: `aio/sendfile_windows.go` always copied through a 256 KiB buffer, so the cancel left the connection usable on every edition, at the cost of TransmitFile's zero copy on server editions (control: the unfixed build failed 2 of 2 on amd64 gil and ft in 46446669642, the reader logging `wsarecv: An established connection was aborted by the software in your host machine` right after `sendfile_cancel`; the copy passed 3 of 3 on each in 46448260978).
+  - **User decision: TransmitFile stays the default, the copy is an opt-in.** By default `sendFileData` is Go's `io.Copy` into the `*net.TCPConn` again (TransmitFile on server editions, where a cancel aborts the connection, as the stock proactor's does; a buffered copy on client editions, where it goes on). `GoEventLoop.set_sendfile_buffered(True)` (`get_sendfile_buffered()`, False by default; asyncio's setter style, so an application can set it on a loop pythago made, such as an asgi worker's) makes it the 256 KiB copy on every edition; Python passes the flag per send (`_goaio.sendfile`'s new last argument), and on Unix it changes nothing (a cancelled sendfile(2) wait leaves the connection usable). Stubs (`goaio`, `_goaio`), README, the `aio` package doc and goaio.py say so. Rejected: chunked TransmitFile with a cancel check between chunks, which cannot interrupt a chunk that a peer does not read.
+  - The edition test is Go's: `internal/syscall/windows.SupportUnlimitedTransmitFile` (Go 1.26.11, used by `net.supportsSendfile` on Windows) is RtlGetVersion's product type `!= VER_NT_WORKSTATION`. The test uses the same field from Python, `sys.getwindowsversion().product_type != 1`. `TestTransportSendfile` runs every step on a second GoEventLoop with the opt-in ("GoEventLoop buffered"), and the cancel step expects an abort exactly from the proactor and from the default GoEventLoop on a server edition (waiting up to 10 s for it: it comes with the reader's failure).
+  - This corrects the 2026-11-30 round 14 entry ("GoEventLoop's stays usable" under "Not copied, by design"), which held on client editions only.
+  - Results (run 46457255171): windows-2025 (Server 2025, product type 3) gil and ft passed 3 of 3; windows-11-arm (Windows 11 Enterprise 10.0.26200, product type 1) gil and ft passed 3 of 3; the full `aio` passed on all four. The user's Windows 11 Pro host (10.0.26200, product type 1, amd64 ft) passed 2 of 2 in each of the three modes below, and the full `aio`.
+  - Controls (debug-only switches in `sendfile_windows.go`), on windows-2025 gil and ft: the opt-in ignored fails `('GoEventLoop buffered', 'the connection was aborted; want it to go on')`; the default forced to the copy fails `('GoEventLoop', 'the connection went on; want it aborted')`. On the client editions both pass, as they should (Go copies there anyway).
+- **`TestCloseFullSendBufferTLS` failed on windows-2025 because the fill did not hold the next write back.** The writer's `tls.Conn.Close` (close_notify) returned in 0 to 372 µs after `fillSendBuffer`:
+
+  ```
+  [dbg] writer h=2 Close: <nil> after 371.9µs
+  tlsabort_internal_test.go:218: the writer closed without waiting to send close_notify: close is not graceful
+  ```
+
+  On Windows a send is taken at once while what the socket holds is under its limit, whatever the send's size; the fill's first 64 KiB went, the second was held back until the deadline cancelled it, and that cancelled send was still delivered (the peer read 131086 bytes: both chunks and the 14 written after). After that, the close_notify record was taken at once. `fillSendBuffer` now ends with `plugSendBuffer`: a write left in flight with no deadline (the scratch test showed it stays pending and completes once the peer reads), so the next write of the connection waits behind it (Go's per-socket write lock). It fails once the socket is closed, so `TestAbortFullSendBuffer` and `TestLoopCloseBoundsCloseNotify` still see the close.
+  - Control: 3 of 3 failures before (46446669642), 5 of 5 passes after with `TestAbortFullSendBuffer` (46448260978), on gil and ft. The test still catches a non-graceful close: with the writer's `ac.c.Close()` replaced by `ac.closeNow()`, Linux fails with `the writer closed without waiting to send close_notify`.
+- **On windows-2025 a send held back is reported done when the peer resets.** A scratch test (64 KiB writes to a peer that does not read; the peer closes with `SetLinger(0)` once a write has been pending 300 ms) gave on the runner:
+
+  ```
+  writes from the pending one: ["#3 n=65536 err=<nil> at 305ms" "#4 n=65536 err=<nil> at 305ms" "#5 n=0 err=...wsasend: An existing connection was forcibly closed by the remote host. (errno 10054) at 305ms"]
+  ```
+
+  while on Linux the pending write fails with ECONNRESET. In asgi the request's writer then counts the held-back body as written and posts `"d"` (drained) before its context is cancelled and it posts `"x"`; logged on the runner, 120 of 120 iterations of `TestSendWaitingForDrainRaises` showed `body write 65536 bytes: err=<nil> after ~301ms` followed by `ctx done`. When the loop runs the waiting `send()` between the two posts, that send returns and the next one raises, which is what the CI runs saw:
+
+  ```
+  sse_test.go:479: events ["d raised ClientDisconnected at 7"]; want "d raised ClientDisconnected at 6" (the send waiting at the disconnect)
+  ```
+
+  Nothing in the server can tell this drain from a real one (the system said the bytes went), and raising on the next send is still ASGI's contract. The test now accepts, on Windows only, the send after the one in flight, and logs it. It was not reproduced in 240 isolated iterations or 24 full-suite runs in the debug runs, but appeared naturally in 5 of 40 iterations of run 46450920608 (`events ["d raised ClientDisconnected at 7"]: the write held back went at the reset, and the next send raised`), which passed. A forced control (delaying the `"x"` 100 ms) was too coarse: the application then sends past one more drain, and the send at inflight+2 raises, so it does not stand in for the race.
+- **`TestPyreqwestLoops/pythago` on windows-11-arm ft** (8e548fc) failed with `tcp bind local error ... (os error 10055)` (WSAENOBUFS, out of local ports or buffers). It did not recur in three full `aio` runs on that runner (46446669642 twice, 46448260978 once).
+- **Local gate before pushing (2026-12-01):** `ci/unit.sh` gil/ft (1439 s, 1438 s), `ci/windows.sh` gil/ft (Windows 11; 339 s, 365 s) and `ci/darwin.sh` gil/ft arm64 (335 s, 421 s) passed; after the fix below, `ci/windows-wine.sh` gil and ft passed (683 s, 766 s). Before it, both `ci/windows-wine.sh` tiers failed `TestTransportSendfile` with `('asyncio.EventLoop', 'the connection went on; want it aborted')`: Wine 11.21's TransmitFile leaves the connection after a cancel, where Windows aborts it. The stock proactor's expected abort now excludes Wine (Wine reports a client edition, so GoEventLoop's default expectation was already right there); 3 of 3 then on each Wine variant. The same Wine ft tier failed `TestLoopsOnThreads` once ("Task was destroyed but it is pending!", an `IocpProactor.accept` task): 20 of 20 passed afterwards with this build and with f1ff7f9's, so a rare Wine flake (TODO).
+- **Carry:**
+  - GitHub's `windows-2025` is a server edition and `windows-11-arm` a client one: Go's net package takes different paths there (TransmitFile), and TCP behaves differently (a held-back send completes at a reset). A Windows 11 host or Wine does not stand in for it. Decide edition-dependent expectations with Go's own test (product type, `SupportUnlimitedTransmitFile`).
+  - On Windows, a cancelled overlapped send may still be delivered, and a full send buffer does not hold a smaller write back; a test that needs the next write to wait must leave a write in flight.

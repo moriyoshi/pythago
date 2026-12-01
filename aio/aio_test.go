@@ -630,6 +630,17 @@ BIG = os.urandom(32 << 20)  # many times what the socket buffers hold
 WIN = sys.platform == "win32"
 # Wine (its ntdll exports wine_get_version), as in TestSockMethods: see the flow control.
 WINE = WIN and hasattr(__import__("ctypes").WinDLL("ntdll"), "wine_get_version")
+# A server edition, where Go's net package sends a file with TransmitFile: the product type
+# is not VER_NT_WORKSTATION (1), Go's own test (internal/syscall/windows
+# SupportUnlimitedTransmitFile, from RtlGetVersion; Python's comes from GetVersionEx).
+SERVER = WIN and sys.getwindowsversion().product_type != 1
+
+def buffered_loop():
+    loop = goaio.GoEventLoop()
+    assert not loop.get_sendfile_buffered()
+    loop.set_sendfile_buffered(True)
+    assert loop.get_sendfile_buffered()
+    return loop
 
 class Peer(asyncio.Protocol):
     """The receiving end: what arrives, and a wait for an amount of it."""
@@ -810,11 +821,25 @@ async def sendfile_steps(name, path, f):
         task.cancel()
         await raises(asyncio.CancelledError, task)
         outcome = [f.tell() if native else f.tell() > 3]
-    if wine_selector or tr.is_closing():
-        # asyncio's proactor: cancelling TransmitFile aborts the connection
-        # (ConnectionAbortedError, ERROR_CONNECTION_ABORTED). GoEventLoop's goes on there
-        # too, as on Unix. The rest on a connection of its own.
-        assert wine_selector or WIN and not isinstance(loop, (asyncio.SelectorEventLoop, goaio.GoEventLoop)), name
+    # asyncio's proactor: cancelling TransmitFile aborts the connection
+    # (ConnectionAbortedError, ERROR_CONNECTION_ABORTED). GoEventLoop's by default where
+    # Go's net package uses TransmitFile (server editions, GitHub's windows-2025), and
+    # goes on where Go copies through a buffer (client editions, Windows 11), as on Unix,
+    # and with set_sendfile_buffered(True) on every edition. Wine's TransmitFile (11.21)
+    # leaves the connection after a cancel, so the proactor goes on there.
+    transmitfile = isinstance(loop, goaio.GoEventLoop) and SERVER and not loop.get_sendfile_buffered()
+    aborts = WIN and not WINE and not isinstance(loop, (asyncio.SelectorEventLoop, goaio.GoEventLoop)) or transmitfile
+    if wine_selector:
+        pass
+    elif aborts:  # the abort comes with the reader's failure
+        try:
+            await until(tr.is_closing)
+        except AssertionError:
+            raise AssertionError((name, "the connection went on; want it aborted"))
+    else:
+        assert not tr.is_closing(), (name, "the connection was aborted; want it to go on")
+    if wine_selector or aborts:
+        # The rest on a connection of its own.
         server.close()
         server, tr, client, peer = await connect(loop)
         tr.write_eof()
@@ -837,8 +862,9 @@ async def sendfile_steps(name, path, f):
     # fallback=False, and asyncio's fallback then fails to write; on Windows as the
     # proactor's TransmitFile fails, the error as it is. Which OSError differs there:
     # the proactor's TransmitFile fails with ERROR_BAD_COMMAND (PermissionError), while
-    # Go's net package, when TransmitFile fails before any byte, sends instead, and that
-    # fails as a send after shutdown does (WSAESHUTDOWN, BrokenPipeError).
+    # Go's net package, when TransmitFile fails before any byte, sends instead (and so
+    # does a copy through a buffer), and that fails as a send after shutdown does
+    # (WSAESHUTDOWN, BrokenPipeError).
     def kind(e):
         if WIN and native and isinstance(e, OSError):
             return "OSError"
@@ -893,7 +919,7 @@ async def sendfile_steps(name, path, f):
     # TLS: asyncio's fallback (crypto/tls's transport on GoEventLoop), and RuntimeError
     # with fallback=False.
     server, tr, client, peer = await connect(loop, tls=True)
-    if name == "GoEventLoop":
+    if isinstance(loop, goaio.GoEventLoop):
         assert type(tr).__name__ == "_GoTLSTransport", type(tr)
     # GoEventLoop's fallback copies in Go: asyncio's reads each block in the executor.
     reads = []
@@ -901,7 +927,7 @@ async def sendfile_steps(name, path, f):
     loop.run_in_executor = lambda *a: reads.append(a) or run_in_executor(*a)
     assert await loop.sendfile(tr, f, 100, 300000) == 300000 and f.tell() == 300100, name
     del loop.run_in_executor
-    assert bool(reads) == (name != "GoEventLoop"), (name, len(reads))
+    assert bool(reads) == (not isinstance(loop, goaio.GoEventLoop)), (name, len(reads))
     assert await peer.take(300000) == BIG[100:300100], name
     await raises(RuntimeError, loop.sendfile(tr, f, fallback=False), "fallback is disabled")
     # A peer that does not read: the fallback waits; a cancel ends it at once, with the
@@ -921,7 +947,7 @@ async def sendfile_steps(name, path, f):
         # may still hold it; GoEventLoop's Go copy only once the socket took all of it,
         # so with the peer paused and a small send buffer (GitHub's windows/arm64 runner)
         # it may count none. Counting more than went is what the end checks.
-        assert (100 <= pos if name == "GoEventLoop" else 100 < pos) and pos < 100 + len(BIG), (name, pos)
+        assert (100 <= pos if isinstance(loop, goaio.GoEventLoop) else 100 < pos) and pos < 100 + len(BIG), (name, pos)
         assert tr.is_reading() and not tr.is_closing(), name
         tr.write(b"after")
         peer.tr.resume_reading()
@@ -939,7 +965,8 @@ with tempfile.TemporaryDirectory() as d:
     with open(path, "wb") as out:
         out.write(BIG)
     loops = {"asyncio.SelectorEventLoop": asyncio.SelectorEventLoop,
-             "asyncio.EventLoop": asyncio.EventLoop, **LOOPS}
+             "asyncio.EventLoop": asyncio.EventLoop, **LOOPS,
+             "GoEventLoop buffered": buffered_loop}
     outcomes = {}  # what may differ between platforms, by loop: the same for every loop
     for name, factory in loops.items():
         loop = factory()

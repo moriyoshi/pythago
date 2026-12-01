@@ -17,7 +17,11 @@
 //     comes back in the loop's completion queue; the sock_* methods are asyncio's
 //     selector loop's, on those readers and writers (sock_sendfile: the unix selector
 //     loop's native os.sendfile on Unix, asyncio's fallback on Windows). loop.sendfile
-//     on a TCP transport is the connection's writer goroutine's (sendfile.go).
+//     on a TCP transport is the connection's writer goroutine's (sendfile.go): sendfile(2)
+//     on Unix; on Windows Go's TransmitFile on server editions, where a cancel aborts the
+//     connection as the proactor's does, and a copy through a buffer on client editions.
+//     GoEventLoop.set_sendfile_buffered(True) makes it a copy on every Windows edition, so
+//     that a cancel leaves the connection usable (it changes nothing on Unix).
 //   - goaio.GoSelectorEventLoop: asyncio.SelectorEventLoop over a selector whose
 //     registrations are goroutines parked on Go's netpoller. Python makes its own socket
 //     calls, so TLS, UDP, pipes and the sock_* APIs work unchanged.

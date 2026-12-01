@@ -12,6 +12,8 @@ const maxSendfileChunk = 1 << 30
 // it after: a cancelled send leaves it where it was, as on asyncio's loop), waiting for
 // room on EAGAIN, until the count is sent or the file ends. A failure stops it with what
 // was sent before: Python raises SendfileNotAvailableError for one before any byte.
+// sf.buffered changes nothing here: a cancel (the write deadline) ends a sendfile(2)
+// wait and leaves the connection usable.
 func (ac *aioConn) sendFileData(sf *sendFile) (int64, error) {
 	if ac.rc == nil { // not a socket of Go's net package: goaio.py sends to TCP only
 		return 0, syscall.ENOTSUP

@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -453,7 +454,10 @@ func TestSendAfterDisconnect(t *testing.T) {
 
 // TestSendWaitingForDrainRaises: a send() waiting for the client to drain the queued
 // body (past HighWater) raises ClientDisconnected when the client leaves meanwhile: the
-// send in flight then is the one that raises, not the next.
+// send in flight then is the one that raises, not the next. Except where the system
+// reports the write it held back as done when the reset comes (Windows Server 2025,
+// GitHub's windows-2025: the write fails only after it): that is a drain, and the send
+// after it raises.
 func TestSendWaitingForDrainRaises(t *testing.T) {
 	for _, lt := range []bool{false, true} {
 		t.Run(fmt.Sprintf("LoopThread=%v", lt), func(t *testing.T) {
@@ -475,7 +479,13 @@ func TestSendWaitingForDrainRaises(t *testing.T) {
 			conn.Close()
 			sseWait(t, `tasks["d"].done()`, "the /drain task")
 			want := "d raised ClientDisconnected at " + inflight
-			if ev := sseEvents(t); !slices.Contains(ev, want) {
+			n, _ := strconv.Atoi(inflight)
+			next := fmt.Sprintf("d raised ClientDisconnected at %d", n+1)
+			switch ev := sseEvents(t); {
+			case slices.Contains(ev, want):
+			case runtime.GOOS == "windows" && slices.Contains(ev, next):
+				t.Logf("events %q: the write held back went at the reset, and the next send raised", ev)
+			default:
 				t.Errorf("events %q; want %q (the send waiting at the disconnect)", ev, want)
 			}
 			if l := matching(log(), "Exception in ASGI application"); len(l) > 0 {

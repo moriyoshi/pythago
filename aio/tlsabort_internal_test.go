@@ -88,8 +88,8 @@ func peerPair(t *testing.T, l *aioLoop, tlsOn bool) (h int64, raw, peer, app net
 
 // fillSendBuffer writes to raw, the socket itself (under TLS, past the tls.Conn), until
 // the kernel takes nothing more for 100 ms: its send buffer and the peer's receive buffer
-// are full, and no write of the connection is in flight, as when the writer has handed
-// everything Python wrote to a peer that stopped reading.
+// are full, as when the writer has handed everything Python wrote to a peer that stopped
+// reading. Then it plugs it (plugSendBuffer): what the connection writes next waits.
 func fillSendBuffer(t *testing.T, raw, peer net.Conn) int {
 	t.Helper()
 	if tc, ok := raw.(*net.TCPConn); ok {
@@ -107,7 +107,7 @@ func fillSendBuffer(t *testing.T, raw, peer net.Conn) int {
 		total += n
 		if errors.Is(err, os.ErrDeadlineExceeded) && n == 0 {
 			raw.SetWriteDeadline(time.Time{})
-			return total
+			return total + plugSendBuffer(raw)
 		}
 		if err != nil && !errors.Is(err, os.ErrDeadlineExceeded) {
 			t.Fatal("filling the send buffer:", err)
@@ -115,6 +115,41 @@ func fillSendBuffer(t *testing.T, raw, peer net.Conn) int {
 	}
 	t.Fatalf("the send buffer took %d bytes and was still not full after 10 s", total)
 	return 0
+}
+
+// plugSendBuffer leaves a write to raw in flight, which goes once the peer reads, or
+// fails once the socket is closed: a write after it waits for it (Go's write lock). A
+// full buffer alone may not hold the next write back: Windows takes a write at once while
+// what it holds is under its limit, whatever the write's size, and a held-back write that
+// a deadline cancelled may still go, which made room for close_notify after the fill on
+// GitHub's windows-2025 (Windows Server 2025). It writes until a write stays in flight
+// for 100 ms, and returns what the writes it saw end took.
+func plugSendBuffer(raw net.Conn) int {
+	took, stop := make(chan int), make(chan struct{})
+	go func() {
+		chunk := make([]byte, 64<<10)
+		for {
+			n, err := raw.Write(chunk)
+			if err != nil {
+				return
+			}
+			select {
+			case took <- n:
+			case <-stop: // the peer reads now
+				return
+			}
+		}
+	}()
+	total := 0
+	for {
+		select {
+		case n := <-took:
+			total += n
+		case <-time.After(100 * time.Millisecond):
+			close(stop)
+			return total
+		}
+	}
 }
 
 // peerSeesClose reads what peer is sent (the raw fill, not TLS) until the end of the

@@ -15,8 +15,11 @@ import (
 // connection's writer sends the file, after what Python queued before it, as the
 // platform's stock asyncio loop does: on Unix sendfile(2) at explicit offsets, as the
 // unix selector loop's os.sendfile (sendfile_unix.go: the file's position is Python's
-// to set); on Windows from the position, with Go's net package's TransmitFile (where the
-// edition allows it unlimited; else a copy through a buffer), as the proactor's.
+// to set); on Windows from the position, as the proactor's, with Go's net package's
+// TransmitFile where the edition allows it unlimited (server editions; else a copy
+// through a buffer), or always through a buffer when Python asks (buffered:
+// GoEventLoop.set_sendfile_buffered), since a cancel of TransmitFile aborts the
+// connection (sendfile_windows.go).
 
 // sendFile is a file for ac's writer to send, after what is queued when it is set. On a
 // TCP connection (natively) Python writes nothing more while it is pending (goaio.py
@@ -31,6 +34,7 @@ type sendFile struct {
 	started   bool // the writer is sending it (under ac.mu)
 	cancelled bool // sendfile_cancel set a write deadline under the send (under ac.mu)
 	copy      bool // TLS: copied in blocks (copyFile), a cancel between them
+	buffered  bool // Windows: never TransmitFile (sendFileData); nothing on Unix
 	sent      atomic.Int64
 }
 
@@ -121,9 +125,10 @@ func (ac *aioConn) copyFile(sf *sendFile) (n int64, err error, failed bool) {
 }
 
 func sendfileModule(def func(string, fn), connOf func(*py.Object) *aioConn) {
-	// sendfile(conn, token, fd, offset, count, copy) -> None or a failure: the writer
-	// sends count bytes (0: all) of the open file fd from offset, once what is queued is
-	// sent: copied in blocks with copy (TLS), else natively.
+	// sendfile(conn, token, fd, offset, count, copy, buffered) -> None or a failure: the
+	// writer sends count bytes (0: all) of the open file fd from offset, once what is
+	// queued is sent: copied in blocks with copy (TLS), else natively, which on Windows
+	// with buffered is a copy through a buffer, never TransmitFile.
 	// fd is a duplicate that Go now owns (a handle on Windows), closed when the send ends.
 	// evSent to token follows, with the bytes sent and None or (errno, message).
 	def("sendfile", func(a []*py.Object) any {
@@ -134,7 +139,7 @@ func sendfileModule(def func(string, fn), connOf func(*py.Object) *aioConn) {
 			return oserror(net.ErrClosed)
 		}
 		sf := &sendFile{f: f, offset: intArg(a, 3), count: intArg(a, 4), token: intArg(a, 1),
-			copy: intArg(a, 5) != 0}
+			copy: intArg(a, 5) != 0, buffered: intArg(a, 6) != 0}
 		ac.mu.Lock()
 		pending, finished := ac.file != nil, ac.finished
 		if !pending && !finished {

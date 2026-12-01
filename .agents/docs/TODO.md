@@ -233,7 +233,7 @@ Open items, moved from the "Open items" section of `JOURNAL.md` on 2026-11-17. R
   `macos-26-intel` job, unverified until a push (see "darwin in GitHub Actions"). User
   decisions: a replacement host, or dropping amd64 from `ci/darwin.sh`'s default (and its
   host-name defaults, which the no-host-names rule wants gone anyway).
-- [ ] **GitHub Actions failures (2026-12-01, runs 46391375862 for b07bee7 and 46433112781
+- [x] **GitHub Actions failures (2026-12-01, runs 46391375862 for b07bee7 and 46433112781
   for 8e548fc; the last green run was 2026-11-21, and the commits in between were never
   run):**
   - every `unit` job: `gofmt: py/errors_internal_test.go`, since round 12. Local checks used
@@ -253,7 +253,18 @@ Open items, moved from the "Open items" section of `JOURNAL.md` on 2026-11-17. R
     (`('GoEventLoop', 100)`), which is correct for GoEventLoop's Go copy with a small send
     buffer: the assertion now allows it.
   - `TestPyreqwestLoops/pythago` on windows/arm64 ft: a connect error, once.
-  Being investigated on a debug branch (user's go-ahead).
+  Done 2026-12-01 on the debug branch `debug/windows-ci` (journal 2026-12-01, windows-2025):
+  the workflow starts the Docker service (actions/runner-images#13729); a cancel of
+  GoEventLoop's Windows sendfile aborts the connection on server editions (TransmitFile,
+  as the proactor's), and `GoEventLoop.set_sendfile_buffered(True)` copies instead, which
+  keeps it (user decision: TransmitFile by default); `fillSendBuffer` leaves a write in
+  flight; the drain test accepts the next send on Windows, where a held-back send
+  completes at a reset. The pyreqwest error
+  (WSAENOBUFS) did not recur in three runs. Left: the Docker start itself has not been
+  exercised (the service was running in every debug run).
+- [ ] **aio `TestLoopsOnThreads` failed once under Wine ft (2026-12-01):** "Task was
+  destroyed but it is pending!" for an `IocpProactor.accept` task (stock proactor on
+  threads); 20 of 20 passed afterwards on the same and the previous build. Watch it.
 - [ ] **Native Windows tier, follow-ups (2026-11-29):** `ci/windows.sh gil|ft` runs the
   windows/amd64 tests on a Windows host over ssh (`PYTHAGO_WINDOWS_AMD64_HOST`), with
   `ci/windows-run.ps1 -Fusion`. User decision: whether the GitHub Actions `windows` jobs
