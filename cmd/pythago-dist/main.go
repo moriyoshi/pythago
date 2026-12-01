@@ -15,7 +15,8 @@
 // Steps: fetch and verify the PBS archive; LTO-lower its bitcode libpython with a
 // regenerated inittab; add the glue and the symbol table; run bao (imports bound at the
 // archive's glibc floor); package the stdlib (with .pyc files when a Python of the same
-// version can run on this host); write the registration file. Needs bao with
+// version can run on this host: level 0 only by default, -pyc-optimize 0,1,2 adds the
+// .opt-1.pyc and .opt-2.pyc files that -O and -OO read); write the registration file. Needs bao with
 // -linux-max-symbol-version (bao main after PR #18).
 package main
 
@@ -26,6 +27,8 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/moriyoshi/pythago/internal/pbs"
@@ -46,6 +49,9 @@ type options struct {
 	python, variant, target, release string
 	pbs, llvm, bao, sysroot, sdk     string
 	work, cache, out, pkg, pycPython string
+	pycOptimize                      string // -pyc-optimize, parsed into pycLevels
+	pycLevels                        []int  // optimization levels of the stdlib's .pyc files
+	pycCompiled                      []int  // the levels packStdlib compiled (none without a Python)
 	skipLTO, staticTLS               bool
 	goos, goarch, triple             string
 	mode, cacheRoot, windowsSDK      string
@@ -71,6 +77,7 @@ func main() {
 	flag.StringVar(&o.out, "o", "", "output package directory")
 	flag.StringVar(&o.pkg, "package", "", "Go package name (default: the output directory's base name)")
 	flag.StringVar(&o.pycPython, "pyc-python", "", "python of the same version to compile the stdlib's .pyc files (default: the PBS python if it runs here; none: skip)")
+	flag.StringVar(&o.pycOptimize, "pyc-optimize", defaultPycOptimize, "comma-separated optimization levels to compile the stdlib's .pyc files at: 0 (.pyc, a plain run), 1 (.opt-1.pyc, -O), 2 (.opt-2.pyc, -OO); a level without them compiles each stdlib module from source on import, at every start. 0,1,2 adds about 20 MB")
 	flag.StringVar(&o.mode, "mode", "shared", "shared: translate the PBS install_only libpython shared object (no LLVM with a prebuilt glue object); lto: LTO-lower the PBS full archive's bitcode libpython (needs LLVM)")
 	flag.BoolVar(&o.staticTLS, "static-tls", false, "experimental: put the image's TLS in glibc static TLS at startup when glibc allows it (bao -linux-static-tls); the package's TLSStatic() reports whether it did")
 	flag.BoolVar(&o.skipLTO, "skip-lto", false, "reuse the LTO-lowered libpython.o in the work directory even if its inputs changed")
@@ -109,6 +116,9 @@ func run(o *options) error {
 	}
 	if o.variant != "gil" && o.variant != "freethreaded" {
 		return fmt.Errorf("-variant must be gil or freethreaded")
+	}
+	if o.pycLevels, err = parsePycOptimize(o.pycOptimize); err != nil {
+		return err
 	}
 	switch o.goos {
 	case "linux":
@@ -208,6 +218,35 @@ func (o *options) needLLVM() error {
 	}
 	o.llvmResolved = true
 	return nil
+}
+
+// defaultPycOptimize is -pyc-optimize's default: level 0 only, as before the flag.
+const defaultPycOptimize = "0"
+
+// parsePycOptimize parses -pyc-optimize: distinct levels 0, 1 or 2, comma-separated, in
+// any order. The result is sorted.
+func parsePycOptimize(s string) ([]int, error) {
+	var levels []int
+	for f := range strings.SplitSeq(s, ",") {
+		f = strings.TrimSpace(f)
+		if len(f) != 1 || f[0] < '0' || f[0] > '2' {
+			return nil, fmt.Errorf("-pyc-optimize %q: want levels 0, 1 or 2, comma-separated", s)
+		}
+		if l := int(f[0] - '0'); !slices.Contains(levels, l) {
+			levels = append(levels, l)
+		}
+	}
+	slices.Sort(levels)
+	return levels, nil
+}
+
+// formatLevels formats optimization levels as -pyc-optimize takes them.
+func formatLevels(levels []int) string {
+	s := make([]string, len(levels))
+	for i, l := range levels {
+		s[i] = strconv.Itoa(l)
+	}
+	return strings.Join(s, ",")
 }
 
 // goIdent turns a directory name into a Go package name.

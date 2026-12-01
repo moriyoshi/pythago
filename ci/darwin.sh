@@ -7,14 +7,17 @@
 # macOS builds for arm64 only); glue-update rebuilds them there and copies them back.
 # GitHub Actions runs the same tiers on its macOS runners without ssh (ci/darwin-gha.sh).
 #
-#   PYTHAGO_DARWIN_ARM64_HOST  ssh host for darwin/arm64 (default: dengaku.local)
-#   PYTHAGO_DARWIN_AMD64_HOST  ssh host for darwin/amd64 (default: macbook-pro-2.local)
+#   PYTHAGO_DARWIN_ARM64_HOST  ssh host for darwin/arm64 (no default)
+#   PYTHAGO_DARWIN_AMD64_HOST  ssh host for darwin/amd64 (no default)
 #   PYTHAGO_DARWIN_DIR         directory on the hosts (default: pythago-work, under $HOME)
 #   PYTHAGO_DARWIN_BAO         bao executable on the hosts, passed as PYTHAGO_BAO (default:
 #                              the bao built into pythago-dist)
 #
 #   ci/darwin.sh gil|ft [arm64] [amd64]
 #   ci/darwin.sh glue|glue-update
+#
+# Without architectures, gil and ft run on each architecture whose host is set. An
+# architecture named, or glue's arm64, without its host set is an error.
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 variant=${1:?usage: ci/darwin.sh gil|ft|glue|glue-update [arm64] [amd64]}
@@ -22,14 +25,19 @@ shift
 arches=("$@")
 case $variant in
   glue|glue-update) arches=(arm64) ;;
-  *) [ ${#arches[@]} -gt 0 ] || arches=(arm64 amd64) ;;
+  *)
+    if [ ${#arches[@]} -eq 0 ]; then
+      [ -z "${PYTHAGO_DARWIN_ARM64_HOST:-}" ] || arches+=(arm64)
+      [ -z "${PYTHAGO_DARWIN_AMD64_HOST:-}" ] || arches+=(amd64)
+      [ ${#arches[@]} -gt 0 ] || { echo "set PYTHAGO_DARWIN_ARM64_HOST or PYTHAGO_DARWIN_AMD64_HOST (ssh hosts of the Macs)" >&2; exit 1; }
+    fi ;;
 esac
 dir=${PYTHAGO_DARWIN_DIR:-pythago-work}
 
 for arch in "${arches[@]}"; do
   case $arch in
-    arm64) host=${PYTHAGO_DARWIN_ARM64_HOST:-dengaku.local} ;;
-    amd64) host=${PYTHAGO_DARWIN_AMD64_HOST:-macbook-pro-2.local} ;;
+    arm64) host=${PYTHAGO_DARWIN_ARM64_HOST:?set PYTHAGO_DARWIN_ARM64_HOST (ssh host of the arm64 Mac)} ;;
+    amd64) host=${PYTHAGO_DARWIN_AMD64_HOST:?set PYTHAGO_DARWIN_AMD64_HOST (ssh host of the Intel Mac)} ;;
     *) echo "unknown architecture $arch" >&2; exit 1 ;;
   esac
   printf '== darwin/%s on %s: sync\n' "$arch" "$host" >&2

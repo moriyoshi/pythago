@@ -219,6 +219,17 @@ prebuilt glue for supported ABIs; other cases may need LLVM, which the generator
 fetch. Run `go run ./cmd/pythago-dist -h` in this
 checkout for all options, including local distribution and toolchain overrides.
 
+The embedded standard library has `.pyc` files compiled at optimization level 0. A
+program that runs Python with `-O` or `-OO` (`sys.flags.optimize` 1 or 2) reads only
+`.opt-1.pyc` or `.opt-2.pyc` files, as CPython does, and an image without them compiles
+each standard library module from source when it is imported, at every start: about
+0.13 s (3.13) to 0.19 s (3.14t) more for `import json, asyncio, email.message,
+http.client`. `-pyc-optimize 0,1,2` compiles those levels too, for about 20 MB more in
+the image; list only the levels the program runs at (`-pyc-optimize 2` for a program
+that always runs with `-OO`). Application code in `Config.Files` follows the same rule:
+ship its `.opt-N.pyc` files with it (`python -m compileall -o 0 -o 1 -o 2
+--invalidation-mode checked-hash`).
+
 For Windows, select `windows/arm64` or `windows/amd64` (the latter has not run outside
 the Windows CI jobs). A Windows image is not translated by bao: it is a
 set of files, PBS's `python3XY.dll` with its C runtime DLLs and the standard library's
@@ -235,6 +246,13 @@ multiprocessing has only `spawn`, and with `Config.PythonSignals` off `py` hands
 `asgi`, `wsgi` and `workers` work there too: subprocess pipes are overlapped and served by
 Go's I/O completion port, and a worker accepts on the inherited socket with an overlapped
 `AcceptEx` and serves each connection through the completion port.
+`py.Init` (and `py.Main`) and a worker's `workers.InheritedListener` also work around a
+Winsock record that Go's `syscall.LoadConnectEx` leaves at the first TCP dial (Go 1.26.11
+to 1.27.4; fixed upstream, not yet released): a socket handle that Winsock later takes in
+on the same handle value, such as a `DuplicateHandle` copy passed to Python's
+`socket.socket(fileno=...)`, would fail `getsockname`. The workaround works when it runs
+before the program's first dial, so call `py.Init` (or `InheritedListener`) before
+dialing; it adds about 0.5 ms to `Init` (1 ms in a program that does not import `net`).
 
 Generated images for different targets can coexist in the same package. Generate
 them locally or in CI, or choose to commit them in your own project. An image carries the
@@ -770,8 +788,9 @@ glibc loaders. `ci/gpu.sh gil|ft` exercises PyTorch and, on the GIL build, vLLM 
 NVIDIA GPU, comparing applicable checks with the environment's stock Python.
 `ci/typecheck.sh` type-checks the stubs and the annotated Python sources with a pinned
 mypy (it needs uv). `ci/darwin.sh gil|ft [arm64] [amd64]` syncs the tree to a Mac per architecture over ssh
-(`PYTHAGO_DARWIN_ARM64_HOST`, `PYTHAGO_DARWIN_AMD64_HOST`) and runs the py, aio, asgi
-and wsgi tests there against a darwin image. `ci/darwin.sh glue` checks the darwin glue
+(`PYTHAGO_DARWIN_ARM64_HOST`, `PYTHAGO_DARWIN_AMD64_HOST`; without arguments, on each
+architecture whose host is set) and runs the py, aio, asgi and wsgi tests there against a
+darwin image. `ci/darwin.sh glue` checks the darwin glue
 objects on the arm64 Mac, as `ci/glue.sh` does the Linux ones; in GitHub Actions,
 `ci/darwin-gha.sh` runs the same tiers on the macOS runner itself. `ci/windows-wine.sh
 gil|ft` runs the py, aio, asgi, wsgi and workers tests for windows/arm64 under Wine 11 in

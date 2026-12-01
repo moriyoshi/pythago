@@ -46,6 +46,7 @@
 | `-prebuild-glue DIR` | maintainers: build every glue object into DIR (`glue/prebuilt`), exit |
 | `-static-tls` | experimental: bao `-linux-static-tls`; the package's `TLSStatic()` reports whether it took effect |
 | `-pyc-python PATH` | Python used to compile `.pyc` files (`none` skips) |
+| `-pyc-optimize LEVELS` | optimization levels of the stdlib's `.pyc` files, comma-separated (default `0`; `0,1,2` adds `.opt-1`/`.opt-2`, about 20 MB) |
 | `-release`, `-pbs DIR`, `-work`, `-cache`, `-skip-lto` | release tag, pre-extracted PBS, work and download dirs, reuse the lowered object |
 
 ### Shared mode (default)
@@ -67,7 +68,7 @@ Pipeline (the Go port of the spikes' `build.sh`):
 
 ### Outputs
 - Per target: `register_<os>_<arch>.go`, the bao `.syso`/`.go`/`.s` files, `pythago-dist_<os>_<arch>.json` (manifest: `glibc_floor`, `mode`, ...), `bao-manifest_linux_<arch>.json` (bao's, including `linux_imports_above_version_cap`), and the PBS license notices.
-- The stdlib zip, with `.pyc` files from `compileall --invalidation-mode unchecked-hash` by a same-version host Python.
+- The stdlib zip, with `.pyc` files from `compileall -o <level>... --invalidation-mode unchecked-hash` by a same-version host Python, at the `-pyc-optimize` levels (0 by default).
 - Several targets share one package directory. bao writes to a scratch directory and only that target's files move in, so targets accumulate per GOARCH.
 
 ### Importer (`py/fsimport.go`)

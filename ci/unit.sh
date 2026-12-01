@@ -4,6 +4,7 @@
 #     (PYTHAGO_OTHER_ARCH, ci/lib.sh: run under qemu-user, the default when it can; build
 #     only; or none);
 #   - vet and gofmt;
+#   - cmd/pythago-dist's tests (natively: the test image's interpreter compiles their .pyc files);
 #   - packages py's, aio's, asgi's, wsgi's and workers' tests (embedded stdlib) natively and under
 #     qemu, asgi's again on the loop thread (PYTHAGO_ASGI_LOOP_THREAD=1), package env's tests
 #     (PYTHAGO_TEST_FETCH=1: fetches a stock interpreter);
@@ -48,8 +49,8 @@ vet=$({ go vet "${pkgs[@]}"; [ ${#baovet[@]} -eq 0 ] || go vet -unsafeptr=false 
 fmt=$("$(go env GOROOT)/bin/gofmt" -l py aio asgi wsgi workers internal/httpfield internal/h2raw internal/testwatch internal/arena internal/lease internal/fusion internal/testwheels internal/consoletest env cmd internal/pbs internal/ghrelease internal/tools glue examples)
 [ -z "$fmt" ] || { echo "gofmt: $fmt"; exit 1; }
 
-log "testwatch, arena, fusion, testwheels and fetchwheels tests"
-go test -count=1 ./internal/testwatch ./internal/arena ./internal/fusion ./internal/testwheels ./internal/tools/fetchwheels
+log "testwatch, arena, fusion, testwheels, fetchwheels and pythago-dist tests"
+go test -count=1 ./internal/testwatch ./internal/arena ./internal/fusion ./internal/testwheels ./internal/tools/fetchwheels ./cmd/pythago-dist
 log "env tests"
 PYTHAGO_TEST_FETCH=1 go test -count=1 ./env
 

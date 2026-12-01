@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/moriyoshi/pythago/internal/pbs"
@@ -46,7 +47,11 @@ var stdlibDrop = []string{"test", "idlelib", "tkinter", "turtledemo", "ensurepip
 
 // packStdlib writes the standard library to stdlib_<goos>_<goarch>.zip in the output
 // package: sources, plus unchecked-hash .pyc files under __pycache__ when a Python of the
-// same version can run here (bytecode does not depend on the architecture).
+// same version can run here (bytecode does not depend on the architecture), one per
+// module and level in o.pycLevels, named as importlib's cache_from_source names them
+// (<name>.<tag>.pyc, .opt-1.pyc, .opt-2.pyc). py's importer reads only the file of the
+// running interpreter's level (sys.flags.optimize) and compiles the source, in memory and
+// on every start, where it is missing.
 func packStdlib(o *options, lib, targetPython string, meta pbsMeta) error {
 	stage := filepath.Join(o.work, "stdlib")
 	if err := os.RemoveAll(stage); err != nil {
@@ -99,10 +104,11 @@ func packStdlib(o *options, lib, targetPython string, meta pbsMeta) error {
 		if out, err := exec.Command(python, "-I", "-c", "import sys; print('%d.%d' % sys.version_info[:2])").Output(); err != nil || strings.TrimSpace(string(out)) != meta.version {
 			log.Printf("no Python %s runs here (%s); the stdlib has no .pyc files and compiles on import", meta.version, python)
 		} else {
-			log.Printf("compile .pyc files with %s", python)
-			cmd := exec.Command(python, "-I", "-m", "compileall", "-q", "-j0", "--invalidation-mode", "unchecked-hash", stage)
+			log.Printf("compile .pyc files with %s, optimization levels %s", python, formatLevels(o.pycLevels))
+			cmd := exec.Command(python, compileallArgs(o.pycLevels, stage)...)
 			cmd.Stdout, cmd.Stderr = io.Discard, io.Discard // a few files are syntax-error fixtures
 			cmd.Run()
+			o.pycCompiled = o.pycLevels
 		}
 	}
 
@@ -144,6 +150,16 @@ func packStdlib(o *options, lib, targetPython string, meta pbsMeta) error {
 	st, _ := os.Stat(zipPath)
 	log.Printf("stdlib: %d files, %d MB", files, st.Size()>>20)
 	return nil
+}
+
+// compileallArgs is the command line, after the Python executable, that compiles the
+// .pyc files of the tree dir at the given optimization levels.
+func compileallArgs(levels []int, dir string) []string {
+	args := []string{"-I", "-m", "compileall", "-q", "-j0", "--invalidation-mode", "unchecked-hash"}
+	for _, l := range levels {
+		args = append(args, "-o", strconv.Itoa(l))
+	}
+	return append(args, dir)
 }
 
 func copyFile(src, dst string) error {

@@ -60,7 +60,10 @@ type Config struct {
 	// file system. It defaults to the stdlib registered with [RegisterStdlib], which dist
 	// packages embed, unless Home or PYTHONHOME names an installation on disk. C
 	// extension builds that need Python's headers (torch.compile, JIT kernels) need the
-	// installation on disk.
+	// installation on disk. Its .pyc files are read as Files' are (below): a dist package's
+	// stdlib has them at level 0 only unless pythago-dist ran with -pyc-optimize, so under
+	// -O and -OO each stdlib module is otherwise compiled from source when imported, at
+	// every start.
 	Stdlib fs.FS
 	// Files serves application code, first on sys.path. Modules see virtual paths under
 	// /pythago-fs as __file__; read package data with importlib.resources or
@@ -256,6 +259,7 @@ func start(cfg Config, argv []string) (<-chan error, <-chan int, error) {
 	if state.Load() != stateNew {
 		return nil, nil, errors.New("py: the interpreter was already initialized")
 	}
+	clearConnectExRecord() // Windows, before anything can dial: see connectex.go
 	checkBorrows = cfg.CheckBorrows
 	symtab := cfg.Symtab
 	if symtab == 0 {

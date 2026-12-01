@@ -12,6 +12,8 @@ import (
 	"sync"
 	"syscall"
 	"unsafe"
+
+	"github.com/moriyoshi/pythago/internal/connectex"
 )
 
 // On Windows a worker cannot inherit a descriptor 3, Go has no FileListener there, and
@@ -44,7 +46,17 @@ var (
 const currentProcess = syscall.Handle(^uintptr(0))
 
 // inheritedListener takes the listening socket and starts watching the stop pipe.
+//
+// It first runs the process-wide clear of the Winsock record that Go's
+// syscall.LoadConnectEx leaves (internal/connectex), as package py's Init does: a worker
+// is where a program starts serving, and InheritedListener is meant to be called at the
+// top of main, before the program dials. Nothing in this package needs it (the inherited
+// socket's handle value is taken from the start, accepted sockets are created by Winsock,
+// and their *os.File duplicates never reach Winsock); the application's own sockets that
+// Winsock takes in do. Its error is ignored: it means that Winsock is unusable, which the
+// listener's own calls report.
 func inheritedListener() (net.Listener, error) {
+	connectex.Clear()
 	v := os.Getenv(handlesEnv)
 	os.Unsetenv(handlesEnv)
 	ls, ps, ok := strings.Cut(v, ",")

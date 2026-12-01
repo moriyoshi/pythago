@@ -7040,3 +7040,140 @@ instead of turning the analyzer off, each conversion goes through one helper.
 - **Results:** the fixed test passed 1500 of 1500 locally (500 plain, 500 fusion, 500 plain).
 - **Controls, in a scratch copy of the tree (`.agents-workspace/tmp/ctl-pcr`):** with the `sleep(0)` replaced by `pass`, 16 of 500 failed again with -1; with poll's `o.Close()` of the converted results skipped (`aio/aio.go`, both close sites), the test fails with "100 references to the value leaked in 100 receives".
 - **Carry:** a refcount taken right after an `await` of a task can include the loop's current Handle and its arguments; yield once before counting.
+
+## 2026-12-01 — tackle-todos round 15: stale CI items closed, `ci/darwin.sh` without host defaults, `-pyc-optimize`, a process-wide LoadConnectEx clear
+
+- **Context:** after CI runs 46567835049 (01da81a) and 46589854319 (58ebf58) went green on every job, the TODO sweep. Source TODO/FIXME comments: none. The user chose three items: `ci/darwin.sh`'s host names, the LoadConnectEx mitigation and the -O pycs flag (not: the aio buffer-object count).
+- **Closed as settled by those two runs (TODO):** native amd64 runs (GitHub's ubuntu-26.04, windows-2025 and macos-26-intel run amd64 natively), the c85fb11 GitHub Actions fixes, "Windows CI jobs have not run" (M5), the 2026-11-21 CI follow-ups, the Windows wheel tests on arm64 and Server Core (`ci/windows-run.ps1` fails without the wheels, so passing means they ran), and the darwin GitHub jobs. The "not copied from stock" sendfile note now says GoEventLoop aborts like the proactor by default on server editions. The Docker start step found the service already running in both runs (`docker service: Running`), so its start path is still unexercised.
+- **`ci/darwin.sh`:** no host defaults (they named the user's machines). `PYTHAGO_DARWIN_ARM64_HOST` and `PYTHAGO_DARWIN_AMD64_HOST` have no default; without architectures, gil and ft run on each one whose host is set, and an architecture named (or glue's arm64) without its host is an error (`${VAR:?...}`). With the Intel Mac gone, leaving its variable unset leaves amd64 out. Checked with stub `ssh`/`rsync` on PATH: none set (error), arm64 only (arm64), arm64 only with `amd64` named (error), both (both), glue (arm64). README says so. The JOURNAL's older entries still name the hosts (28 lines); left for the user, the journal being append-only.
+- The two agents' entries follow.
+
+## 2026-12-01 — `pythago-dist -pyc-optimize` compiles the stdlib's .opt-1/.opt-2 pycs, so -O/-OO no longer compile the stdlib at every start
+
+- **Context:** the user approved the round 11 TODO item: since round 11, `Config.Files` and the stdlib mount read only the `.opt-N` pyc of the running level under -O/-OO, and the dist compiled level 0 only. Constraint: the default image stays unchanged. Go 1.26.11, PBS 20261110 (CPython 3.13.18 and 3.14.10t), linux/arm64 host (Cortex-X925/A725).
+- **Audit (before the code):**
+  - `cmd/pythago-dist` `packStdlib` (`stdlib.go`) stages the stdlib (tests, idlelib, tkinter, ensurepip, site-packages, `__pycache__`, `*.so` and so on dropped), runs `python -I -m compileall -q -j0 --invalidation-mode unchecked-hash <stage>` with the target's PBS python, or this host's stock PBS python of the same version for a cross or Windows target (`hostPython`), or `-pyc-python`; it skips the pycs when no such Python runs. Errors are ignored (a few syntax-error fixtures). Then it zips the stage, every entry stored. All three paths (shared, lto, windows) call it. pythago-dist has no Go API besides its flags, and packs no application files: `Config.Files` is the user's own `fs.FS`.
+  - The stdlib zip is mounted at `/pythago-fs/lib/python3.X` and imported through the same `GoFSLoader` as `Config.Files`. `get_code` reads only `__pycache__/<name>.<tag>[.opt-N].pyc` for `sys.flags.optimize` (no fallback to another level, no `sys.pycache_prefix`); a missing or invalid pyc means `compile(source, path, "exec", dont_inherit=True)`, in memory, at every start; nothing is written.
+- **Design:**
+  - Flag `-pyc-optimize LEVELS`: distinct levels 0, 1, 2, comma-separated, any order (`0,1,2`, `2`), default `0`. Each level becomes one compileall `-o` (`compileallArgs`). Rejected: a boolean (`-pyc-opt`), which cannot leave level 0 out for a program that always runs with -OO; compileall's `--hardlink-dupes`, which means nothing in a zip.
+  - The default command line gains `-o 0`, which names the same files (compileall's default level is the interpreter's own, 0 under `-I`). Checked: HEAD's and the new pythago-dist give byte-identical 3.13 images with the same `-work`. For 3.14t, 1 to 3 stdlib pycs differ between any two runs, HEAD's against HEAD's as much as against the new one (marshal FLAG_REF bits), so it is unchanged up to that pre-existing nondeterminism (TODO).
+  - The manifest (`pythago-dist_<goos>_<goarch>.json`) records `"pyc_optimize": "0,1,2"` only when the levels compiled are not the default, so a default manifest is unchanged.
+  - `Config.Files`: nothing to pack; `Config.Stdlib`'s doc now says how its pycs are read and that a default dist stdlib compiles under -O/-OO.
+- **Tests:**
+  - `cmd/pythago-dist/stdlib_test.go` (new, and now in `ci/unit.sh`, natively; no cmd test ran in CI before). Its binary embeds the test image and, started with `PYTHAGO_PYTHON_EXECUTABLE` naming itself, is the Python that packStdlib runs compileall with (`-j0` works there). `TestPackStdlibPycOptimize` packs a fixture tree (two modules with a docstring, `D = int(__debug__)` and an `assert False` that sets A, a syntax error, dropped entries) at `0` (the default), `0,1,2` and `2,1`; checks the zip's entries exactly; then a child at levels 0, 1 and 2 serves the zip as `Config.Files` and reports D, A, the docstring and whether `builtins.compile` was called for the module. Wanted: bytecode of the child's level, from the pyc where the zip has that level and compiled otherwise. `TestParsePycOptimize` also pins the default compileall command line.
+  - `py/stdlibpyc_test.go` `TestStdlibPycOptimize`: the registered stdlib zip's pyc levels must be `PYTHAGO_TEST_PYC_OPTIMIZE` (default `0`), every module with a pyc must have one at each of those levels, and a child at each level importing `json, asyncio, email.message, http.client` must compile none of the modules it loads from the zip where the image has that level, and every one where it does not (81 modules on 3.13, 103 on 3.14t).
+  - Results: both pass on the shared ft test image; on r15o images built with `-pyc-optimize 0,1,2` (3.13 and 3.14t), `TestStdlibPycOptimize` passes with `PYTHAGO_TEST_PYC_OPTIMIZE=0,1,2` (0 compiled at every level) and fails without it (`the stdlib has .pyc files at levels "0,1,2" (534 modules), want "0"`).
+- **Controls (scratch copies, `.agents-workspace/tmp/r15o/ctl/`, gil image):**
+  - C1, the option ignored in the tool (compileallArgs passes `-o 0` only): `TestPackStdlibPycOptimize/0,1,2` and `/2,1` fail `zip entries: ... want ... optmod.cpython-313.opt-1.pyc ...`; an image built by that tool with `-pyc-optimize 0,1,2` fails the unchanged `TestStdlibPycOptimize` with `the stdlib has .pyc files at levels "0" (534 modules), want "0,1,2"`.
+  - C2, level-0 bytecode written under the `.opt-N` names: `-pyc-optimize 0,1,2, child [-O], optmod: got "1 1 1 0 GoFSLoader", want "0 0 1 0 GoFSLoader" (D A doc compiled loader)`.
+  - C3, `GoFSLoader` reading the plain pyc at every level (round 11's bug): `TestStdlibPycOptimize` fails `level 1, which the image has no .pyc files for: 0 of 81 modules compiled; want all (no other level's .pyc is read)`, and `TestPackStdlibPycOptimize/0` fails `child [-O], optmod: got "1 1 1 0 GoFSLoader", want "0 0 1 1 GoFSLoader"`.
+- **Measurements** (linux/arm64, Go 1.26.11, PBS 20261110, shared mode; `.agents-workspace/tmp/r15o/bench.py`: `pyrun` binaries built against each image, `taskset -c 5-9` and again `15-19`, the 12 configurations interleaved, 20 rounds after 2 warm-up rounds; "import" is `time.perf_counter` around `import json, asyncio, email.message, http.client` inside the process, "wall" the whole process; medians, cores 15-19):
+
+  | | stdlib zip | pyrun binary | import, plain | import, -O | import, -OO | wall, plain | wall, -O |
+  |---|---|---|---|---|---|---|---|
+  | 3.13 default | 20.9 MB | 54.6 MB | 17.0 ms | 131.6 ms | 128.9 ms | 42.8 ms | 201.1 ms |
+  | 3.13 `0,1,2` | 40.9 MB | 74.5 MB | 17.0 ms | 17.0 ms | 16.6 ms | 44.1 ms | 43.4 ms |
+  | 3.14t default | 22.2 MB | 56.9 MB | 25.7 ms | 188.0 ms | 185.2 ms | 50.8 ms | 227.7 ms |
+  | 3.14t `0,1,2` | 43.7 MB | 78.4 MB | 26.5 ms | 26.6 ms | 26.0 ms | 53.6 ms | 53.8 ms |
+
+  Cores 5-9 gave the same picture (3.13 -O import 134.0 vs 17.6 ms, 3.14t 193.4 vs 28.0 ms). A plain run of a `0,1,2` image is 1 to 4 ms slower in wall time (twice the zip entries for Init to index, a larger binary), with the same import time. The -O wall time of a default image exceeds its import time by about 160 ms: the modules imported at start-up (site and its imports) are compiled too.
+  - Commands: `pythago-dist [-pyc-optimize 0,1,2] -python 3.13 | -python 3.14 -variant freethreaded -target linux/arm64 -package testimage -work <r15o>/work/<name> -o <r15o>/img/<name>`, a go.work per image (repo + image module), `go build -o <r15o>/bin/pyrun-<name> ./internal/tools/pyrun`, `CORES=15-19 python3 -I bench.py 20`.
+- **Carry:** a stdlib or `Config.Files` tree only helps the optimization levels it has pycs for; py never reads another level's. An image for a program run with -O/-OO needs `-pyc-optimize` with that level.
+
+## 2026-12-01 — LoadConnectEx's Winsock record is cleared process-wide at py.Init and in a worker's InheritedListener; it can be cleared only before the process's first ConnectEx use
+
+- **Context:** the user approved a process-wide mitigation (TODO "py/workers: the
+  LoadConnectEx record in real programs") for the record Go's `syscall.LoadConnectEx`
+  (Go 1.26.11 to 1.27.4) leaves: it closes its probe socket with `CloseHandle`, so ws2_32
+  keeps its record at that handle value, and a socket Winsock later takes in on that value
+  fails getsockname (WSAEINVAL / WSAEFAULT). Fixed upstream in `00be0f2640a1`, in no
+  release. `workers` does not import `py`.
+- **Design:** `internal/connectex` (Windows: `Clear`, a `sync.OnceValue`; elsewhere a
+  no-op): WSAStartup (LoadConnectEx caches its first error for good, and `py` does not
+  import `net`, whose init would call it), `syscall.LoadConnectEx`, then 16 IPv4 sockets
+  opened and closed with closesocket. Called from `py`'s `start` (Init and Main) as its
+  first step after the state check (`clearConnectExRecord()` in `py/connectex.go`, one line
+  in `py/runtime.go`), and from `workers`' Windows `inheritedListener` (only when the
+  process is a worker). Not in `Spawn`: the supervisor only passes copies on and runs no
+  application code. Nothing in `workers` itself needs it (the inherited socket's value is
+  taken from process start, accepted sockets are Winsock-created, and their `*os.File`
+  duplicates never reach Winsock); the application's sockets do. Its error is ignored by
+  both callers (it means Winsock is unusable, which the program's own socket calls report);
+  the workers test binary's init still fails on it. The workers tests' own copy
+  (`export_windows_test.go` `ClearConnectExRecord`) is gone; their init calls
+  `connectex.Clear`.
+- **Audit (native Windows 11, 16 logical CPUs, go1.26.11; 10 fresh processes per
+  scenario; scratch programs in `.agents-workspace/tmp/r15w/audit/`):**
+  - Clear before the first ConnectEx use: LoadConnectEx runs inside it, and no record is
+    left, 30 of 30 (then a refused dial, an accept and dial, a dial with keep-alive off).
+  - **A default `net.Dial` that is the process's first keep-alive setup clears its own
+    record:** net's `internal/syscall/windows.initTCPKeepAlive` (a `sync.OnceFunc`) opens a
+    socket with WSASocket and closes it with closesocket, and it lands on the value
+    LoadConnectEx just freed. Seen with `internal/poll.ConnectExFunc` hooked (scratch,
+    `-checklinkname=0`): the record is there right after LoadConnectEx inside the dial
+    (`in dial (socket 0x198): located 0x1a0`) and gone after it (`after dial: located 0x0`);
+    a lone first dial left none in 10 of 10.
+  - The record survives a first dial with keep-alive off (10 of 10, free), a dial after an
+    accepted connection (net sets keep-alive on accepted connections, so the probe already
+    ran: 7 of 10; 3 free, 4 held under a live Event), and a refused dial (after thread
+    churn, held under an IRTimer, 9 of 10). That is a server that later dials: asgi with
+    an outgoing GoEventLoop connection.
+  - Clear after such a dial: accept, dial, clear left 3 of 10; accept, dial, churn, clear
+    5 of 10; refused, churn, clear 10 of 10 (9 held). The clear only takes free values;
+    a record under a live object comes back when that object closes. So the mitigation is
+    for programs that call `py.Init` (or `InheritedListener`) before they dial, which is
+    the documented order.
+  - The handle free list is LIFO across CPUs: LoadConnectEx on CPU 0 and a copy on CPU 3
+    still landed on the probe's value, 10 of 10.
+  - Python's `socket.fromshare` (same process, 8 shares) never landed on the record's value
+    (6 of 6 runs, with the value first or second on the free list): taking in a share
+    allocates and frees another handle first. `socket.socket(fileno=h)` on a
+    DuplicateHandle copy does inherit it (`OSError(22, ..., 10022)`), so the py test uses
+    that.
+  - Without the sockets (control 3 below) `py.Init`'s own work hides the record rather
+    than clearing it: scanning every handle after Init found it under the image cache's
+    lock file (`...\pythago\image-<id>.lock`, getsockopt SO_TYPE answering 1 from the
+    record).
+- **Tests:** py `TestInitClearsConnectExRecord` (`py/connectex_windows_test.go`, fresh
+  child per mode): after Init, Python takes in one DuplicateHandle copy of a Go IPv6
+  listener with `socket.socket(fileno=h)` before any ConnectEx use (a reference: it skips
+  if that fails), then Go makes the first ConnectEx use ("load": `syscall.LoadConnectEx`;
+  "dial": `net.Dialer{KeepAlive: -1}`) and 8 more copies, held; Python takes each in and
+  calls getsockname. workers `TestConnectExRecordCleared` gained an "inherited" mode (the
+  probe makes itself a worker of itself and calls `InheritedListener`, then LoadConnectEx,
+  then 8 copies).
+- **Wine:** the first version of the py test, without the reference, failed both Wine
+  tiers: `load: failed 8 OSError(10038, 'Windows Error 0x2736', None, 10038, None)`. Under
+  Wine 11 a DuplicateHandle copy of a socket cannot be taken in at all (WSAENOTSOCK), record
+  or not, so the test now skips there, as workers' does when LoadConnectEx leaves no
+  record.
+- **Controls (scratch tree `.agents-workspace/tmp/r15w/tree`, native Windows, 10 runs
+  each):** py call removed: py gil 10 of 10 fail, py ft 10 of 10 fail
+  (`load: failed 1 OSError(22, '...', None, 10022, None); want no copy that Python takes
+  in failing`, the same for dial); workers call removed: 10 of 10 fail (`after
+  InheritedListener: failed 1 An invalid argument was supplied.`); Clear without its
+  sockets: workers 10 of 10 fail (`after connectex.Clear: failed 1 ...`), py 10 of 10 pass
+  (Init hides the record under its lock file, above): the py test holds the call, the
+  workers test holds the clear itself. Unmodified: py gil 10/10, py ft 10/10, workers
+  10/10 pass.
+- **Cost (QueryPerformanceCounter, 30 fresh processes, native Windows 11):** in a program
+  without `net` (medians of two 30-run sets): WSAStartup 0.58 ms, LoadConnectEx 0.30 ms, 16
+  sockets 0.15 to 0.16 ms, total 1.03 to 1.06 ms. In the py test binary (imports `net`, so WSAStartup is already
+  done): Clear median 0.49 ms (0.46 to 0.51, 20 runs) against Init's median 17.4 ms.
+  LoadConnectEx's share is moved, not added, in a program that dials anyway.
+- **Windows tiers (HEAD 58ebf58 plus this change only, `.agents-workspace/tmp/r15w/clean`):**
+  native Windows 11 amd64 `ci/windows.sh gil` and `ft` passed twice each (before and after
+  the Wine fix to the py test; 5m41s and 6m02s); `ci/windows-wine.sh gil` and `ft` (Wine
+  11, windows/arm64) passed after it (11m27s, 13m37s). Not run: `ci/unit.sh` (another
+  agent tests against `.work/testimage`); Linux `go vet` and `go test` of `internal/connectex`,
+  `py` and `workers` passed in the shared tree.
+- **Carry:**
+  - A Winsock workaround keyed on handle values works only at a point where the freed
+    value is known to be on top of the free list; once other code has run, the value may be
+    held by any object, and closing a guessed value is never safe.
+  - Go's net creates and closes probe sockets of its own (keep-alive options), which can
+    hide or clear such records by chance: test with keep-alive off or with
+    `syscall.LoadConnectEx` directly, never with a default first dial alone.
+  - `internal/connectex` goes once the minimum Go contains `00be0f2640a1`.
+
+- **Round 15 gate (2026-12-01, the whole round's tree):** `ci/unit.sh` gil and ft (1453 s, 1436 s; the new `cmd/pythago-dist` tests included), `ci/windows.sh` gil and ft (Windows 11; 341 s, 363 s), `ci/windows-wine.sh` gil and ft (652 s, 734 s) and `ci/darwin.sh` gil and ft (arm64 only, with only `PYTHAGO_DARWIN_ARM64_HOST` set; 313 s, 318 s) passed, with no failing test in any log.

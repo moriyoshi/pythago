@@ -6,6 +6,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"slices"
 )
 
 // emit writes the registration file, a manifest and the PBS license notices.
@@ -59,6 +60,10 @@ func writeManifest(o *options, meta pbsMeta) error {
 	}
 	if meta.glibcFloor != "" {
 		fields["glibc_floor"] = meta.glibcFloor
+	}
+	if o.pycCompiled != nil && !slices.Equal(o.pycCompiled, []int{0}) {
+		// Only when not the default: the levels the stdlib has .pyc files for.
+		fields["pyc_optimize"] = formatLevels(o.pycCompiled)
 	}
 	manifest, _ := json.MarshalIndent(fields, "", "  ")
 	return os.WriteFile(filepath.Join(o.out, "pythago-dist_"+o.goos+"_"+o.goarch+".json"), append(manifest, '\n'), 0o644)

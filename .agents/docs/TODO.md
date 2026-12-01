@@ -92,11 +92,12 @@ Open items, moved from the "Open items" section of `JOURNAL.md` on 2026-11-17. R
   backed by Go's crypto, for where the native wheel cannot load (C extensions on macOS are
   not supported yet; Windows) and alongside Go-side TLS. Scope and API coverage to be
   decided. — *source: user, 2026-11-17*
-- [ ] **Native amd64 hardware runs** (CI): amd64 has only run under qemu.
+- [x] **Native amd64 hardware runs** (CI): done; GitHub Actions runs the amd64 tests natively
+  (`ubuntu-26.04`, `windows-2025`, `macos-26-intel`) and passed in runs 46567835049 (01da81a) and 46589854319 (58ebf58), every job green.
 - [ ] **GitHub Actions:** `ci` failed on every job of c85fb11: anonymous api.github.com
   calls got 403 (shared-runner rate limit) and `go: downloading` lines counted as vet
   findings. Fixed in the tree (token to api.github.com only, `permissions: contents: read`,
-  `go mod download` before vet), unverified until the next push. `gpu-nightly` waits for a
+  `go mod download` before vet), verified (runs 46567835049 (01da81a) and 46589854319 (58ebf58), every job green). Left: `gpu-nightly` waits for a
   `[self-hosted, linux, gpu]` runner, which is not registered. — *source: journal 2026-11-17, tackle-todos*
 - [ ] **M5 rest:** darwin C extensions (done 2026-11-18, startup cost open), then Windows (pure Python first; bao rejects bigobj
   COFF, so count the lowered `libpython.obj`'s sections first). darwin pure Python passes
@@ -111,9 +112,9 @@ Open items, moved from the "Open items" section of `JOURNAL.md` on 2026-11-17. R
     there): check on Windows itself. Still open after the native amd64 runs (2026-11-29):
     there `os.Symlink` needs Developer Mode or an elevated process, so the sub-case is
     skipped too (only the outside path and `../` are refused);
-  - Windows CI jobs (windows-11-arm, windows-2025, Server Core on windows-2025) are
-    written but have not run: they need a push. (windows/amd64 itself passes natively since
-    2026-11-29: `ci/windows.sh gil|ft` on a Windows 11 24H2 host, fusion passes included);
+  - (done 2026-12-01: the Windows CI jobs, windows-11-arm, windows-2025 and Server Core on
+    windows-2025, pass: runs 46567835049 (01da81a) and 46589854319 (58ebf58), every job green. windows/amd64 also passes natively since 2026-11-29,
+    `ci/windows.sh gil|ft` on a Windows 11 24H2 host, fusion passes included);
   - (done 2026-11-29: a real console Ctrl+C reaches os/signal with `PythonSignals` off:
     asgiserve and wsgiserve, single and `-processes 2`, stop on one Ctrl+C typed into their
     console, natively on windows/amd64; workers `TestConsoleCtrlC`);
@@ -129,11 +130,26 @@ Open items, moved from the "Open items" section of `JOURNAL.md` on 2026-11-17. R
   the reproducer and analysis to #55015 (draft:
   `.agents-workspace/tmp/r11f/upstream-55015-comment.md`). — *source: journal
   2026-11-29, round 11*
-- [ ] **-O startup compiles the stdlib (2026-11-29, round 11):** `Config.Files` and the
-  stdlib importer now read only `.opt-N` pycs under -O/-OO, and `pythago-dist` compiles
-  level 0 only, so `import json, asyncio, email.message, http.client` takes 0.23 s with
-  -O against 0.05 s (3.14t). Option for the user: `compileall -o 0 -o 1 -o 2` in
-  `cmd/pythago-dist` (about 20 MB more in the image), perhaps as a flag.
+- [x] **-O startup compiles the stdlib (2026-11-29, round 11):** done 2026-12-01 (round 15):
+  `pythago-dist -pyc-optimize 0,1,2` (default `0`, the default image unchanged) adds the
+  `.opt-1`/`.opt-2` pycs, +20 MB (3.13) / +21.5 MB (3.14t); `import json, asyncio,
+  email.message, http.client` under -O then takes 17 ms / 27 ms instead of 132 ms /
+  188 ms. — *source: journal 2026-12-01, `-pyc-optimize`*
+- [ ] **3.14t stdlib pycs are not byte-reproducible (2026-12-01, found in round 15):**
+  two dist runs of the same 3.14t image differ in 1 to 3 stdlib pycs (pdb, pydoc,
+  typing, urllib.request, pathlib: marshal's FLAG_REF bits and the ref indices after
+  them), with HEAD's pythago-dist as with the new one; 3.13 is byte-identical. Also, every
+  pyc's `co_filename` is the absolute path of the work directory's stage
+  (`<work>/stdlib/...`), so the image depends on `-work` (py's loader replaces the name
+  at load, so nothing sees it at run time). If reproducible images matter: compile with
+  `-j1`/`PYTHONHASHSEED`, check whether 3.14t's marshal is stable at all, and compile with
+  `compileall -d` (or `-s`/`-p`) so the stage path does not end up in the bytecode.
+- [ ] **Decide whether the test image uses `-pyc-optimize 0,1,2` (2026-12-01, round 15):**
+  the unit tier builds the default image, so `py`'s `TestStdlibPycOptimize` sees levels
+  1 and 2 only through their absence (every module compiled). With
+  `PYTHAGO_DIST_ARGS=-pyc-optimize 0,1,2` and `PYTHAGO_TEST_PYC_OPTIMIZE=0,1,2` it checks
+  the read side as well (done by hand in round 15), at about 20 MB more in every test
+  binary. User decision.
 - [x] **asgi `TestCloseDuringShutdown` raced in loop-thread mode (2026-11-29, round 12
   gate, ft amd64 under qemu):** fixed in the test. It logged "Waiting for 1 running
   task(s)", not 2: `startSleep` waited for Go to register the request
@@ -193,7 +209,7 @@ Open items, moved from the "Open items" section of `JOURNAL.md` on 2026-11-17. R
   with cdb on the host (`ws2_32!DSOCKET::AssociateSocketHandle`, `closesocket`,
   `CloseHandle` breakpoints): the failing value's only socket close was
   `syscall.LoadConnectEx.func1`'s CloseHandle. The workers tests now run
-  `ClearConnectExRecord` before any test dials (LoadConnectEx, then 16 sockets opened and
+  `ClearConnectExRecord` (since round 15, `internal/connectex.Clear`) before any test dials (LoadConnectEx, then 16 sockets opened and
   closed, which take the freed values and replace the record; fixed upstream in
   `00be0f2640a1`, not yet released).
   `TestConnectExRecordCleared`
@@ -206,15 +222,25 @@ Open items, moved from the "Open items" section of `JOURNAL.md` on 2026-11-17. R
   #73696, #77611, #75282, #78066, and the WSASendMsg/WSARecvMsg loader too) is not in
   go1.26.11 or go1.27.4. golang/go#83503, filed 2026-11-30 from this session without the
   user asking, was a duplicate that wrongly said tip has the bug; closed the same day
-  (user's go-ahead) with a comment pointing to the fix. `ClearConnectExRecord` can go
-  once the minimum Go contains `00be0f2640a1`.
-- [ ] **py/workers: the LoadConnectEx record in real programs (2026-11-30, user decision):**
-  any program that dials and later takes in a socket copy on Windows can hit it, e.g.
-  Python's `socket.fromshare` (WSASocket from protocol info; multiprocessing passes
-  sockets this way) in a py program that used `net.Dial`. A worker's inherited listener
-  cannot (its handle value is taken from the start). A process-wide mitigation like
-  `ClearConnectExRecord` at `py.Init` or in workers is possible; it must call WSAStartup
-  first, or LoadConnectEx keeps a WSANOTINITIALISED error for good.
+  (user's go-ahead) with a comment pointing to the fix. `internal/connectex` (and its
+  calls in `py` and `workers`) can go once the minimum Go contains `00be0f2640a1`;
+  workers' `TestConnectExRecordCleared` skips once LoadConnectEx leaves no record.
+- [x] **py/workers: the LoadConnectEx record in real programs (2026-11-30, user decision;
+  done 2026-12-01, round 15):** `internal/connectex.Clear` (Windows; a no-op elsewhere;
+  once per process: WSAStartup, LoadConnectEx, then 16 sockets opened and closed with
+  closesocket) now runs at the start of `py.Init`/`py.Main` (`start` in `py/runtime.go`,
+  through `py/connectex.go`) and of a worker's `InheritedListener`; the workers tests'
+  `ClearConnectExRecord` copy is gone. It works only before the process's first ConnectEx
+  use; a program that dials before `py.Init` keeps a record that the clear reaches about
+  half the time at best (journal 2026-12-01). Python's `socket.fromshare` was not seen to
+  inherit the record (6 of 6); `socket.socket(fileno=h)` on a DuplicateHandle copy does.
+  Tests: py `TestInitClearsConnectExRecord`, workers `TestConnectExRecordCleared`
+  ("inherited" mode added).
+- [ ] **LoadConnectEx record when a program dials before `py.Init` (2026-12-01, user
+  decision):** the clear at Init cannot reliably reach a record left earlier (journal
+  2026-12-01). Running `connectex.Clear` from a package `init` of `py` would cover it at
+  about 0.5 ms (1 ms without `net`) per process start of every Windows program that
+  imports `py`, including multiprocessing children; not done.
 - [x] **workers on native Windows: accepted connections closed with `CloseHandle` left
   Winsock's record of the socket (2026-11-29, round 12):** fixed. A later socket Winsock
   takes in on the same handle value inherited it, so getsockname on a copy of a fresh
@@ -229,10 +255,11 @@ Open items, moved from the "Open items" section of `JOURNAL.md` on 2026-11-17. R
 - [ ] **darwin/amd64 has no host (2026-11-30):** the Intel Mac died (disk failure, user).
   `ci/darwin.sh gil|ft` without arguments still tries both architectures: run it with
   `arm64` until there is a replacement. darwin glue objects (amd64 included) are built and
-  checked on the arm64 Mac, unaffected. darwin/amd64 tests now rely on the GitHub Actions
-  `macos-26-intel` job, unverified until a push (see "darwin in GitHub Actions"). User
-  decisions: a replacement host, or dropping amd64 from `ci/darwin.sh`'s default (and its
-  host-name defaults, which the no-host-names rule wants gone anyway).
+  checked on the arm64 Mac, unaffected. darwin/amd64 tests rely on the GitHub Actions
+  `macos-26-intel` job, which passes (runs 46567835049 (01da81a) and 46589854319 (58ebf58), every job green). Done 2026-12-01 (round 15, user's choice):
+  `ci/darwin.sh` has no host defaults; without architectures it runs on each one whose
+  `PYTHAGO_DARWIN_*_HOST` is set, so a dead Mac is left out by not setting its host. Left
+  (user decision): a replacement host.
 - [x] **GitHub Actions failures (2026-12-01, runs 46391375862 for b07bee7 and 46433112781
   for 8e548fc; the last green run was 2026-11-21, and the commits in between were never
   run):**
@@ -591,7 +618,9 @@ Added by good-sleep on 2026-11-17 (journal Work summary, 2026-11-14 to 11-17):
     cancel tested natively on Windows. `TestWriteBufferLimits`; controls in
     `.agents-workspace/tmp/r14a/control.sh`.
   - [ ] Not copied from stock, by design: cancelling the proactor's TransmitFile aborts the
-    connection (ConnectionAbortedError, winerror 1236); GoEventLoop's stays usable. After
+    connection (ConnectionAbortedError, winerror 1236); GoEventLoop's stays usable on client
+    editions and with `set_sendfile_buffered(True)`, and aborts too by default on server
+    editions, where Go uses TransmitFile (corrected 2026-12-01, journal windows-2025). After
     shutdown the proactor's TransmitFile fails with winerror 22 (PermissionError), Go's
     falls back to a send and gives WSAESHUTDOWN (BrokenPipeError): matching it would need
     TransmitFile outside the netpoller. Unix stock's `os.lseek` behind a BufferedReader
@@ -641,7 +670,8 @@ Added by good-sleep on 2026-11-17 (journal Work summary, 2026-11-14 to 11-17):
 - [x] **`runThread` vs the earlier keep design (2026-11-21): keep `runThread`** (the
   user's decision). Do threads stay alive (pyreqwest); a Python thread's OS thread exits
   at its end, as with libc. — *source: journal 2026-11-21, `runThread` kept*
-- [ ] **CI follow-ups (2026-11-21):** the next run must show:
+- [x] **CI follow-ups (2026-11-21):** done 2026-12-01: every item below passed in runs 46567835049 (01da81a) and 46589854319 (58ebf58), every job green
+  (the Wine `TestPyreqwestThreads` error has not recurred). The next run must show:
   - windows/arm64 `TestTLS` passing (echo pattern fixed);
   - darwin amd64 `TestIOProxyConcurrent` passing (peak in-flight check);
   - `TestThreadStateFreedAtThreadExit`: failed on Windows only, twice (arm64 gil in run
@@ -676,7 +706,9 @@ Added by good-sleep on 2026-11-17 (journal Work summary, 2026-11-14 to 11-17):
   `ci/typecheck.sh` in GitHub Actions (it needs uv and network access); a LICENSE copy in
   `typing/`, since the sdist carries none; checking with pyright too (only mypy 2.4.1 is
   run). — *source: journal 2026-11-21, type annotations and types-pythago*
-- [ ] **Native Windows CI runs the wheel tests for the first time:** pyreqwest and pyzmq
+- [x] **Native Windows CI runs the wheel tests for the first time:** done 2026-12-01: the
+  arm64 and Server Core jobs pass with the wheels (runs 46567835049 (01da81a) and 46589854319 (58ebf58), every job green; `ci/windows-run.ps1` fails when
+  the wheels are missing). pyreqwest and pyzmq
   passed only under Wine arm64 (pyzmq skipped there: libzmq's `mrs pmccntr_el0` is an
   illegal instruction under Wine, stock CPython too). The amd64 and arm64 runners, and
   Server Core, are untested with the wheels. (2026-11-29: both pass natively on
@@ -689,8 +721,8 @@ Added by good-sleep on 2026-11-17 (journal Work summary, 2026-11-14 to 11-17):
   2026-11-21), but an app that first imports such an extension on a Python thread (an
   ASGI worker, then `Server.Close` and a new server) still hits it. Report to pyreqwest
   (or mimalloc) if the user wants. — *source: journal 2026-11-21, wheel tests*
-- [ ] **darwin in GitHub Actions:** jobs `darwin` (macos-26, macos-26-intel; gil, ft)
-  and `darwin-glue` added 2026-11-18 via `ci/darwin-gha.sh`; unverified until a push
+- [x] **darwin in GitHub Actions:** done 2026-12-01: `darwin` (macos-26, macos-26-intel;
+  gil, ft) and `darwin-glue` pass (runs 46567835049 (01da81a) and 46589854319 (58ebf58), every job green). Added 2026-11-18 via `ci/darwin-gha.sh`
   (`darwin-glue`'s SDK comes from Xcode, the prebuilt's from the Command Line Tools).
   — *source: journal 2026-11-18, darwin tiers get GitHub Actions jobs*
 - [ ] **AOT-translated small extensions** (only if pursued): ask the bao agent for .so delinking with per-component namespaces, deferred constructors and C++ unwinding. — *source: "Spike conclusions" / Dependencies on bao*
