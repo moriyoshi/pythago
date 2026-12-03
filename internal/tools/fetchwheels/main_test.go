@@ -29,6 +29,12 @@ var files = []string{
 	"both-1.0-cp312-abi3-manylinux_2_28_aarch64.whl",   // the stable ABI
 	"glibc-1.0-cp313-cp313-manylinux_2_17_aarch64.whl", // the newest glibc that fits
 	"glibc-1.0-cp313-cp313-manylinux_2_28_aarch64.whl", // wins
+	"pyzmq-27.3.0-cp315-cp315t-manylinux_2_26_aarch64.manylinux_2_28_aarch64.whl",
+	"pyreqwest-0.15.1-cp315-cp315-manylinux_2_17_aarch64.manylinux2014_aarch64.whl",
+	"stable-1.0-cp315-abi3t-manylinux_2_17_aarch64.whl",     // only abi3t: 3.15t and later
+	"dual-1.0-cp315-abi3.abi3t-manylinux_2_17_aarch64.whl",  // both stable ABIs
+	"dual-1.0-cp315-cp315t-manylinux_2_17_aarch64.whl",      // ABI-specific beats it
+	"older-1.0-cp312-abi3.abi3t-manylinux_2_17_aarch64.whl", // an older stable ABI
 }
 
 func pick(t *testing.T, tg target, prefix string) string {
@@ -65,6 +71,18 @@ func TestChoice(t *testing.T) {
 		{"3.14", "freethreaded", "windows/amd64", "pure-", "pure-1.0-py3-none-any.whl"},
 		{"3.13", "", "linux/arm64", "both-", "both-1.0-cp313-cp313-manylinux_2_17_aarch64.whl"},
 		{"3.13", "", "linux/arm64", "glibc-", "glibc-1.0-cp313-cp313-manylinux_2_28_aarch64.whl"},
+		{"3.15", "", "linux/arm64", "pyzmq-", "pyzmq-27.3.0-cp312-abi3-manylinux_2_26_aarch64.manylinux_2_28_aarch64.whl"},
+		{"3.15", "freethreaded", "linux/arm64", "pyzmq-", "pyzmq-27.3.0-cp315-cp315t-manylinux_2_26_aarch64.manylinux_2_28_aarch64.whl"},
+		{"3.15", "", "linux/arm64", "pyreqwest-", "pyreqwest-0.15.1-cp315-cp315-manylinux_2_17_aarch64.manylinux2014_aarch64.whl"},
+		{"3.15", "freethreaded", "linux/arm64", "stable-", "stable-1.0-cp315-abi3t-manylinux_2_17_aarch64.whl"},
+		{"3.15", "", "linux/arm64", "stable-", ""},             // abi3t only: pip offers it to free-threaded builds
+		{"3.14", "freethreaded", "linux/arm64", "stable-", ""}, // 3.14t has no abi3t
+		{"3.16", "freethreaded", "linux/arm64", "stable-", "stable-1.0-cp315-abi3t-manylinux_2_17_aarch64.whl"},
+		{"3.15", "freethreaded", "linux/arm64", "dual-", "dual-1.0-cp315-cp315t-manylinux_2_17_aarch64.whl"},
+		{"3.15", "", "linux/arm64", "dual-", "dual-1.0-cp315-abi3.abi3t-manylinux_2_17_aarch64.whl"},
+		{"3.15", "freethreaded", "linux/arm64", "older-", "older-1.0-cp312-abi3.abi3t-manylinux_2_17_aarch64.whl"},
+		{"3.14", "freethreaded", "linux/arm64", "older-", ""},
+		{"3.15", "freethreaded", "linux/arm64", "decoy-", ""}, // abi3 only: never free-threaded
 	} {
 		tg, err := newTarget(tc.python, tc.variant, tc.target, "2.28", "11.0")
 		if err != nil {

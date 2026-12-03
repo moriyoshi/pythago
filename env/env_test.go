@@ -11,13 +11,20 @@ import (
 )
 
 // options picks the stock interpreter: PYTHAGO_TEST_PBS_PYTHON, or a fetched one with
-// PYTHAGO_TEST_FETCH=1 (network).
+// PYTHAGO_TEST_FETCH=1 (network). Its version is PYTHAGO_TEST_PYTHON (default 3.13).
 func options(t *testing.T) env.Options {
-	o := env.Options{Python: "3.13", Interpreter: os.Getenv("PYTHAGO_TEST_PBS_PYTHON")}
+	o := env.Options{Python: testPython(), Interpreter: os.Getenv("PYTHAGO_TEST_PBS_PYTHON")}
 	if o.Interpreter == "" && os.Getenv("PYTHAGO_TEST_FETCH") == "" {
-		t.Skip("set PYTHAGO_TEST_PBS_PYTHON to a stock PBS python3.13, or PYTHAGO_TEST_FETCH=1")
+		t.Skip("set PYTHAGO_TEST_PBS_PYTHON to a stock PBS python" + o.Python + ", or PYTHAGO_TEST_FETCH=1")
 	}
 	return o
+}
+
+func testPython() string {
+	if v := os.Getenv("PYTHAGO_TEST_PYTHON"); v != "" {
+		return v
+	}
+	return "3.13"
 }
 
 // demoWheel writes a minimal pure-Python wheel with a console script.
@@ -60,21 +67,25 @@ func TestCreateAndPip(t *testing.T) {
 	if err := env.Pip(dir, o, "install", "--no-index", "-q", demoWheel(t, t.TempDir())); err != nil {
 		t.Fatal(err)
 	}
-	for _, p := range []string{"lib/python3.13/site-packages/demo_pkg/__init__.py", "bin/demo-tool"} {
+	for _, p := range []string{"lib/python" + o.Python + "/site-packages/demo_pkg/__init__.py", "bin/demo-tool"} {
 		if _, err := os.Stat(filepath.Join(dir, p)); err != nil {
 			t.Errorf("missing %s: %v", p, err)
 		}
 	}
-	if err := env.Check(dir, env.Options{Python: "3.14"}); err == nil {
-		t.Error("Check accepted a 3.13 environment for 3.14")
+	other := "3.14"
+	if o.Python == other {
+		other = "3.13"
 	}
-	if err := env.Check(dir, env.Options{Python: "3.13", FreeThreaded: true}); err == nil {
+	if err := env.Check(dir, env.Options{Python: other}); err == nil {
+		t.Errorf("Check accepted a %s environment for %s", o.Python, other)
+	}
+	if err := env.Check(dir, env.Options{Python: o.Python, FreeThreaded: true}); err == nil {
 		t.Error("Check accepted a GIL environment as free-threaded")
 	}
 }
 
 func TestCheckMissing(t *testing.T) {
-	err := env.Check(t.TempDir(), env.Options{Python: "3.13"})
+	err := env.Check(t.TempDir(), env.Options{Python: testPython()})
 	if !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("got %v, want os.ErrNotExist", err)
 	}

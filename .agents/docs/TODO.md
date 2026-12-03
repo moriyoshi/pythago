@@ -565,13 +565,21 @@ Added by good-sleep on 2026-11-17 (journal Work summary, 2026-11-14 to 11-17):
     `TestSysExecutableXOptions`, and `TestFusedBytesDevMode` for the fusion over the debug
     hooks.
   - [ ] **Later:** a public `FusedBytes` type; fused `wsgi` bodies and `aio` channel
-    `bytes`; bodies over 64 KiB; 3.15 support after `TestFusedBytesStaleReader` passes
-    against its headers (section 13's per-release checklist).
+    `bytes`; bodies over 64 KiB. (3.15 and 3.15t: done 2026-12-03, section 13's checks
+    hold on 3.15.2; journal 2026-12-03.)
   - *source: journal 2026-11-20, the fusion landed as an opt-in*
-- [ ] **Free-threaded vLLM** once abi3t (3.15) or cp314t wheels exist. — *source: "vLLM check"*
+- [ ] **Free-threaded vLLM** once abi3t (3.15) or cp314t wheels exist. abi3t wheels load in 3.15t and fetchwheels picks them since 2026-12-03; it waits on vLLM and torch shipping cp315t or abi3t wheels. — *source: "vLLM check"*
 - [ ] **`torch.compile` and vLLM without a disk stdlib:** they need Python's C headers, which the embedded stdlib lacks; possibly intentional (use `PYTHONHOME`). — *source: "M2 (product layout, `pythago-dist`, stdlib from `fs.FS`) done"*
 - [ ] **libffi closures on 16/64 KiB-page arm64 kernels** under bao's `-linux-max-text-alignment` cap: unverified. — *source: "Spike conclusions" / Accepted risks*
-- [ ] **Private CPython API on 3.15:** re-check `_init_main` and the internal headers the glue uses (thread hooks, stats), and `_PyEval_StopTheWorld`/`_PyEval_StartTheWorld` (py/fusion.go `fusionPause`, since 2026-11-26). — *source: "Spike conclusions" / Accepted risks*
+- [x] **Private CPython API on 3.15 (done 2026-12-03, round 17):** checked on 3.15.2: `PyConfig._init_main` and the reconfigure path unchanged, `_PyEval_StopTheWorld`/`StartTheWorld` still exported, the fusion check's readers unchanged but the stackref tag's name; the product glue has no private thread hooks or stats. At each new minor, re-check `_Py_TryIncref*`, `pycore_stackref.h`, the stop-the-world exports and the `ob_shash` write (`glue/pythago_py.c`). — *source: journal 2026-12-03*
+- [ ] **CPython 3.15, after the audit (2026-12-03, round 17; journal 2026-12-03):** `ci/unit.sh gil315|ft315` pass on Linux (shared and lto, arm64; amd64 under qemu). Left:
+  - the GitHub Actions matrix (`[gil, ft]`): add gil315/ft315, or later swap 3.13 for 3.15 (user decision);
+  - prebuilt cp315/cp315t glue (`ci/glue.sh`, `ci/darwin.sh glue-update`, the Windows DLLs through Wine's SDK); until then shared mode fetches LLVM for 3.15;
+  - darwin: `ci/darwin.sh` takes gil/ft only; run 3.15 there (the ctypes hook's `CDLL` is unchanged in 3.15.2 by source);
+  - Windows: no `internal/layout` definitions for 3.15 yet, and abi3t loads `python3t.dll` from an `abi3t-compat` directory (`Python/dynload_win.c`), untested;
+  - `py.Main` ignores `-X utf8=0` (the glue forces UTF-8 mode; stock 3.15 honours it, as it is already the default there): leave it, or let the glue keep -1 on 3.15 when it parses argv (user decision);
+  - optional: PEP 788's finalization-safe attach could replace the hand-made guard in `owned_delete`;
+  - the stdlib compile now spawns a worker per module (about 1.4 s more per image build on 20 cores); measure on CI runners.
 - [ ] **macOS extension shim, after the lazy load (2026-11-18):** the shim loads at the
   first extension import, dlopen of a library not loaded yet, C API lookup through ctypes,
   subinterpreter creation or fork (pyrun empty script and `import ctypes` 0.043 s, were

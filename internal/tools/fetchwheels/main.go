@@ -13,7 +13,9 @@
 //
 // The choice, best first: a wheel for the interpreter's own ABI (cp313-cp313,
 // cp314-cp314t), then the stable ABI (cp3X-abi3 with X up to the minor version; never for
-// free-threaded builds, which cannot load it), then pure-Python wheels (py3-none-any).
+// free-threaded builds, which cannot load it; for those from 3.15 on, cp3X-abi3t, PEP 803,
+// which a build with the GIL is not offered, as pip does not), then pure-Python wheels
+// (py3-none-any).
 // Among platforms: linux manylinux tags up to -glibc (default 2.28, the floor of py's
 // extension shim; musllinux never), macOS tags up to -macos (default 11.0) for the
 // architecture or universal2, win_amd64 or win_arm64.
@@ -161,6 +163,11 @@ func newTarget(python, variant, goosArch, glibc, macos string) (target, error) {
 		}
 	case "freethreaded":
 		t.interp = append(t.interp, cp+"-"+cp+"t") // free-threaded builds cannot load abi3
+		if m >= 15 {                               // the stable ABI for free-threaded builds (PEP 803), from 3.15 on
+			for k := m; k >= 2; k-- { // as pip's tags list it: cp3k-abi3t down to 3.2
+				t.interp = append(t.interp, fmt.Sprintf("cp3%d-abi3t", k))
+			}
+		}
 	default:
 		return t, fmt.Errorf("-variant %q: want freethreaded or nothing", variant)
 	}

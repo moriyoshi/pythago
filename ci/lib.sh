@@ -33,11 +33,14 @@ log() { printf '== %s\n' "$*" >&2; }
 # other_arch prints the cross architecture tested under qemu.
 other_arch() { [ "$HOST_ARCH" = arm64 ] && echo amd64 || echo arm64; }
 
-# python_args VARIANT prints pythago-dist's version flags: gil is CPython 3.13, ft 3.14t.
+# python_args VARIANT prints pythago-dist's version flags: gil is CPython 3.13, ft 3.14t,
+# gil315 3.15 and ft315 3.15t.
 python_args() {
   case $1 in
     gil) echo "-python 3.13" ;;
     ft) echo "-python 3.14 -variant freethreaded" ;;
+    gil315) echo "-python 3.15" ;;
+    ft315) echo "-python 3.15 -variant freethreaded" ;;
     *) echo "unknown variant $1" >&2; return 1 ;;
   esac
 }

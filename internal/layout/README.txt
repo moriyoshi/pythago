@@ -2,12 +2,15 @@ Native CPython layouts
 =====================
 
 These generated definitions cover CPython 3.13.18 with the GIL and 3.14.10 with
-or without the GIL, on Linux, darwin and Windows, arm64 and amd64.
+or without the GIL, on Linux, darwin and Windows, arm64 and amd64, and 3.15.2 with or
+without the GIL on Linux and darwin, arm64 and amd64 (no Windows definitions yet: 3.15
+on Windows has no native Unicode views until they are generated).
 darwin shares the Linux definitions: generating from the darwin arm64 PBS headers
 gives identical output (3.13.18 and 3.14.10t), since these structs depend only on
 the LP64 data layout. Each was derived from the matching
 python-build-standalone 20261110 distribution headers. The 3.14.10 GIL offsets,
-sizes, and masks match 3.13.18 GIL; they have separate version registrations.
+sizes, and masks match 3.13.18 GIL; they have separate version registrations. The
+3.15.2 definitions equal the 3.14.10 ones of the same variant.
 Each definition is selected by exact PY_VERSION_HEX, GIL variant, and target
 architecture. Do not assume that different patch releases have identical layouts.
 

@@ -570,8 +570,8 @@ asgi.Configure(&cfg)
     about 1% on allocation-heavy Python code (0.6-2% on free-heavy loops, at most 1.5%
     on a request).
   - `py.Init` fails if the image's CPython is not one the design is verified on
-    (3.13 with the GIL, 3.14 free-threaded), or if its startup check of CPython's
-    lock-free readers fails. Opting in never silently does nothing.
+    (3.13 with the GIL, 3.14 free-threaded, 3.15 with or without the GIL), or if its
+    startup check of CPython's lock-free readers fails. Opting in never silently does nothing.
 - **Sizing:** the memory comes in 1 MiB chunks, made as size classes need them and given
   back to Go after they have been empty for a few seconds (two stay up to 20 seconds), so
   the cap costs nothing until it is used. Chunks in use count as live Go heap: they raise
@@ -779,8 +779,10 @@ or native dependencies.
 The unit CI script generates test images and runs the checks for one Python variant:
 
 ```sh
-ci/unit.sh gil  # CPython 3.13
-ci/unit.sh ft   # free-threaded CPython 3.14
+ci/unit.sh gil     # CPython 3.13
+ci/unit.sh ft      # free-threaded CPython 3.14
+ci/unit.sh gil315  # CPython 3.15
+ci/unit.sh ft315   # free-threaded CPython 3.15
 ```
 
 These checks can download distributions and toolchains, and also build the other

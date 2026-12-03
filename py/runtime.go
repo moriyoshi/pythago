@@ -167,11 +167,12 @@ type Config struct {
 	//
 	// It wraps Python's object allocator (PyObject_Free), which costs about 1% on every
 	// object free, and Init fails if the image's CPython is not one the fusion is verified
-	// on (3.13 with the GIL, 3.14 free-threaded) or its startup check fails. On
-	// free-threaded builds memory changes size class only after a garbage collection, so
-	// with gc disabled a full cap falls back to copies. Tools that replace the object
-	// allocator without wrapping the one installed (rather than PyMem_GetAllocator and
-	// chaining it, as tracemalloc does) break it. See the README for sizing (8-16 MiB).
+	// on (3.13 with the GIL, 3.14 free-threaded, 3.15 with or without the GIL) or its
+	// startup check fails. On free-threaded builds memory changes size class only after a
+	// garbage collection, so with gc disabled a full cap falls back to copies. Tools that
+	// replace the object allocator without wrapping the one installed (rather than
+	// PyMem_GetAllocator and chaining it, as tracemalloc does) break it. See the README
+	// for sizing (8-16 MiB).
 	FusedBytes int
 	// Setup, if set, runs on the main thread right after initialization, with its
 	// thread state attached, before Init returns or Main runs the command line. Like

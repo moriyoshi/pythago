@@ -26,9 +26,9 @@ import (
 
 // Options select the Python an environment is for.
 type Options struct {
-	// Python is the version, "3.13" or "3.14"; it must match the native image.
+	// Python is the version, "3.13", "3.14" or "3.15"; it must match the native image.
 	Python string
-	// FreeThreaded selects the free-threaded build (cp313t, cp314t).
+	// FreeThreaded selects the free-threaded build (cp313t, cp314t, cp315t).
 	FreeThreaded bool
 	// Release is the PBS release tag; it defaults to pbs.DefaultRelease and should match
 	// the image's.

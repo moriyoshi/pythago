@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Unit tier for one variant (gil: CPython 3.13, ft: 3.14t):
+# Unit tier for one variant (gil: CPython 3.13, ft: 3.14t, gil315: 3.15, ft315: 3.15t):
 #   - generate the test image (.work/testimage) for the host and the other architecture
 #     (PYTHAGO_OTHER_ARCH, ci/lib.sh: run under qemu-user, the default when it can; build
 #     only; or none);
@@ -15,9 +15,9 @@
 #   - examples/hello (gil only: it go-generates its own 3.13 image) from an empty
 #     directory with an empty environment, on each arch.
 #
-#   ci/unit.sh gil|ft
+#   ci/unit.sh gil|ft|gil315|ft315
 . "$(dirname "$0")/lib.sh"
-variant=${1:?usage: ci/unit.sh gil|ft}
+variant=${1:?usage: ci/unit.sh gil|ft|gil315|ft315}
 arches=("$HOST_ARCH")
 OTHER_ARCH_MODE=$(other_arch_mode)
 case $OTHER_ARCH_MODE in

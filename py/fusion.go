@@ -22,8 +22,8 @@ var (
 )
 
 // fusionSupported reports whether the glue was compiled against a CPython the fusion is
-// verified on (3.13 with the GIL, 3.14 free-threaded). Tests replace it to force the
-// unsupported path.
+// verified on (3.13 with the GIL, 3.14 free-threaded, 3.15 with or without the GIL). Tests
+// replace it to force the unsupported path.
 var fusionSupported = func() bool { return call0(symbol("pythago_fusion_supported")) != 0 }
 
 // checkFusion fails closed before the interpreter starts: the fusion was asked for, and
@@ -36,7 +36,7 @@ func checkFusion(cfg Config) error {
 		return nil
 	}
 	if !fusionSupported() {
-		return errors.New("py: Config.FusedBytes: the native image's CPython is not one the fusion is verified on (3.13 with the GIL, 3.14 free-threaded)")
+		return errors.New("py: Config.FusedBytes: the native image's CPython is not one the fusion is verified on (3.13 with the GIL, 3.14 free-threaded, 3.15 with or without the GIL)")
 	}
 	return nil
 }

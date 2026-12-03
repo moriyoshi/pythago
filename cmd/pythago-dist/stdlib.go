@@ -181,21 +181,32 @@ func compileallArgs(driver string, levels []int, dir, codeDir string) []string {
 func stdlibCodeDir(meta pbsMeta) string { return "/pythago-fs/lib/python" + meta.pyver() }
 
 // compileallDriver runs compileall's command line (python driver.py <compileall
-// arguments>) with a garbage collection right before each code object is marshalled.
-// marshal sets FLAG_REF on an object that has another reference when it is written
-// (w_ref, Python/marshal.c), so a .pyc's bytes depend on every reference that is alive at
-// that moment. On a free-threaded build every code object has deferred reference
-// counting and is freed only by the garbage collector; 3.14 compiles the generator
-// expression of tuple(...), all(...) and any(...) twice and keeps one, so the other holds
-// references to the tuples and bytes they share until a collection, which runs when the
-// process's memory has grown, and 1 to 3 stdlib .pyc files differ between two runs. The
-// workers of -j0 import this script as __mp_main__, which applies the change in them too.
-// Keep -j0: the strings the compiling process has interned (its imports) decide whether
-// a qualified name's constant is the interned string, so compiling in the main process
-// (-j1, whose compileall.main imports argparse) writes a few modules (argparse, typing,
-// weakref on 3.13) differently, though again the same way every time; any number of
-// workers gives the same bytes.
-const compileallDriver = `# Written by pythago-dist: compileall with a garbage collection before each marshal.dumps.
+// arguments>), compiling each module in a process of its own, with a garbage collection
+// right before each code object is marshalled. marshal sets FLAG_REF on an object that has
+// another reference when it is written (w_ref, Python/marshal.c), so a .pyc's bytes depend
+// on every reference that is alive at that moment:
+//   - On a free-threaded build every code object has deferred reference counting and is
+//     freed only by the garbage collector; 3.14 compiles the generator expression of
+//     tuple(...), all(...) and any(...) twice and keeps one, so the other holds references
+//     to the tuples and bytes they share until a collection, which runs when the process's
+//     memory has grown, and 1 to 3 stdlib .pyc files differ between two runs. Hence the
+//     collection.
+//   - Equal constants are shared or not depending on what the process compiled before:
+//     3.15's webbrowser.py has the frozenset {"http", "https"} in two methods, which share
+//     one object unless the process compiled pydoc.py first (both builds; 3.13 and 3.14 do
+//     the same, but their stdlib has no such pair). compileall -j0 hands each worker
+//     process modules four at a time, to whichever is free, so its .pyc differed between
+//     two runs about one time in four. Hence a fresh worker for each module
+//     (max_tasks_per_child=1, chunks of one): the bytes then depend on the module alone.
+//
+// The workers import this script as __mp_main__, which applies the collection in them
+// too. Workers rather than the main process: the strings the compiling process has
+// interned (its imports) decide whether a qualified name's constant is the interned string,
+// so compiling in the main process (-j1, whose compileall.main imports argparse) writes a
+// few modules (argparse, typing, weakref on 3.13) differently, though again the same way
+// every time.
+const compileallDriver = `# Written by pythago-dist: compileall with each module compiled in a fresh worker
+# process and a garbage collection before each marshal.dumps.
 import gc
 import marshal
 
@@ -211,8 +222,20 @@ marshal.dumps = _collect_and_dump
 
 if __name__ == "__main__":
     import compileall
+    import concurrent.futures
     import sys
 
+    class _OneModulePerProcess(concurrent.futures.ProcessPoolExecutor):
+        def __init__(self, *args, **kwargs):
+            kwargs["max_tasks_per_child"] = 1
+            super().__init__(*args, **kwargs)
+
+        def map(self, fn, *iterables, **kwargs):
+            kwargs["chunksize"] = 1
+            return super().map(fn, *iterables, **kwargs)
+
+    # compileall -j0 imports it from concurrent.futures when it compiles.
+    concurrent.futures.ProcessPoolExecutor = _OneModulePerProcess
     sys.exit(int(not compileall.main()))
 `
 

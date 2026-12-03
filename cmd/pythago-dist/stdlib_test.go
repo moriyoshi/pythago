@@ -447,6 +447,63 @@ func TestPackRealStdlibReproducible(t *testing.T) {
 	checkReproducible(t, exe, lib, []int{0}, meta, false)
 }
 
+// independentModules are real stdlib modules whose .pyc a pack must write the same with or
+// without the others: compiled after pydoc.py in the same process, 3.15's webbrowser.py
+// stops sharing its two {"http", "https"} constants (compileallDriver). Four, in lexical
+// order: compileall -j0 alone would compile them in one worker, in that order.
+var independentModules = []string{"pydoc.py", "typing.py", "weakref.py", "webbrowser.py"}
+
+// TestPackStdlibModuleIndependent packs independentModules from the test image's stdlib
+// together, and each one alone: each module's .pyc must be the same in both, whatever else
+// its worker compiled.
+func TestPackStdlibModuleIndependent(t *testing.T) {
+	exe, meta, tag := testPython(t)
+	all := filepath.Join(t.TempDir(), "all")
+	var n int
+	runChild(t, "realStdlib", exe, "", "real results ", &n, "-I", "-c", realStdlibSrc, all)
+	dir := t.TempDir()
+	lib := filepath.Join(dir, "lib")
+	for _, m := range independentModules {
+		data, err := os.ReadFile(filepath.Join(all, m))
+		if err != nil {
+			t.Fatal(err)
+		}
+		writeTree(t, lib, map[string]string{m: string(data)})
+		writeTree(t, filepath.Join(dir, "alone-"+m), map[string]string{m: string(data)})
+	}
+	together := zipEntries(t, pack(t, exe, lib, filepath.Join(dir, "work"), []int{0}, meta))
+	for _, m := range independentModules {
+		pyc := "__pycache__/" + strings.TrimSuffix(m, ".py") + "." + tag + ".pyc"
+		alone := zipEntries(t, pack(t, exe, filepath.Join(dir, "alone-"+m), filepath.Join(dir, "work-"+m), []int{0}, meta))
+		if a, b := together[pyc], alone[pyc]; len(a) == 0 || !bytes.Equal(a, b) {
+			t.Errorf("%s: %d bytes packed with %v, %d bytes alone", pyc, len(a), independentModules, len(b))
+		}
+	}
+}
+
+// zipEntries reads the zip at path: its entries by name.
+func zipEntries(t *testing.T, path string) map[string][]byte {
+	t.Helper()
+	zr, err := zip.OpenReader(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer zr.Close()
+	entries := map[string][]byte{}
+	for _, f := range zr.File {
+		r, err := f.Open()
+		if err != nil {
+			t.Fatal(err)
+		}
+		entries[f.Name], err = io.ReadAll(r)
+		r.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	return entries
+}
+
 // codeNamesSrc imports tbmod from Config.Files and some of the stdlib, and prints, as
 // JSON: tbmod's __file__, whether py's importer compiled it rather than reading its .pyc,
 // its nested code objects that name another file, the files and lines of a traceback

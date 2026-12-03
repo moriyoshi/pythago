@@ -1356,12 +1356,14 @@ static void *fusion_realloc(void *ctx, void *p, size_t n)
 
 /* pythago_fusion_supported reports whether the glue was compiled against a CPython the
  * fusion is verified on (arena-design.md section 13's per-release checks): 3.13 with the
- * GIL, 3.14 free-threaded. */
+ * GIL, 3.14 free-threaded, and 3.15 with and without the GIL. */
 int pythago_fusion_supported(void)
 {
 #if PY_MAJOR_VERSION == 3 && PY_MINOR_VERSION == 13 && !defined(Py_GIL_DISABLED)
     return 1;
 #elif PY_MAJOR_VERSION == 3 && PY_MINOR_VERSION == 14 && defined(Py_GIL_DISABLED)
+    return 1;
+#elif PY_MAJOR_VERSION == 3 && PY_MINOR_VERSION == 15
     return 1;
 #else
     return 0;

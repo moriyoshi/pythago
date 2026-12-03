@@ -72,8 +72,17 @@ var appFiles = fstest.MapFS{
 	"nsapp/part.py":    {Data: []byte("NAME = 'namespace portion'\n")},
 }
 
-// makeTestEnv creates a venv-like environment for both ABIs the tests run on.
+// makeTestEnv creates a venv-like environment for the image's Python (lib/python3.X or
+// lib/python3.Xt, py.ImageInfo).
 func makeTestEnv(dir string) error {
+	version, freeThreaded, err := py.ImageInfo()
+	if err != nil {
+		return err
+	}
+	lib := "python" + version
+	if freeThreaded {
+		lib += "t"
+	}
 	pth := filepath.Join(dir, "pthdir")
 	files := map[string]string{
 		"pthdir/pthmod.py":       "VALUE = 'from .pth'\n",
@@ -85,25 +94,23 @@ func makeTestEnv(dir string) error {
 		delete(files, "bin/pythago-env-tool")
 		files["Scripts/pythago-env-tool.bat"] = "@echo env tool\r\n"
 	}
-	for _, lib := range []string{"python3.13", "python3.14t"} {
-		sp := filepath.Join(dir, "lib", lib, "site-packages")
-		if runtime.GOOS == "windows" {
-			sp = filepath.Join(dir, "Lib", "site-packages")
+	sp := filepath.Join(dir, "lib", lib, "site-packages")
+	if runtime.GOOS == "windows" {
+		sp = filepath.Join(dir, "Lib", "site-packages")
+	}
+	if err := os.MkdirAll(sp, 0o755); err != nil {
+		return err
+	}
+	for name, body := range files {
+		path := filepath.Join(dir, name)
+		if strings.HasPrefix(name, "site/") {
+			path = filepath.Join(sp, strings.TrimPrefix(name, "site/"))
 		}
-		if err := os.MkdirAll(sp, 0o755); err != nil {
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 			return err
 		}
-		for name, body := range files {
-			path := filepath.Join(dir, name)
-			if strings.HasPrefix(name, "site/") {
-				path = filepath.Join(sp, strings.TrimPrefix(name, "site/"))
-			}
-			if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-				return err
-			}
-			if err := os.WriteFile(path, []byte(body), 0o755); err != nil {
-				return err
-			}
+		if err := os.WriteFile(path, []byte(body), 0o755); err != nil {
+			return err
 		}
 	}
 	return nil
