@@ -1,7 +1,8 @@
 #!/bin/bash
 # The macOS half of ci/darwin.sh, run on the host from the synced tree (macOS's own bash
-# 3.2 runs it). gil and ft generate the test image for darwin/ARCH (.work/testimage and
-# .work/go.work, as ci/lib.sh does on Linux) and run py's, aio's, asgi's, wsgi's and
+# 3.2 runs it). gil, ft, gil315 and ft315 (CPython 3.13, 3.14t, 3.15, 3.15t) generate the
+# test image for darwin/ARCH (.work/testimage and .work/go.work, as ci/lib.sh does on
+# Linux) and run py's, aio's, asgi's, wsgi's and
 # workers' tests, asgi's again on the loop thread (PYTHAGO_ASGI_LOOP_THREAD=1), py's and
 # asgi's (both loop modes) with the fusion on (PYTHAGO_TEST_FUSION=1), aio's and asgi's
 # with binary wheels (PYTHAGO_TEST_WHEELS), and (gil) examples/hello from an
@@ -20,10 +21,10 @@
 # ~/pythago-work/go/bin/go when present, else the go on PATH (GOTOOLCHAIN fetches 1.26.11).
 # On a GitHub Actions runner, ci/darwin-gha.sh runs this script from the checkout.
 #
-#   bash ci/darwin-host.sh gil|ft|glue|glue-update ARCH
+#   bash ci/darwin-host.sh gil|ft|gil315|ft315|glue|glue-update ARCH
 set -euo pipefail
-variant=${1:?usage: darwin-host.sh gil|ft|glue|glue-update ARCH}
-arch=${2:?usage: darwin-host.sh gil|ft|glue|glue-update ARCH}
+variant=${1:?usage: darwin-host.sh gil|ft|gil315|ft315|glue|glue-update ARCH}
+arch=${2:?usage: darwin-host.sh gil|ft|gil315|ft315|glue|glue-update ARCH}
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 BASE=$(cd "$ROOT/.." && pwd)
 export GOTOOLCHAIN=go1.26.11 CGO_ENABLED=0
@@ -37,6 +38,8 @@ log() { printf '== %s\n' "$*" >&2; }
 case $variant in
   gil) pyargs="-python 3.13" ;;
   ft) pyargs="-python 3.14 -variant freethreaded" ;;
+  gil315) pyargs="-python 3.15" ;;
+  ft315) pyargs="-python 3.15 -variant freethreaded" ;;
   glue|glue-update) ;;
   *) echo "unknown variant $variant" >&2; exit 1 ;;
 esac

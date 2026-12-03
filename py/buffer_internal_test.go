@@ -24,9 +24,7 @@ func TestFormatKind(t *testing.T) {
 func TestNewBufferReclaimsPinsWhileAttached(t *testing.T) {
 	if err := Do(func() error {
 		drainGoBuffers()
-		goBufMu.Lock()
-		before := len(goBufs)
-		goBufMu.Unlock()
+		before := heldGoBufs()
 		for range 100 {
 			o, err := NewBuffer([]byte{1, 2}, true)
 			if err != nil {
@@ -35,9 +33,7 @@ func TestNewBufferReclaimsPinsWhileAttached(t *testing.T) {
 			o.Close()
 		}
 		// Do not call ReadStats: it would itself drain and hide unbounded retention.
-		goBufMu.Lock()
-		after := len(goBufs)
-		goBufMu.Unlock()
+		after := heldGoBufs()
 		if after > before+1 {
 			t.Errorf("released exports retained %d pins", after-before)
 		}
@@ -46,4 +42,11 @@ func TestNewBufferReclaimsPinsWhileAttached(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// heldGoBufs counts the live GoBuffer slots without draining released ones.
+func heldGoBufs() int {
+	goBufMu.Lock()
+	defer goBufMu.Unlock()
+	return len(goBufSlots) - len(goBufFree)
 }

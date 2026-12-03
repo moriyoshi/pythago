@@ -3,8 +3,10 @@ package py
 import (
 	"fmt"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
+	"time"
 )
 
 // The Go allocations of an OwnedBuffer's two directions, as measured on 2026-11-20
@@ -19,9 +21,12 @@ import (
 // Before, they were 9 and 20: a new Buffer with its Py_buffer and GC cleanup, and a
 // NewRef of the exporter; builtins and memoryview looked up and called through Objects,
 // with NewBuffer's Pinner, shape slice, format C string and format maps.
+//
+// Since 2026-12-04 the Go lease makes 4: the lease and the view's Object (3 in own). The
+// pin is a goBufSlots slot's reused Pinner (TestGoLeaseBatchAllocs holds leases at once).
 const (
 	maxPythonLeaseAllocs = 1
-	maxGoLeaseAllocs     = 5
+	maxGoLeaseAllocs     = 4
 )
 
 func TestOwnedBufferAllocs(t *testing.T) {
@@ -48,7 +53,7 @@ func TestOwnedBufferAllocs(t *testing.T) {
 			}
 			view.Close()
 		}
-		for range 50 { // warm: the pools, goBufs
+		for range 50 { // warm: the pools, goBufSlots
 			python()
 			goLease()
 		}
@@ -163,6 +168,197 @@ func TestFormatOfEveryElem(t *testing.T) {
 				t.Errorf("%s: format %q has item size %d, Go's is %d", ty, f, n, ty.Size())
 			}
 		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// goLeaseBatch is the number of Go leases TestGoLeaseBatchAllocs holds as memoryviews at
+// once, as an aio channel's buffer does: a Pinner made per lease allocated (and set a
+// finalizer) for all but the one the runtime's per-P cache gave back.
+const goLeaseBatch = 16
+
+// maxGoLeaseBatchAllocs is the allocations of one lease in a batch (measured 4.00 on
+// 2026-12-04, 3.14t; 5.00 with a Pinner per lease): the lease and the view's Object (3 in
+// own). A goBufSlots slot's Pinner is reused, so pinning allocates nothing.
+const maxGoLeaseBatchAllocs = 4
+
+func TestGoLeaseBatchAllocs(t *testing.T) {
+	if err := Do(func() error {
+		data := make([]byte, 64)
+		views := make([]*Object, goLeaseBatch)
+		batch := func() {
+			for i := range views {
+				v, err := NewOwnedBuffer(data, true).TakeObject()
+				if err != nil {
+					t.Fatal(err)
+				}
+				views[i] = v
+			}
+			for _, v := range views {
+				v.Close()
+			}
+		}
+		for range 10 { // warm: the slots, their Pinners and the free list
+			batch()
+		}
+		if n := testing.AllocsPerRun(200, batch) / goLeaseBatch; n > maxGoLeaseBatchAllocs {
+			t.Errorf("a Go lease taken as a memoryview, %d at a time, allocates %.2f times, want at most %d",
+				goLeaseBatch, n, maxGoLeaseBatchAllocs)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// watchedLease returns a memoryview over a new Go slice holding fill, which nothing in Go
+// refers to afterwards, and a channel closed when the collector frees the slice.
+//
+//go:noinline
+func watchedLease(t *testing.T, fill byte) (*Object, chan struct{}) {
+	data := make([]byte, 4096)
+	for i := range data {
+		data[i] = fill
+	}
+	freed := make(chan struct{})
+	runtime.AddCleanup(&data[0], func(c chan struct{}) { close(c) }, freed)
+	view, err := NewOwnedBuffer(data, true).TakeObject()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return view, freed
+}
+
+// collected reports whether freed closes within a few collections.
+func collected(freed chan struct{}) bool {
+	for range 5 {
+		runtime.GC()
+		select {
+		case <-freed:
+			return true
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
+	return false
+}
+
+// checkView reads view (a memoryview) through Python and wants every byte to be fill.
+func checkView(t *testing.T, what string, view *Object, fill byte) {
+	t.Helper()
+	got, err := view.CallMethod("tobytes")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, _ := got.Bytes()
+	got.Close()
+	if len(s) == 0 || strings.Trim(string(s), string([]byte{fill})) != "" {
+		t.Errorf("%s: the view reads other bytes than %#x: its memory was freed and reused", what, fill)
+	}
+}
+
+// A Go lease's memory stays pinned (alive: its slot's Pinner is the only Go reference to
+// it) exactly as long as Python holds the GoBuffer, through any view of it, and no longer;
+// releasing another lease, whose slot may be the one just freed, never unpins it.
+func TestGoLeasePinLifetime(t *testing.T) {
+	if err := Do(func() error {
+		slice, err := Eval(`lambda m: m[1:]`)
+		if err != nil {
+			return err
+		}
+		defer slice.Close()
+		a, aFreed := watchedLease(t, 0xa5)
+		// A second lease, released at once, and a third, which takes its slot (the free
+		// list is last in, first out): neither unpins a's memory.
+		b, bFreed := watchedLease(t, 0xb6)
+		b.Close()
+		drainGoBuffers()
+		if !collected(bFreed) {
+			t.Error("a released lease's memory stays pinned")
+		}
+		c, cFreed := watchedLease(t, 0xc7)
+		c.Close()
+		drainGoBuffers()
+		if collected(aFreed) {
+			t.Fatal("a live view's memory was freed when other leases were released")
+		}
+		checkView(t, "after other leases", a, 0xa5)
+		if !collected(cFreed) {
+			t.Error("a released lease's memory stays pinned")
+		}
+		// A view derived in Python keeps the GoBuffer, and so the pin, after a's Close.
+		derived, err := slice.Call(a)
+		if err != nil {
+			return err
+		}
+		a.Close()
+		drainGoBuffers()
+		if collected(aFreed) {
+			t.Fatal("the memory was freed while a derived view still reads it")
+		}
+		checkView(t, "derived view", derived, 0xa5)
+		derived.Close()
+		drainGoBuffers()
+		if !collected(aFreed) {
+			t.Error("the memory stays pinned after Python freed every view")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A slot is reused only after its GoBuffer's token came back and its Pinner was unpinned,
+// and a token names one use of a slot: an old token (released twice, or a failed
+// newGoBuffer's) does not free the slot's next use.
+func TestGoBufSlotReuse(t *testing.T) {
+	if err := Do(func() error {
+		drainGoBuffers()
+		data := make([]byte, 8)
+		s1, t1 := acquireGoBuf()
+		s1.pin.Pin(&data[0])
+		s2, t2 := acquireGoBuf()
+		if s2 == s1 || t2 == t1 {
+			t.Fatalf("a live slot was handed out again (tokens %#x and %#x)", t1, t2)
+		}
+		goBufMu.Lock()
+		releaseGoBuf(t1)
+		goBufMu.Unlock()
+		s3, t3 := acquireGoBuf()
+		if s3 != s1 {
+			t.Errorf("a freed slot was not reused")
+		}
+		if t3 == t1 {
+			t.Fatalf("a reused slot's token is the old one (%#x)", t1)
+		}
+		s3.pin.Pin(&data[0])
+		goBufMu.Lock()
+		releaseGoBuf(t1) // stale
+		live := s3.live
+		goBufMu.Unlock()
+		if !live {
+			t.Error("an old token freed the slot's next use")
+		}
+		goBufMu.Lock()
+		releaseGoBuf(t2)
+		releaseGoBuf(t3)
+		releaseGoBuf(t3) // twice
+		goBufMu.Unlock()
+		s4, _ := acquireGoBuf()
+		s5, _ := acquireGoBuf()
+		if s4 == s5 {
+			t.Error("a slot released twice was handed out twice")
+		}
+		goBufMu.Lock()
+		for _, s := range []*goBufSlot{s4, s5} {
+			for i, x := range goBufSlots {
+				if x == s {
+					releaseGoBuf(goBufToken(uint32(i), s.gen))
+				}
+			}
+		}
+		goBufMu.Unlock()
 		return nil
 	}); err != nil {
 		t.Fatal(err)

@@ -403,13 +403,69 @@ func formatKind(format string, itemSize int) (elemClass, error) {
 
 // Go → Python.
 
-// goBuffers pins the Go memory of live GoBuffer objects, by token.
+// A goBufSlot pins the Go memory of one live GoBuffer object. The glue holds the slot's
+// token, its index and generation, and hands the token back when Python frees the
+// object; drainGoBuffers then unpins the slot and frees it for the next GoBuffer. Slots
+// and their Pinners are reused: a Pinner's first Pin allocates its state and sets a
+// finalizer on it, which a reused Pinner (or the runtime's per-P cache, which Unpin may
+// fill) does not pay again. The table holds every slot, so a Pinner, pinned or not, is
+// never collected.
+type goBufSlot struct {
+	pin  runtime.Pinner
+	gen  uint32 // bumped on every release: a token names one use of the slot
+	live bool   // between newGoBuffer and the release of its token
+}
+
 var (
-	goBufMu    sync.Mutex // also makes drainGoBuffers the glue's single consumer
-	goBufs     = map[uint64]*runtime.Pinner{}
-	goBufToken uint64
-	goBufEmpty byte // the address an empty buffer points at
+	goBufMu    sync.Mutex   // also makes drainGoBuffers the glue's single consumer
+	goBufSlots []*goBufSlot // by index; never shrinks (peak live GoBuffers)
+	goBufFree  []uint32     // indexes of the slots that are not live, reused last in first out
+	goBufEmpty byte         // the address an empty buffer points at
 )
+
+// goBufToken is the token of slot i's current use.
+func goBufToken(i uint32, gen uint32) uint64 { return uint64(gen)<<32 | uint64(i) }
+
+// acquireGoBuf takes a free slot (or a new one) for a GoBuffer and returns it with its
+// token. The caller pins with the slot's Pinner, outside goBufMu: the slot is its own
+// until releaseGoBuf. It first frees the slots of the GoBuffers Python has freed:
+// long-running Python calls may export many buffers without re-entering Do, and
+// streaming exports then stay bounded and reuse their slots.
+func acquireGoBuf() (*goBufSlot, uint64) {
+	goBufMu.Lock()
+	defer goBufMu.Unlock()
+	if goBuffersReleased() {
+		drainGoBuffersLocked()
+	}
+	var i uint32
+	if n := len(goBufFree); n > 0 {
+		i = goBufFree[n-1]
+		goBufFree = goBufFree[:n-1]
+	} else {
+		i = uint32(len(goBufSlots))
+		goBufSlots = append(goBufSlots, new(goBufSlot))
+	}
+	s := goBufSlots[i]
+	s.live = true
+	return s, goBufToken(i, s.gen)
+}
+
+// releaseGoBuf unpins the slot of token and frees it, unless the token is stale (its
+// slot freed since) or unknown. Under goBufMu.
+func releaseGoBuf(token uint64) {
+	i, gen := uint32(token), uint32(token>>32)
+	if uint64(i) >= uint64(len(goBufSlots)) {
+		return
+	}
+	s := goBufSlots[i]
+	if !s.live || s.gen != gen {
+		return
+	}
+	s.pin.Unpin()
+	s.live = false
+	s.gen++
+	goBufFree = append(goBufFree, i)
+}
 
 // NewBuffer returns a Python object that exports data's memory through the buffer
 // protocol, without copying: memoryview(obj), numpy.asarray(obj) and other consumers see
@@ -421,9 +477,6 @@ var (
 // Go may keep using the slice, but must not grow it past its capacity expecting Python to
 // follow (append moves the data). Neither side locks the memory.
 func NewBuffer[T Elem](data []T, readOnly bool, shape ...int) (*Object, error) {
-	// Long-running Python calls may export many buffers without re-entering Do.
-	// Reclaim previously released pins here so streaming exports stay bounded.
-	drainGoBuffers()
 	t := reflect.TypeFor[T]()
 	format, err := formatOf(t)
 	if err != nil {
@@ -447,7 +500,7 @@ func NewBuffer[T Elem](data []T, readOnly bool, shape ...int) (*Object, error) {
 	if n != len(data) {
 		return nil, fmt.Errorf("py: shape %v holds %d elements, not len(data) = %d", shape, n, len(data))
 	}
-	r, err := newGoBuffer(new(runtime.Pinner), unsafe.Pointer(unsafe.SliceData(data)), uintptr(len(data))*t.Size(),
+	r, err := newGoBuffer(unsafe.Pointer(unsafe.SliceData(data)), uintptr(len(data))*t.Size(),
 		t.Size(), readOnly, cString(format), cshape)
 	if err != nil {
 		return nil, err
@@ -456,20 +509,15 @@ func NewBuffer[T Elem](data []T, readOnly bool, shape ...int) (*Object, error) {
 }
 
 // newGoBuffer returns a new reference to a GoBuffer over the size bytes at p (nil when
-// empty), with format (a C string) and shape (copied by the glue). pin pins p until
-// Python frees the object, which drainGoBuffers learns; it is not used for anything
-// else meanwhile.
-func newGoBuffer(pin *runtime.Pinner, p unsafe.Pointer, size, itemsize uintptr, readOnly bool, format *byte, shape []int64) (uintptr, error) {
+// empty), with format (a C string) and shape (copied by the glue). A slot's Pinner pins
+// p until Python frees the object, which drainGoBuffers learns.
+func newGoBuffer(p unsafe.Pointer, size, itemsize uintptr, readOnly bool, format *byte, shape []int64) (uintptr, error) {
+	slot, token := acquireGoBuf()
 	if size == 0 {
 		p = unsafe.Pointer(&goBufEmpty)
 	} else {
-		pin.Pin(p)
+		slot.pin.Pin(p)
 	}
-	goBufMu.Lock()
-	goBufToken++
-	token := goBufToken
-	goBufs[token] = pin
-	goBufMu.Unlock()
 	ro := uintptr(0)
 	if readOnly {
 		ro = 1
@@ -477,11 +525,10 @@ func newGoBuffer(pin *runtime.Pinner, p unsafe.Pointer, size, itemsize uintptr, 
 	r := call8(cGoBufNew, uintptr(p), size, itemsize, ro,
 		uintptr(unsafe.Pointer(format)), uintptr(len(shape)), uintptr(unsafe.Pointer(&shape[0])), uintptr(token))
 	runtime.KeepAlive(format)
-	if r == 0 {
+	if r == 0 { // the glue made no object, so it will never release the token
 		goBufMu.Lock()
-		delete(goBufs, token)
+		releaseGoBuf(token)
 		goBufMu.Unlock()
-		pin.Unpin()
 		return 0, fetchError()
 	}
 	return r, nil
@@ -539,14 +586,16 @@ func drainGoBuffers() {
 	}
 	goBufMu.Lock()
 	defer goBufMu.Unlock()
+	drainGoBuffersLocked()
+}
+
+// drainGoBuffersLocked is drainGoBuffers under goBufMu.
+func drainGoBuffersLocked() {
 	tokens := &drainTokens // under goBufMu: a local would escape to the heap on every drain
 	for {
 		n := int(call2(cGoBufDrain, uintptr(unsafe.Pointer(&tokens[0])), uintptr(len(tokens))))
 		for _, tk := range tokens[:n] {
-			if pin := goBufs[tk]; pin != nil {
-				pin.Unpin()
-				delete(goBufs, tk)
-			}
+			releaseGoBuf(tk)
 		}
 		if n < len(tokens) {
 			return
@@ -558,5 +607,5 @@ func liveGoBuffers() int64 {
 	drainGoBuffers()
 	goBufMu.Lock()
 	defer goBufMu.Unlock()
-	return int64(len(goBufs))
+	return int64(len(goBufSlots) - len(goBufFree))
 }

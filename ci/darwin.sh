@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# darwin tier for one variant (gil: CPython 3.13, ft: 3.14t), run from any host: for each
-# architecture, sync the tree to a macOS host over ssh and run ci/darwin-host.sh there,
-# which generates a darwin test image and runs py's, aio's, asgi's and wsgi's tests natively
-# (py's and asgi's again with the fusion on).
+# darwin tier for one variant (gil: CPython 3.13, ft: 3.14t, gil315: 3.15, ft315: 3.15t),
+# run from any host: for each architecture, sync the tree to a macOS host over ssh and run
+# ci/darwin-host.sh there, which generates a darwin test image and runs py's, aio's, asgi's
+# and wsgi's tests natively (py's and asgi's again with the fusion on).
 # glue checks the darwin glue objects in glue/prebuilt on the arm64 host (LLVM publishes
 # macOS builds for arm64 only); glue-update rebuilds them there and copies them back.
 # GitHub Actions runs the same tiers on its macOS runners without ssh (ci/darwin-gha.sh).
@@ -13,14 +13,14 @@
 #   PYTHAGO_DARWIN_BAO         bao executable on the hosts, passed as PYTHAGO_BAO (default:
 #                              the bao built into pythago-dist)
 #
-#   ci/darwin.sh gil|ft [arm64] [amd64]
+#   ci/darwin.sh gil|ft|gil315|ft315 [arm64] [amd64]
 #   ci/darwin.sh glue|glue-update
 #
-# Without architectures, gil and ft run on each architecture whose host is set. An
+# Without architectures, a variant runs on each architecture whose host is set. An
 # architecture named, or glue's arm64, without its host set is an error.
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
-variant=${1:?usage: ci/darwin.sh gil|ft|glue|glue-update [arm64] [amd64]}
+variant=${1:?usage: ci/darwin.sh gil|ft|gil315|ft315|glue|glue-update [arm64] [amd64]}
 shift
 arches=("$@")
 case $variant in

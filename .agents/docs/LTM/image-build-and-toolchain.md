@@ -6,6 +6,7 @@
 ## Key Facts
 - **No prebuilt native images.** User decision (2026-11-16): no `.syso` dist packages are distributed. Consumers run `pythago-dist`, typically from a `//go:generate` line.
 - **Two modes.** `-mode shared` (default) translates PBS's `install_only_stripped` `libpython3.X[t].so.1.0`. `-mode lto` LTO-lowers the bitcode libpython of the PBS "full" archive and needs LLVM.
+- **The prebuilt set (2026-12-04):** 24 objects, 3.13, 3.14t, 3.15 and 3.15t for linux, darwin and windows on arm64 and amd64. Adding an ABI means a `prebuiltTargets` entry, `pythago-dist -prebuild-glue` on Linux with both sysroots and the Wine SDK, and `ci/darwin.sh glue-update` on the arm64 Mac; the existing objects must stay byte-identical. Windows layouts come from the Windows headers: MSVC packs the free-threaded build's bitfield differently from Linux.
 - **Shared mode needs only Go:** prebuilt glue objects in `glue/prebuilt`, bao as a Go library (`github.com/moriyoshi/bao/build`), and a single relocatable input, so no linker.
 - **bao is pinned in `go.mod`: `github.com/moriyoshi/bao v0.0.8`** (`fcb42a6`). `-bao`/`PYTHAGO_BAO` still run an external bao executable.
 - **LLVM:** `-llvm`, else `PYTHAGO_LLVM`, else LLVM 23.1.5 fetched and verified into the user cache (`toolchain.LLVMVersion`). Needed only for LTO mode and for compiling glue that has no prebuilt object.

@@ -63,19 +63,22 @@ Open items, moved from the "Open items" section of `JOURNAL.md` on 2026-11-17. R
   SYN retransmits, connect times, other processes' CPU on the server core and
   `conntrack_pct`, so check those when it recurs. — *source: journal
   2026-11-17, HTTP server benchmark; journal 2026-11-17, conntrack table*
-- [ ] **gdb and the extension shim's name (Linux), provisional fix in:** the shim used to be
-  dlopened as `/proc/self/fd/N` from a memfd closed right after, and gdb opens that name
-  in its own process, finds its own pipe and blocks forever with the target stopped.
-  `py/internal/extshim` now loads it from a file in a new temporary directory, removed
-  once loaded (link map: `/tmp/pythago-shim-*/libpython-pythago.so`, gdb only warns);
-  `TestExtensionShimLinkMapName` holds it. The source is configurable:
-  `Config.ExtensionShimDir` (no fallback when set) and `Config.ExtensionShimMemfd`
-  (`TestExtensionShimSource`). A memfd, the default's fallback when no temporary
-  directory is writable or the one the option asks for, still hangs gdb. Permanent
-  options: keep the memfd open and load it as `/proc/<pid>/fd/N` (gdb then reads the
-  shim too), or rename the link map entry after loading. Workaround for old binaries:
-  gdb `set sysroot DIR` with only `lib`, `usr` and `home` symlinked in DIR. — *source:
-  journal 2026-11-17, gdb and the extension shim; journal 2026-11-18, load source*
+- [ ] **Extension shim source default (Linux), user decision:** the memfd source is gdb-safe
+  since round 18: the memfd stays open and sealed for the life of the process and is loaded
+  as `/proc/<pid>/fd/N` (`TestExtensionShimGDB`). The default stays a file in a new
+  temporary directory, removed once loaded (link map: a deleted path; gdb warns and goes
+  on). Switching the default to the open memfd would drop the temporary file and give gdb
+  the shim's symbols (only useful for stripped binaries: the Go binary's symtab already names
+  every `Py*` address). Against it: one descriptor held for the life of the process; a
+  program that closes it and reuses the number for a pipe makes gdb hang again (shown,
+  journal 2026-12-04); a forked child's link map names the parent's descriptor, so gdb on
+  the child after the parent exited reads nothing, or (if the pid was reused by a process
+  of the same user with a pipe at N) hangs; the same holds for cores. A noexec `/tmp` is not
+  a reason: the shim has no executable segment and loads from a noexec tmpfs. Keep the
+  default unless the user decides otherwise. Unverified, for the bao agent: bao's
+  `-static-tls` stub is also dlopened as `/proc/self/fd/N`, so a `-static-tls` image may hang
+  gdb the same way. — *source: journal 2026-11-17, gdb and the extension shim; journal
+  2026-11-18, load source; journal 2026-12-04, memfd shim*
 - [ ] **Go-built read-only containers (user idea, 2026-11-17):** a read-only sequence or
   mapping type in the glue over a C array of the values Go describes (as for
   `pythago_py_build`), materializing each item on first access (cached; atomic on 3.14t),
@@ -383,16 +386,31 @@ Added by good-sleep on 2026-11-17 (journal Work summary, 2026-11-14 to 11-17):
   journal 2026-11-20, wsgi requests on arena scopes*
 - [ ] **OwnedBuffer and body-path leftovers (lease costs cut and the inline first chunk
   moved to the request's lane, 2026-11-20; design `.agents/docs/arena-design.md`
-  section 8):** LoopThread mode still reads the first chunk with `readChunk`, because
-  reading to the declared length there raised 100 B throughput 6-8% but doubled p99
-  (ft 5.9 to 11.7 ms), unexplained. aio lease messages (`*py.OwnedBuffer`, `*py.String`)
-  make no owned Object since 2026-12-02 (`internal/pyref`; journal 2026-12-02). Still per
-  Go-memory lease: a `runtime.Pinner` whose first `Pin` allocates and sets a finalizer,
-  and a `goBufs` map insert and delete (`newGoBuffer`, about 15% of the Workers1 profile
-  before that change, with `addfinalizer` at 5%). A pooled Pinner might pay; not
-  measured. Not done, by decision: a
+  section 8):** (LoopThread first chunk: done since 2026-11-20. It is read to the
+  declared length into the bytes lane, as inline (`readFirstChunk`); `readChunk` is left
+  only for a `receive()` chunk while the receive buffer is lent. Re-measured 2026-12-04:
+  +6-7% req/s at 100 B, p99 at parity; the larger p999 is the GOMAXPROCS=1 scheduler
+  item below, journal 2026-12-04.) aio lease messages (`*py.OwnedBuffer`, `*py.String`)
+  make no owned Object since 2026-12-02 (`internal/pyref`; journal 2026-12-02). The per-lease `runtime.Pinner` and the `goBufs`
+  map are gone since 2026-12-04: GoBuffers are pinned by reused slots (`goBufSlots`, token
+  = generation and index), Go→Python Workers1 0.72 of the time, 5 to 4 allocations (journal
+  2026-12-04). Not done, by decision: a
   memoryview request body (ASGI requires `bytes`, and the prototype was no faster).
   — *source: journal 2026-11-20, OwnedBuffer leases*
+- [ ] **LoopThread tails at GOMAXPROCS=1: connection goroutines that only sysmon's
+  netpoll finds wait up to 60 ms in the global run queue (2026-12-04).** One P busy
+  with the hand-offs between connection goroutines and the loop thread's locked
+  goroutine never runs out of local work, so it does not poll the network itself.
+  sysmon polls every 10 ms and puts what it finds on the global queue. The P takes
+  from that queue once per 61 schedticks, and hand-offs that inherit the time slice
+  don't count. Trace: those goroutines wait p50 22 ms, max 58 ms; the ones the P's own
+  netpoll finds wait at most 2.3 ms. 100 B uploads: p999 18-54 ms, inline 2.4-4.5 ms.
+  Fewer Go GC cycles make it worse: GOGC=40 brings p999 from 24-29 to 7-8 ms. A second
+  P avoids it on gil (GOMAXPROCS=2 on two cores: p999 6.7 ms, max 9.6 ms, 0.87 of the
+  req/s). Not attempted: a loop-thread wake that is not a Go channel send (aio), or
+  anything in asgi; it is the Go scheduler's fairness at GOMAXPROCS=1. Affects only
+  single-P deployments of `Options.LoopThread`. — *source: journal 2026-12-04,
+  LoopThread first chunk*
 - [x] **Go-owned `bytes` (the fusion): landed as an opt-in, `py.Config.FusedBytes`
   (2026-11-20).** Allocator `internal/fusion` (per-chunk Go allocations, released when
   idle), glue hook and reader check, `asgi` bodies; `.agents/docs/arena-design.md`
@@ -574,9 +592,10 @@ Added by good-sleep on 2026-11-17 (journal Work summary, 2026-11-14 to 11-17):
 - [x] **Private CPython API on 3.15 (done 2026-12-03, round 17):** checked on 3.15.2: `PyConfig._init_main` and the reconfigure path unchanged, `_PyEval_StopTheWorld`/`StartTheWorld` still exported, the fusion check's readers unchanged but the stackref tag's name; the product glue has no private thread hooks or stats. At each new minor, re-check `_Py_TryIncref*`, `pycore_stackref.h`, the stop-the-world exports and the `ob_shash` write (`glue/pythago_py.c`). — *source: journal 2026-12-03*
 - [ ] **CPython 3.15, after the audit (2026-12-03, round 17; journal 2026-12-03):** `ci/unit.sh gil315|ft315` pass on Linux (shared and lto, arm64; amd64 under qemu). Left:
   - the GitHub Actions matrix (`[gil, ft]`): add gil315/ft315, or later swap 3.13 for 3.15 (user decision);
-  - prebuilt cp315/cp315t glue (`ci/glue.sh`, `ci/darwin.sh glue-update`, the Windows DLLs through Wine's SDK); until then shared mode fetches LLVM for 3.15;
-  - darwin: `ci/darwin.sh` takes gil/ft only; run 3.15 there (the ctypes hook's `CDLL` is unchanged in 3.15.2 by source);
-  - Windows: no `internal/layout` definitions for 3.15 yet, and abi3t loads `python3t.dll` from an `abi3t-compat` directory (`Python/dynload_win.c`), untested;
+  - (done 2026-12-04, round 18: prebuilt cp315/cp315t glue, 12 new objects in `glue/prebuilt` for Linux, darwin and Windows, arm64 and amd64; shared-mode 3.15 images build without LLVM; `ci/glue.sh` and `ci/darwin.sh glue` reproduce them);
+  - (done 2026-12-04: darwin, `ci/darwin.sh gil315|ft315` pass on arm64, no Intel Mac for amd64; the ctypes hook's `TestExtensionShim*` pass on both);
+  - (done 2026-12-04: Windows, `internal/layout` has 3.15 and 3.15t Windows definitions, equal to 3.14.10's; `ci/windows.sh gil315|ft315` (amd64, native) and `ci/windows-wine.sh gil315|ft315` (arm64, Wine) pass; an abi3t extension loads on both builds through the image's adjacent `python3t.dll`, as PBS has no `abi3t-compat` directory; checked by hand);
+  - an abi3t regression test: only a hand check covers abi3t loading (journal 2026-12-04). It needs an abi3t wheel on PyPI in `ci/test-wheels.txt` (none of the current ones ships one) or a test that compiles a tiny abi3t extension (a C compiler on the test host: clang with Wine's SDK on Linux for Windows, Xcode's on darwin) (user decision);
   - `py.Main` ignores `-X utf8=0` (the glue forces UTF-8 mode; stock 3.15 honours it, as it is already the default there): leave it, or let the glue keep -1 on 3.15 when it parses argv (user decision);
   - optional: PEP 788's finalization-safe attach could replace the hand-made guard in `owned_delete`;
   - the stdlib compile now spawns a worker per module (about 1.4 s more per image build on 20 cores); measure on CI runners.

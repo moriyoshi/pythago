@@ -51,12 +51,15 @@ func runWindows(o *options) error {
 	if err := os.RemoveAll(imgDir); err != nil {
 		return err
 	}
-	// python3.dll (python3t.dll) forwards the stable ABI to python3XY.dll for abi3
-	// extension modules.
+	// python3.dll forwards the stable ABI to python3XY.dll for abi3 extension modules,
+	// python3t.dll the free-threaded one: 3.14t's, and from 3.15 on abi3t's (PEP 803),
+	// which both builds load. PBS puts the 3.15 GIL build's python3t.dll next to
+	// python315.dll, not in the abi3t-compat directory of python.org's installer; that
+	// build looks there first, then next to python315.dll (Python/dynload_win.c).
 	for _, name := range []string{dllName, "python3.dll", "python3t.dll", "vcruntime140.dll", "vcruntime140_1.dll"} {
 		src := filepath.Join(py, name)
 		if _, err := os.Stat(src); err != nil {
-			continue // only one of python3.dll and python3t.dll exists
+			continue // free-threaded builds have no python3.dll, GIL builds before 3.15 no python3t.dll
 		}
 		if err := copyFile(src, filepath.Join(imgDir, name)); err != nil {
 			return err

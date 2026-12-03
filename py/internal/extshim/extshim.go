@@ -158,11 +158,11 @@ type Source struct {
 
 // Load builds the shim and dlopens it RTLD_NOW|RTLD_GLOBAL from src.
 //
-// A file is removed as soon as it is loaded (the mapping outlives it), so the link map
-// names a path that no longer exists. A memfd is loaded as /proc/self/fd/N, and that name
-// stays in the link map: gdb opens every loaded object by its name, in its own process,
-// where descriptor N is often one of gdb's pipes, and then blocks reading it forever with
-// the program stopped.
+// The link map keeps the name the shim was loaded under, and gdb opens every loaded object
+// by that name, in its own process. A file is removed as soon as it is loaded (the mapping
+// outlives it), so the link map names a path that no longer exists and gdb only warns. A
+// memfd stays open, sealed, for the life of the process and is loaded as /proc/<pid>/fd/N,
+// a name gdb can open from its own process (see loadMemfd).
 func Load(soname string, syms []Symbol, src Source) (uintptr, error) {
 	if src.Memfd && src.Dir != "" {
 		return 0, fmt.Errorf("extshim: both a directory and a memfd given")
@@ -197,43 +197,73 @@ func loadFile(parent, soname string, img []byte, syms []Symbol) (uintptr, error)
 	return open(path, syms)
 }
 
-// loadMemfd loads img from a memfd as /proc/self/fd/N.
+// loadMemfd loads img from a sealed memfd as /proc/<pid>/fd/N and leaves the descriptor
+// open for the life of the process.
+//
+// The name is for debuggers: gdb opens every loaded object by its link-map name, in its own
+// process. /proc/self/fd/N named one of gdb's own descriptors there (often a pipe, which
+// it then read forever with the program stopped); /proc/<pid>/fd/N names this process's
+// descriptor, which stays the shim while it is open, so gdb reads the shim. The seals keep
+// a stray write to N from changing the file under the shim's private mapping.
+//
+// A forked child inherits the link map, the name and the descriptor: the name still names
+// the parent's descriptor, which is the same shim while the parent lives and gone once it
+// exits (gdb warns), unless the parent's pid is reused. The descriptor is close-on-exec; an
+// executed program loads its own shim.
 //
 // glibc's dlopen returns an already-loaded object whose name matches the path, before
-// opening the file. Another memfd-loaded module (bao's static-TLS stub, say) may have been
-// loaded as /proc/self/fd/N from a descriptor since closed, and the shim's memfd can reuse
-// N. So the shim moves to a descriptor whose path names no loaded object.
-func loadMemfd(soname string, img []byte, syms []Symbol) (uintptr, error) {
-	f, err := memfd(soname)
+// opening the file. So the shim moves to a descriptor whose path names no loaded object
+// (another loader may have used /proc/<pid>/fd/N with a descriptor since closed).
+func loadMemfd(soname string, img []byte, syms []Symbol) (_ uintptr, err error) {
+	fd, err := memfd(soname)
 	if err != nil {
 		return 0, err
 	}
-	defer f.Close() // The mapping outlives the descriptor.
-	if _, err := f.Write(img); err != nil {
-		return 0, err
+	defer func() {
+		if err != nil {
+			syscall.Close(fd)
+		}
+	}()
+	for b := img; len(b) > 0; {
+		n, err := syscall.Write(fd, b)
+		if err == syscall.EINTR {
+			continue
+		}
+		if err != nil {
+			return 0, fmt.Errorf("extshim: write: %w", err)
+		}
+		b = b[n:]
+	}
+	const fAddSeals, sealAll = 1033, 0xf // F_SEAL_SEAL|F_SEAL_SHRINK|F_SEAL_GROW|F_SEAL_WRITE
+	if _, _, errno := syscall.Syscall(syscall.SYS_FCNTL, uintptr(fd), fAddSeals, sealAll); errno != 0 {
+		return 0, fmt.Errorf("extshim: seal: %w", errno)
+	}
+	// The pid as the mounted /proc numbers it, which differs from getpid's when /proc
+	// belongs to an ancestor pid namespace.
+	pid, err := os.Readlink("/proc/self")
+	if err != nil {
+		return 0, fmt.Errorf("extshim: %w", err)
 	}
 	const rtldNoload = 0x4
-	fd := int(f.Fd())
 	for tries := 0; ; tries++ {
-		path := fmt.Sprintf("/proc/self/fd/%d", fd)
+		path := fmt.Sprintf("/proc/%s/fd/%d", pid, fd)
 		if h, _ := purego.Dlopen(path, purego.RTLD_LAZY|rtldNoload); h == 0 {
 			break
 		} else {
 			purego.Dlclose(h)
 		}
 		if tries == 64 {
-			return 0, fmt.Errorf("extshim: no free /proc/self/fd path to load the shim from")
+			return 0, fmt.Errorf("extshim: no free /proc/%s/fd path to load the shim from", pid)
 		}
-		// Take the next descriptor number; the old one stays open until Load returns, so
-		// the search moves forward.
+		// F_DUPFD returns at least fd+1, so the search moves forward.
 		nfd, _, errno := syscall.Syscall(syscall.SYS_FCNTL, uintptr(fd), syscall.F_DUPFD_CLOEXEC, uintptr(fd+1))
 		if errno != 0 {
 			return 0, fmt.Errorf("extshim: dup: %w", errno)
 		}
+		syscall.Close(fd)
 		fd = int(nfd)
-		defer syscall.Close(fd)
 	}
-	return open(fmt.Sprintf("/proc/self/fd/%d", fd), syms)
+	return open(fmt.Sprintf("/proc/%s/fd/%d", pid, fd), syms)
 }
 
 // open dlopens the shim at path and checks that the handle is the shim's.
@@ -250,18 +280,19 @@ func open(path string, syms []Symbol) (uintptr, error) {
 	return h, nil
 }
 
-func memfd(name string) (*os.File, error) {
+// memfd returns a new close-on-exec memfd that can be sealed.
+func memfd(name string) (int, error) {
 	nr := map[string]uintptr{"arm64": 279, "amd64": 319}[runtime.GOARCH]
 	p, err := syscall.BytePtrFromString(name)
 	if err != nil {
-		return nil, err
+		return -1, err
 	}
-	const mfdCloexec = 1
-	fd, _, errno := syscall.Syscall(nr, uintptr(unsafe.Pointer(p)), mfdCloexec, 0)
+	const mfdCloexec, mfdAllowSealing = 1, 2
+	fd, _, errno := syscall.Syscall(nr, uintptr(unsafe.Pointer(p)), mfdCloexec|mfdAllowSealing, 0)
 	if errno != 0 {
-		return nil, fmt.Errorf("memfd_create: %w", errno)
+		return -1, fmt.Errorf("memfd_create: %w", errno)
 	}
-	return os.NewFile(fd, name), nil
+	return int(fd), nil
 }
 
 func sysvHash(name string) uint32 {

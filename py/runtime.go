@@ -140,10 +140,10 @@ type Config struct {
 	// error (at Init on Linux, at the first extension load on macOS).
 	ExtensionShimDir string
 	// ExtensionShimMemfd loads the extension shim from a memfd (Linux only; an error on
-	// macOS), for systems with no writable directory. The shim is then named
-	// /proc/self/fd/N in the link map, and gdb, which opens every loaded object by its name
-	// in its own process, hangs attaching to the program (N is often one of gdb's pipes).
-	// It excludes ExtensionShimDir.
+	// macOS), for systems with no writable directory. The memfd stays open (descriptor N,
+	// sealed, close-on-exec) for the life of the process, and the link map names the shim
+	// /proc/<pid>/fd/N, which debuggers can open to read it; a forked child keeps the
+	// parent's name. It excludes ExtensionShimDir.
 	ExtensionShimMemfd bool
 	// ImageCacheDir is the directory (Windows) to which Init writes the native image's
 	// files, one image-<digest> directory per image, and from which it removes the other

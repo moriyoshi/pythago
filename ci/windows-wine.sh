@@ -8,7 +8,8 @@
 #   ci/windows-wine.sh sdk       copy its headers and import libraries to $CACHE/windows-sdk:
 #                                the -windows-sdk for compiling the glue DLL
 #                                (pythago-dist -prebuild-glue, ci/glue.sh)
-#   ci/windows-wine.sh gil|ft    build the windows/arm64 test binaries in $CACHE/windows-<v>
+#   ci/windows-wine.sh gil|ft|gil315|ft315
+#                                build the windows/arm64 test binaries in $CACHE/windows-<v>
 #                                (ci/windows-build.sh; not .work, so the Linux tiers keep
 #                                theirs) and run the py, aio, asgi (inline and loop thread),
 #                                wsgi, workers, asgiserve and wsgiserve tests under Wine,
@@ -19,7 +20,7 @@
 . "$(dirname "$0")/lib.sh"
 IMAGE=pythago-wine:11.21-1 # with the x86_64 import libraries
 SDK=$CACHE/windows-sdk
-cmd=${1:?usage: ci/windows-wine.sh image|sdk|gil|ft}
+cmd=${1:?usage: ci/windows-wine.sh image|sdk|gil|ft|gil315|ft315}
 
 image() {
   docker image inspect "$IMAGE" >/dev/null 2>&1 && return
@@ -45,7 +46,7 @@ sdk() {
 case $cmd in
   image) image ;;
   sdk) sdk ;;
-  gil|ft)
+  gil|ft|gil315|ft315)
     image
     dir=$CACHE/windows-$cmd
     "$ROOT/ci/windows-build.sh" "$cmd" arm64 "$dir" # with the prebuilt glue, as users get it
@@ -60,5 +61,5 @@ case $cmd in
     done
     log "windows tier ($cmd) passed: arm64 under Wine"
     ;;
-  *) echo "usage: ci/windows-wine.sh image|sdk|gil|ft" >&2; exit 2 ;;
+  *) echo "usage: ci/windows-wine.sh image|sdk|gil|ft|gil315|ft315" >&2; exit 2 ;;
 esac

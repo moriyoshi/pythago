@@ -1,10 +1,8 @@
 Native CPython layouts
 =====================
 
-These generated definitions cover CPython 3.13.18 with the GIL and 3.14.10 with
-or without the GIL, on Linux, darwin and Windows, arm64 and amd64, and 3.15.2 with or
-without the GIL on Linux and darwin, arm64 and amd64 (no Windows definitions yet: 3.15
-on Windows has no native Unicode views until they are generated).
+These generated definitions cover CPython 3.13.18 with the GIL, and 3.14.10 and 3.15.2
+with or without the GIL, on Linux, darwin and Windows, arm64 and amd64.
 darwin shares the Linux definitions: generating from the darwin arm64 PBS headers
 gives identical output (3.13.18 and 3.14.10t), since these structs depend only on
 the LP64 data layout. Each was derived from the matching
@@ -19,8 +17,10 @@ headers: an MSVC-ABI COFF probe compiled by clang against Wine's C runtime and W
 headers (ci/windows-wine.sh sdk). They are not interchangeable with the Linux ones: in
 3.14t, PyASCIIObject.state starts with an unsigned char and continues with unsigned
 int bitfields, which GCC/Itanium packs at byte 49 and MSVC at byte 52 (a new 4-byte
-unit). The 3.13 and 3.14 GIL layouts equal Linux's. Windows' pyconfig.h leaves
-Py_GIL_DISABLED to the compiler, so 3.14t needs -DPy_GIL_DISABLED=1 in -cflags:
+unit). The 3.13, 3.14 and 3.15 GIL layouts equal Linux's; 3.15.2's Windows definitions
+equal 3.14.10's of the same variant. Windows' pyconfig.h leaves Py_GIL_DISABLED to the
+compiler, so 3.14t and 3.15t need -DPy_GIL_DISABLED=1 in -cflags; the include directory
+is the PBS Windows archive's python/include:
 
   SDK=~/.cache/pythago-ci/windows-sdk
   GOTOOLCHAIN=go1.26.11 go run ./internal/tools/nativelayout \

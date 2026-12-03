@@ -10,6 +10,15 @@ Moved verbatim from the "Durable lessons" section of `JOURNAL.md` (2026-11-17).
 - Only **SHN_ABS** dynsym entries can make static data addresses (`PyLong_Type`,
   `_Py_NoneStruct`) visible to dlopen'ed extensions, and that requires glibc ≥ 2.28. Export
   only `_?Py*` and `PY_TIMEOUT_MAX`, so that vendored OpenSSL/zlib copies in wheels never bind to ours.
+- **The shim's link-map name is read by other processes.** gdb opens every loaded object by
+  its `l_name`, in its own process (cores too); `/proc/self/fd/N` there is gdb's own
+  descriptor, often a pipe, and it blocks forever with the program stopped. The file source
+  leaves a deleted path; the memfd source stays open, sealed, as `/proc/<pid>/fd/N` (pid
+  from `readlink /proc/self`). A forked child keeps the parent's name. (2026-12-04,
+  `TestExtensionShimGDB`)
+- **Windows stable-ABI forwarders:** PBS's 3.15 GIL Windows build keeps `python3t.dll` next
+  to `python315.dll` (no `abi3t-compat` directory); CPython tries `abi3t-compat` first and
+  falls back to the adjacent one, and the image copies both forwarders. (2026-12-04)
 - Python memory cannot move to the Go heap on free-threaded builds. The GC walks mimalloc heaps
   that belong to each thread state.
 - **Every Go wrapper that forwards `uintptr` arguments to C must be `//go:uintptrescapes`**,

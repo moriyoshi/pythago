@@ -9,11 +9,11 @@
 # (ci/windows-run.ps1 runs them). The glue DLL is glue/prebuilt's, or with
 # PYTHAGO_WINDOWS_SDK compiled.
 #
-#   ci/windows-build.sh gil|ft arm64|amd64 DIR
+#   ci/windows-build.sh gil|ft|gil315|ft315 arm64|amd64 DIR
 . "$(dirname "$0")/lib.sh"
-variant=${1:?usage: ci/windows-build.sh gil|ft arm64|amd64 DIR}
-arch=${2:?usage: ci/windows-build.sh gil|ft arm64|amd64 DIR}
-dir=${3:?usage: ci/windows-build.sh gil|ft arm64|amd64 DIR}
+variant=${1:?usage: ci/windows-build.sh gil|ft|gil315|ft315 arm64|amd64 DIR}
+arch=${2:?usage: ci/windows-build.sh gil|ft|gil315|ft315 arm64|amd64 DIR}
+dir=${3:?usage: ci/windows-build.sh gil|ft|gil315|ft315 arm64|amd64 DIR}
 rm -rf "$dir" && mkdir -p "$dir/testimage" "$dir/run"
 dir=$(cd "$dir" && pwd)
 log "pythago-dist $variant windows/$arch"

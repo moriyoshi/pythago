@@ -2,7 +2,6 @@ package py
 
 import (
 	"errors"
-	"runtime"
 	"sync"
 	"unsafe"
 )
@@ -23,11 +22,8 @@ type OwnedBuffer struct {
 	data     []byte
 	readOnly bool
 	closed   bool
-	export   *Buffer // a Python exporter's: its Py_buffer holds the exporter's reference
-	// For TakeObject of Go memory: the GoBuffer's pin (held, with the lease, by goBufs
-	// until Python frees the object) and its shape, which the glue copies.
-	pin   runtime.Pinner
-	shape [1]int64
+	export   *Buffer  // a Python exporter's: its Py_buffer holds the exporter's reference
+	shape    [1]int64 // for TakeObject of Go memory: the GoBuffer's shape, which the glue copies
 }
 
 // leaseExports are closed Buffers for OwnedBuffer's Python exports, reused: a Buffer's
@@ -167,11 +163,11 @@ func (b *OwnedBuffer) take() (uintptr, error) {
 		defer closeExport(export)
 		r = call1(cMemoryViewFromObject, export.native().obj)
 	} else {
-		// A GoBuffer over data, pinned by this lease (which the GoBuffer's token keeps
-		// alive until Python frees it), and memoryview(it): the view's export keeps the
-		// GoBuffer, which no one else refers to, alive.
+		// A GoBuffer over data, pinned (and kept alive) by a goBufSlots slot until Python
+		// frees it, and memoryview(it): the view's export keeps the GoBuffer, which no one
+		// else refers to, alive.
 		b.shape[0] = int64(len(data))
-		gb, err := newGoBuffer(&b.pin, unsafe.Pointer(unsafe.SliceData(data)), uintptr(len(data)), 1, readOnly,
+		gb, err := newGoBuffer(unsafe.Pointer(unsafe.SliceData(data)), uintptr(len(data)), 1, readOnly,
 			&formatB[0], b.shape[:])
 		if err != nil {
 			return 0, err

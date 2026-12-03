@@ -71,7 +71,7 @@ func TestPollChannelBufferAllocs(t *testing.T) {
 			defer closeLoop(l)
 			var allocs float64
 			py.Do(func() error {
-				c.iterate(l, loop, payload, 100) // warm: the arrays and goBufs grow once
+				c.iterate(l, loop, payload, 100) // warm: the arrays and goBufSlots grow once
 				allocs = testing.AllocsPerRun(500, func() { c.iterate(l, loop, payload, 1) })
 				return nil
 			})

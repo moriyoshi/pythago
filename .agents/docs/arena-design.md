@@ -751,6 +751,11 @@ darwin and Wine tiers).
   takes the lease as an `internal/pyref` Ref that poll's list or the ready result tuple
   steals. Go→Python Workers1 0.73 (one core) to 0.80 of the time, 10 to 5 allocations
   (journal 2026-12-02).
+- **2026-12-04:** the GoBuffer's pin is no longer a Pinner in the lease registered in a
+  map: `newGoBuffer` takes a reused slot (`goBufSlots`: a Pinner, a generation, a free
+  list under `goBufMu`; the token is generation and index) and drains released tokens
+  first. Go→Python Workers1 0.72 (one core) to 0.76 of the time, 5 to 4 allocations;
+  batch poll (events=8) 0.61 (journal 2026-12-04).
 
 ### (b) The scope-backed memoryview lease: not landed
 
@@ -786,6 +791,12 @@ darwin and Wine tiers).
 - **Memory still follows what the client sent:** the read starts at 4 KiB and doubles
   as data arrives (`TestFirstChunkFollowsData`).
 - **LoopThread mode is unchanged:** `readChunk`, heap memory.
+  - **2026-12-04:** LoopThread has read to the declared length since section 11 (now
+    into the bytes lane, section 12). Re-measured on e50bcbf: +6-7% req/s for 100 B
+    with p99 at parity. Its p999 is 2-3 times that of the old read: with half the Go GC
+    cycles, a GOMAXPROCS=1 scheduler starvation lasts longer. Connection goroutines that
+    only sysmon's netpoll finds wait in the global run queue, up to 60 ms. Not the read
+    itself; journal 2026-12-04.
   - The posted values hold no reference, so a lane is not safe there.
   - Reading to the declared length there raised throughput 6 to 8% for 100-byte bodies
     but doubled p99 latency, for an unexplained reason, so it was left as it was.

@@ -11,10 +11,10 @@
 # cmd/pythago-dist/prebuild.go): when the active developer directory has none, this picks
 # the first /Applications/Xcode*.app that does (DEVELOPER_DIR).
 #
-#   bash ci/darwin-gha.sh gil|ft|glue ARCH
+#   bash ci/darwin-gha.sh gil|ft|gil315|ft315|glue ARCH
 set -euo pipefail
-variant=${1:?usage: darwin-gha.sh gil|ft|glue ARCH}
-arch=${2:?usage: darwin-gha.sh gil|ft|glue ARCH}
+variant=${1:?usage: darwin-gha.sh gil|ft|gil315|ft315|glue ARCH}
+arch=${2:?usage: darwin-gha.sh gil|ft|gil315|ft315|glue ARCH}
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 log() { printf '== %s\n' "$*" >&2; }
 

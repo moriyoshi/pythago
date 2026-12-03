@@ -33,7 +33,7 @@ On load it:
 
 Helpers:
 - `other_arch`: the cross architecture (`arm64` ↔ `amd64`).
-- `python_args gil|ft`: `-python 3.13` or `-python 3.14 -variant freethreaded`.
+- `python_args gil|ft|gil315|ft315`: `-python 3.13`, `-python 3.14 -variant freethreaded`, `-python 3.15`, or `-python 3.15 -variant freethreaded`. Every tier script takes all four (2026-12-04); `ci/darwin-host.sh` keeps its own copy of the map (it runs under macOS's bash 3.2 without `ci/lib.sh`), so a new variant goes there too.
 - `sysroot ARCH`: empty for the host, else `PYTHAGO_SYSROOT_<ARCH>` or a cached `ci/sysroot.sh` build.
 - `gen_image VARIANT ARCH...`: removes `.work/testimage`, `.work/go.work` and `go.work.sum`; runs `pythago-dist -mode $MODE $PYTHAGO_DIST_ARGS <python_args> -target linux/$arch [-sysroot …] -o .work/testimage` per arch with `GOWORK=off`; then `write_workspace`.
 - `write_workspace`: writes `.work/testimage/go.mod` (module `github.com/moriyoshi/pythago/internal/testimage`, `go 1.26.0`, requiring only `github.com/ebitengine/purego` at the main module's version) and `.work/go.work` (`use ( .. ./testimage )`), and exports `GOWORK`.

@@ -25,6 +25,12 @@ var prebuiltTargets = []struct{ python, variant, goos, goarch string }{
 	{"3.14", "freethreaded", "darwin", "arm64"}, {"3.14", "freethreaded", "darwin", "amd64"},
 	{"3.13", "gil", "windows", "arm64"}, {"3.13", "gil", "windows", "amd64"},
 	{"3.14", "freethreaded", "windows", "arm64"}, {"3.14", "freethreaded", "windows", "amd64"},
+	{"3.15", "gil", "linux", "arm64"}, {"3.15", "gil", "linux", "amd64"},
+	{"3.15", "freethreaded", "linux", "arm64"}, {"3.15", "freethreaded", "linux", "amd64"},
+	{"3.15", "gil", "darwin", "arm64"}, {"3.15", "gil", "darwin", "amd64"},
+	{"3.15", "freethreaded", "darwin", "arm64"}, {"3.15", "freethreaded", "darwin", "amd64"},
+	{"3.15", "gil", "windows", "arm64"}, {"3.15", "gil", "windows", "amd64"},
+	{"3.15", "freethreaded", "windows", "arm64"}, {"3.15", "freethreaded", "windows", "amd64"},
 }
 
 // darwinGlueSDK is the macOS SDK the darwin glue objects are compiled against. The objects

@@ -11,6 +11,9 @@ Moved verbatim from the "Durable lessons" section of `JOURNAL.md` (2026-11-17).
   use (`mov w4,#0x413`, the line number passed to `_PyErr_BadInternalCall`).
 - **PYTHONHOME breaks gdb's embedded Python.** Set it with `set environment` inside the gdb
   script instead of in the shell.
+- **A hung gdb ignores SIGTERM**; use `timeout -s KILL` and kill the stopped target by pid.
+  To attach from a sibling under Yama scope 1, let the target call
+  `prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY)`.
 - **Build diagnostics into the runtime:** a watchdog that dumps stop-the-world state,
   backtraces of suspended VTs from their saved contexts, and per-reason counters for
   carrier-blocking waits. They turned hangs into readable reports.

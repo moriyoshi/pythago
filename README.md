@@ -123,8 +123,9 @@ builds a code-free ELF shared object containing absolute addresses for the expor
 and removes the file. Compatible extensions can then resolve their Python API
 references when loaded normally. `Config.ExtensionShimDir` chooses the directory
 (default `$TMPDIR`, falling back to a memfd), and `Config.ExtensionShimMemfd` loads
-from a memfd, for systems with no writable directory; gdb hangs attaching to a program
-whose shim came from a memfd.
+from a memfd, for systems with no writable directory. A memfd stays open (sealed,
+close-on-exec) for the life of the process and is named `/proc/<pid>/fd/N` in the link
+map, so debuggers can read it; closing that descriptor makes gdb hang attaching.
 This mechanism requires glibc 2.28 or newer; see
 [`py/internal/extshim`](py/internal/extshim/extshim.go).
 The shim exposes Python API symbols rather than bundled dependencies such as OpenSSL.
@@ -233,7 +234,8 @@ of the same image, in any work directory, give the same bytes.
 
 For Windows, select `windows/arm64` or `windows/amd64` (the latter has not run outside
 the Windows CI jobs). A Windows image is not translated by bao: it is a
-set of files, PBS's `python3XY.dll` with its C runtime DLLs and the standard library's
+set of files, PBS's `python3XY.dll` with its C runtime DLLs and `python3.dll`/`python3t.dll`
+(which abi3 and, from 3.15 on both builds, abi3t extension modules bind to), the standard library's
 extension modules (`DLLs\`), plus the prebuilt glue as `pythago_glue.dll`. The package
 embeds them, and `py.Init` writes them once per image to the user's cache directory
 (`%LOCALAPPDATA%\pythago\image-<digest>`) and loads them with the Windows loader. That
@@ -792,15 +794,15 @@ runners for both). `ci/floor.sh` checks glibc requirements and runs against olde
 glibc loaders. `ci/gpu.sh gil|ft` exercises PyTorch and, on the GIL build, vLLM on an
 NVIDIA GPU, comparing applicable checks with the environment's stock Python.
 `ci/typecheck.sh` type-checks the stubs and the annotated Python sources with a pinned
-mypy (it needs uv). `ci/darwin.sh gil|ft [arm64] [amd64]` syncs the tree to a Mac per architecture over ssh
+mypy (it needs uv). `ci/darwin.sh gil|ft|gil315|ft315 [arm64] [amd64]` syncs the tree to a Mac per architecture over ssh
 (`PYTHAGO_DARWIN_ARM64_HOST`, `PYTHAGO_DARWIN_AMD64_HOST`; without arguments, on each
 architecture whose host is set) and runs the py, aio, asgi and wsgi tests there against a
 darwin image. `ci/darwin.sh glue` checks the darwin glue
 objects on the arm64 Mac, as `ci/glue.sh` does the Linux ones; in GitHub Actions,
 `ci/darwin-gha.sh` runs the same tiers on the macOS runner itself. `ci/windows-wine.sh
-gil|ft` runs the py, aio, asgi, wsgi and workers tests for windows/arm64 under Wine 11 in
+gil|ft|gil315|ft315` runs the py, aio, asgi, wsgi and workers tests for windows/arm64 under Wine 11 in
 a container on an arm64 Linux host (`image` builds the container, `sdk` copies out the headers and import libraries the
-Windows glue DLL is built with). `ci/windows.sh gil|ft` builds the windows/amd64 test
+Windows glue DLL is built with). `ci/windows.sh gil|ft|gil315|ft315` builds the windows/amd64 test
 binaries on Linux, copies them to a Windows host over ssh (`PYTHAGO_WINDOWS_AMD64_HOST`;
 it needs OpenSSH, PowerShell 7 and `tar.exe`, not Go) and runs them there, with the
 fusion passes. Smart App Control blocks the unsigned test binaries, so it must be off on
