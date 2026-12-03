@@ -243,7 +243,10 @@ func symtabObject(o *options, names []string) (string, error) {
 	return symtabO, execToolIn(o.work, o.tool("clang"), append(o.clangTarget(), "-c", "-O2", "-fPIC", "-w", "-o", "symtab.o", "symtab.c")...)
 }
 
-var pyName = regexp.MustCompile(`^_?Py`)
+// pyName matches the C API names pythago_symtab lists from an LTO-lowered libpython: the
+// extension shim's (py/extshim_linux.go's exported), PY_TIMEOUT_MAX (PyAPI_DATA,
+// cpython/pythread.h) being libpython's one export outside ^_?Py.
+var pyName = regexp.MustCompile(`^(_?Py|PY_TIMEOUT_MAX$)`)
 
 func exportedSymbols(obj string, keep func(elf.Symbol) bool) ([]string, error) {
 	f, err := elf.Open(obj)

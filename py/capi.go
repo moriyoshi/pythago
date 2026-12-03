@@ -70,7 +70,7 @@ var (
 const glueABI = 6
 
 // symbols maps every pythago_symtab name to its address; the extension shim exports the
-// C API (^_?Py) part of it.
+// C API (^_?Py, and PY_TIMEOUT_MAX) part of it.
 var symbols map[string]uintptr
 
 type symtabEntry struct {
