@@ -72,7 +72,7 @@ For each `.work/testimage/pythago-dist_linux_<arch>.json`:
 - `sysroot.sh amd64|arm64 DIR`: Ubuntu noble (+ noble-updates) packages, each checked against the `Packages` index SHA256.
 
 ### Workflows
-- `.github/workflows/ci.yml`: job `unit` over runner (`ubuntu-24.04`, `ubuntu-24.04-arm`) × variant (`gil`, `ft`) × mode (`lto`, `shared`), installing `qemu-user-binfmt zstd`, then `ci/unit.sh` and `ci/floor.sh`. Job `glue` runs `ci/glue.sh`. Caches are keyed on `cmd/pythago-dist/**`, `glue/**`, `internal/pbs/**`, `internal/toolchain/**`, `ci/**`.
+- `.github/workflows/ci.yml`: job `unit` over runner (`ubuntu-24.04`, `ubuntu-24.04-arm`) × variant (`gil`, `ft`, `gil315`, `ft315` since 2026-12-04) × mode (`lto`, `shared`), installing `qemu-user-binfmt zstd`, then `ci/unit.sh` and `ci/floor.sh`. Job `glue` runs `ci/glue.sh`. Caches are keyed on `cmd/pythago-dist/**`, `glue/**`, `internal/pbs/**`, `internal/toolchain/**`, `ci/**`.
 - `.github/workflows/gpu-nightly.yml`: self-hosted runner labels `self-hosted, linux, gpu`, variants gil/ft, `PYTHAGO_GPU_VLLM: "0"`, uploads `~/.cache/pythago-ci/gpu-*.log`.
 - Both workflows were YAML-validated but have never run (no remote yet); every tier result recorded here comes from running the `ci/` scripts locally (arm64 host, amd64 under qemu).
 

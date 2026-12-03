@@ -1,5 +1,5 @@
-# Unit and glibc-floor tiers (PLAN.md §13 M4): CPython 3.13 (gil) and 3.14t (ft), from the LTO
-# and the shared-object builds, on native amd64 and arm64 runners; each runner also
+# Unit and glibc-floor tiers (PLAN.md §13 M4): CPython 3.13 (gil), 3.14t (ft), 3.15 (gil315) and
+# 3.15t (ft315), from the LTO and the shared-object builds, on native amd64 and arm64 runners; each runner also
 # cross-builds the other architecture's image and test binaries (PYTHAGO_OTHER_ARCH=build;
 # local runs execute them under qemu-user). The glue job checks glue/prebuilt reproduces (its
 # Linux objects; the darwin ones in darwin-glue, the Windows DLLs where Wine's SDK
@@ -23,7 +23,7 @@ jobs:
       fail-fast: false
       matrix:
         runner: [ubuntu-26.04, ubuntu-26.04-arm]
-        variant: [gil, ft]
+        variant: [gil, ft, gil315, ft315]
         mode: [lto, shared]
     runs-on: ${{ matrix.runner }}
     # Both architectures have native runners: the other one's image and binaries are only
@@ -78,7 +78,7 @@ jobs:
       fail-fast: false
       matrix:
         arch: [arm64, amd64]
-        variant: [gil, ft]
+        variant: [gil, ft, gil315, ft315]
     runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@v7.0.1
@@ -106,15 +106,19 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        variant: [gil, ft]
+        variant: [gil, ft, gil315, ft315]
         target:
           - {name: arm64, runner: windows-11-arm, arch: arm64}
           - {name: amd64, runner: windows-2025, arch: amd64}
           - {name: amd64 Server Core, runner: windows-2025, arch: amd64, servercore: true}
         # Server Core is a smoke check that the binaries run in the minimal container image:
-        # the GIL variant only (the same binaries as windows-2025's own jobs, on the same host).
+        # the gil variant only (the same binaries as windows-2025's own jobs, on the same host).
         exclude:
           - variant: ft
+            target: {name: amd64 Server Core, runner: windows-2025, arch: amd64, servercore: true}
+          - variant: gil315
+            target: {name: amd64 Server Core, runner: windows-2025, arch: amd64, servercore: true}
+          - variant: ft315
             target: {name: amd64 Server Core, runner: windows-2025, arch: amd64, servercore: true}
     name: windows (${{ matrix.target.name }}, ${{ matrix.variant }})
     runs-on: ${{ matrix.target.runner }}
@@ -155,7 +159,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        variant: [gil, ft]
+        variant: [gil, ft, gil315, ft315]
         target:
           - {arch: arm64, runner: macos-26}
           - {arch: amd64, runner: macos-26-intel}

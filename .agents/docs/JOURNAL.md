@@ -7991,3 +7991,19 @@ instead of turning the analyzer off, each conversion goes through one helper.
   (331 s), ft (348 s). The darwin and Windows 3.15 tiers ran in the 3.15 unit's own
   snapshot (entry above) and were not repeated.
 - **Note:** the shared test image now holds ft315 (the last unit tier).
+
+### 2026-12-04 — GitHub Actions runs 3.15 and 3.15t: gil315 and ft315 join every variant matrix
+
+- **Context:** the user asked to add gil315 and ft315 to the GitHub Actions matrix (TODO
+  "CPython 3.15, after the audit"). Round 18 had made every tier script take them.
+- **Change (`.github/workflows/ci.yml`):** `variant: [gil, ft, gil315, ft315]` in `unit`,
+  `windows-build`, `windows` and `darwin`. The Server Core smoke job stays gil only (two
+  more `exclude` entries). Caches and artifacts are keyed by variant already. Jobs per
+  push: 23 to 43 (unit 8 to 16, windows-build 4 to 8, windows 5 to 9, darwin 4 to 8).
+- **Audit:** `ci/unit.sh`, `ci/floor.sh` (reads the image's manifests, no variant logic),
+  `ci/windows-build.sh`, `ci/windows-run.ps1` (no variant logic) and `ci/darwin-gha.sh`
+  with `ci/darwin-host.sh` (its own `gil315`/`ft315` cases) take the new names.
+- **Not run locally:** the workflow parses (PyYAML; actionlint is not installed). New
+  coverage on GitHub, never run as a whole tier before: `ci/unit.sh gil315|ft315` with
+  `PYTHAGO_MODE=lto` (round 17 ran the packages in lto on arm64 only), x86 Linux natively,
+  darwin/amd64 (no Intel Mac locally) and native windows/arm64.
