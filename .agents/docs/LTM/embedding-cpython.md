@@ -9,7 +9,7 @@ Moved verbatim from the "Durable lessons" section of `JOURNAL.md` (2026-11-17).
   fields.
 - Only **SHN_ABS** dynsym entries can make static data addresses (`PyLong_Type`,
   `_Py_NoneStruct`) visible to dlopen'ed extensions, and that requires glibc ≥ 2.28. Export
-  only `_?Py*`, so that vendored OpenSSL/zlib copies in wheels never bind to ours.
+  only `_?Py*` and `PY_TIMEOUT_MAX`, so that vendored OpenSSL/zlib copies in wheels never bind to ours.
 - Python memory cannot move to the Go heap on free-threaded builds. The GC walks mimalloc heaps
   that belong to each thread state.
 - **Every Go wrapper that forwards `uintptr` arguments to C must be `//go:uintptrescapes`**,

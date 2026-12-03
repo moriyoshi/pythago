@@ -51,7 +51,10 @@ var stdlibDrop = []string{"test", "idlelib", "tkinter", "turtledemo", "ensurepip
 // module and level in o.pycLevels, named as importlib's cache_from_source names them
 // (<name>.<tag>.pyc, .opt-1.pyc, .opt-2.pyc). py's importer reads only the file of the
 // running interpreter's level (sys.flags.optimize) and compiles the source, in memory and
-// on every start, where it is missing.
+// on every start, where it is missing. The zip's bytes depend only on the stdlib and the
+// compiling Python, not on o.work (stdlibCodeDir) or on when the Python's garbage
+// collector ran (compileallDriver); its entries are stored in walk (lexical) order, with
+// no times or permissions.
 func packStdlib(o *options, lib, targetPython string, meta pbsMeta) error {
 	stage := filepath.Join(o.work, "stdlib")
 	if err := os.RemoveAll(stage); err != nil {
@@ -105,7 +108,11 @@ func packStdlib(o *options, lib, targetPython string, meta pbsMeta) error {
 			log.Printf("no Python %s runs here (%s); the stdlib has no .pyc files and compiles on import", meta.version, python)
 		} else {
 			log.Printf("compile .pyc files with %s, optimization levels %s", python, formatLevels(o.pycLevels))
-			cmd := exec.Command(python, compileallArgs(o.pycLevels, stage)...)
+			driver := filepath.Join(o.work, "pythago_compileall.py")
+			if err := os.WriteFile(driver, []byte(compileallDriver), 0o644); err != nil {
+				return err
+			}
+			cmd := exec.Command(python, compileallArgs(driver, o.pycLevels, stage, stdlibCodeDir(meta))...)
 			cmd.Stdout, cmd.Stderr = io.Discard, io.Discard // a few files are syntax-error fixtures
 			cmd.Run()
 			o.pycCompiled = o.pycLevels
@@ -153,14 +160,61 @@ func packStdlib(o *options, lib, targetPython string, meta pbsMeta) error {
 }
 
 // compileallArgs is the command line, after the Python executable, that compiles the
-// .pyc files of the tree dir at the given optimization levels.
-func compileallArgs(levels []int, dir string) []string {
-	args := []string{"-I", "-m", "compileall", "-q", "-j0", "--invalidation-mode", "unchecked-hash"}
+// .pyc files of the tree dir at the given optimization levels with the compileallDriver
+// script at driver, recording each module as under codeDir rather than dir in its code
+// objects' co_filename.
+func compileallArgs(driver string, levels []int, dir, codeDir string) []string {
+	args := []string{"-I", driver, "-q", "-j0", "--invalidation-mode", "unchecked-hash"}
 	for _, l := range levels {
 		args = append(args, "-o", strconv.Itoa(l))
 	}
-	return append(args, dir)
+	return append(args, "-d", codeDir, dir)
 }
+
+// stdlibCodeDir is the directory the stdlib's .pyc files name their modules under
+// (co_filename): where py mounts the registered stdlib (its fsRoot, then
+// lib/pythonLibDir()), so that the bytes do not depend on the work directory and py's
+// loader, which sets co_filename to the module's path at load (_imp._fix_co_filename),
+// finds it already set. A tree served elsewhere (Config.Files, Config.Stdlib) gets its own
+// path from the loader as before, as does a stdlib compiled on a Windows host (compileall
+// joins the rest of the path with backslashes there).
+func stdlibCodeDir(meta pbsMeta) string { return "/pythago-fs/lib/python" + meta.pyver() }
+
+// compileallDriver runs compileall's command line (python driver.py <compileall
+// arguments>) with a garbage collection right before each code object is marshalled.
+// marshal sets FLAG_REF on an object that has another reference when it is written
+// (w_ref, Python/marshal.c), so a .pyc's bytes depend on every reference that is alive at
+// that moment. On a free-threaded build every code object has deferred reference
+// counting and is freed only by the garbage collector; 3.14 compiles the generator
+// expression of tuple(...), all(...) and any(...) twice and keeps one, so the other holds
+// references to the tuples and bytes they share until a collection, which runs when the
+// process's memory has grown, and 1 to 3 stdlib .pyc files differ between two runs. The
+// workers of -j0 import this script as __mp_main__, which applies the change in them too.
+// Keep -j0: the strings the compiling process has interned (its imports) decide whether
+// a qualified name's constant is the interned string, so compiling in the main process
+// (-j1, whose compileall.main imports argparse) writes a few modules (argparse, typing,
+// weakref on 3.13) differently, though again the same way every time; any number of
+// workers gives the same bytes.
+const compileallDriver = `# Written by pythago-dist: compileall with a garbage collection before each marshal.dumps.
+import gc
+import marshal
+
+_dumps = marshal.dumps
+
+
+def _collect_and_dump(*args):
+    gc.collect()
+    return _dumps(*args)
+
+
+marshal.dumps = _collect_and_dump
+
+if __name__ == "__main__":
+    import compileall
+    import sys
+
+    sys.exit(int(not compileall.main()))
+`
 
 func copyFile(src, dst string) error {
 	in, err := os.Open(src)

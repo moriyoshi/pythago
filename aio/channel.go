@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"sync"
 
+	"github.com/moriyoshi/pythago/internal/pyref"
 	"github.com/moriyoshi/pythago/py"
 )
 
@@ -237,7 +238,8 @@ type channelOp struct {
 }
 
 // channelLease carries owned Python or shared-memory payloads across a channel:
-// *py.String and *py.OwnedBuffer.
+// *py.String and *py.OwnedBuffer. Python takes one with pyref.Take, which is TakeObject
+// without the Object.
 type channelLease interface {
 	TakeObject() (*py.Object, error)
 	Close() error
@@ -249,17 +251,20 @@ type channelResult struct {
 }
 
 // python is the result as poll's a and b: its status and its value, converted. Common
-// values go straight into poll's list, without an intermediate owned Object. Complex and
-// custom values are converted here, so that a value that cannot be converted fails only
-// its operation (channelError), not the poll; o is then that conversion's object (and a
-// lease's, TakeObject's), which the caller closes once poll's list holds it.
+// values go straight into poll's list, without an intermediate owned Object. A lease is
+// taken here, as a pyref.Ref, which the list (or startChannel's result tuple) steals,
+// also when its conversion fails: no Object for it, nor for that tuple (2026-12-02).
+// Complex and custom values are converted here, so that a value that cannot be converted
+// (and a lease that cannot be taken) fails only its operation (channelError), not the
+// poll; o is then that conversion's object, which the caller closes once poll's list
+// holds it.
 func (r channelResult) python() (status, value any, o *py.Object) {
-	if b, ok := r.value.(channelLease); ok {
-		o, err := b.TakeObject()
+	if _, ok := r.value.(channelLease); ok {
+		ref, err := pyref.Take(r.value)
 		if err != nil {
 			return channelError, err.Error(), nil
 		}
-		return r.status, o, o
+		return r.status, ref, nil
 	}
 	switch r.value.(type) {
 	case nil, bool, string, []byte, int, int8, int16, int32, int64,

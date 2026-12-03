@@ -296,8 +296,8 @@ servers.
   from the symtab.
   - It is loaded with `dlopen(RTLD_GLOBAL)` from a memfd before the first extension import.
   - Extensions then `dlopen` normally from real files.
-  - Only `^_?Py` symbols are exported, so a wheel's vendored OpenSSL or zlib never binds
-    to ours.
+  - Only `^_?Py` symbols (plus `PY_TIMEOUT_MAX`, libpython's one export outside that
+    rule) are exported, so a wheel's vendored OpenSSL or zlib never binds to ours.
   - Proven with numpy, cffi, markupsafe, torch+CUDA, `torch.compile`, triton, flashinfer
     and vLLM.
 - **`Config.Environment`** is a venv-like directory. `py` adds its site-packages with

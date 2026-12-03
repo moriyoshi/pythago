@@ -747,6 +747,10 @@ darwin and Wine tiers).
 - **Result:** 1 and 5 allocations per lease, where they were 9 and 20
   (`TestOwnedBufferAllocs`). The benchmark ratios (now/before) are 0.75 to 0.94 of the
   time Go→Python and 0.49 to 0.71 Python→Go.
+- **2026-12-02:** the memoryview no longer becomes an owned Object on aio's paths: aio
+  takes the lease as an `internal/pyref` Ref that poll's list or the ready result tuple
+  steals. Go→Python Workers1 0.73 (one core) to 0.80 of the time, 10 to 5 allocations
+  (journal 2026-12-02).
 
 ### (b) The scope-backed memoryview lease: not landed
 

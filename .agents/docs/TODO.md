@@ -135,15 +135,21 @@ Open items, moved from the "Open items" section of `JOURNAL.md` on 2026-11-17. R
   `.opt-1`/`.opt-2` pycs, +20 MB (3.13) / +21.5 MB (3.14t); `import json, asyncio,
   email.message, http.client` under -O then takes 17 ms / 27 ms instead of 132 ms /
   188 ms. — *source: journal 2026-12-01, `-pyc-optimize`*
-- [ ] **3.14t stdlib pycs are not byte-reproducible (2026-12-01, found in round 15):**
-  two dist runs of the same 3.14t image differ in 1 to 3 stdlib pycs (pdb, pydoc,
-  typing, urllib.request, pathlib: marshal's FLAG_REF bits and the ref indices after
-  them), with HEAD's pythago-dist as with the new one; 3.13 is byte-identical. Also, every
-  pyc's `co_filename` is the absolute path of the work directory's stage
-  (`<work>/stdlib/...`), so the image depends on `-work` (py's loader replaces the name
-  at load, so nothing sees it at run time). If reproducible images matter: compile with
-  `-j1`/`PYTHONHASHSEED`, check whether 3.14t's marshal is stable at all, and compile with
-  `compileall -d` (or `-s`/`-p`) so the stage path does not end up in the bytecode.
+- [x] **3.14t stdlib pycs are not byte-reproducible (2026-12-01, found in round 15):**
+  two dist runs of the same 3.14t image differed in 1 to 3 stdlib pycs (marshal's
+  FLAG_REF bits), and every pyc's `co_filename` was the work directory's stage path.
+  Fixed 2026-12-02 (round 16): compileall runs through a driver that collects garbage
+  before each `marshal.dumps`, and `-d /pythago-fs/lib/python<ver>` names the modules
+  where py mounts the stdlib. Two builds with different `-work` give byte-identical
+  stdlib zips (3.13 and 3.14t, levels 0 and 0,1,2). `TestPackStdlibReproducible`,
+  `TestPackRealStdlibReproducible`, `TestPackedCodeNames`. — *source: journal
+  2026-12-02*
+- [ ] **The generated package's `bao-build_<goos>_<goarch>.json` names the work and
+  download directories (2026-12-02, round 16):** it is bao's build record (not
+  embedded), and the only file of the generated package that differs between two
+  builds with different `-work` (the stdlib zip, the `.syso` files, `symbols_*`,
+  `register_*` and the manifests are identical). bao's to change, if anyone needs a
+  byte-identical package directory.
 - [ ] **Decide whether the test image uses `-pyc-optimize 0,1,2` (2026-12-01, round 15):**
   the unit tier builds the default image, so `py`'s `TestStdlibPycOptimize` sees levels
   1 and 2 only through their absence (every module compiled). With
@@ -379,8 +385,12 @@ Added by good-sleep on 2026-11-17 (journal Work summary, 2026-11-14 to 11-17):
   moved to the request's lane, 2026-11-20; design `.agents/docs/arena-design.md`
   section 8):** LoopThread mode still reads the first chunk with `readChunk`, because
   reading to the declared length there raised 100 B throughput 6-8% but doubled p99
-  (ft 5.9 to 11.7 ms), unexplained; each Go→Python aio buffer message still makes 2 owned
-  Objects (the view, and aio's result tuple from `py.From`). Not done, by decision: a
+  (ft 5.9 to 11.7 ms), unexplained. aio lease messages (`*py.OwnedBuffer`, `*py.String`)
+  make no owned Object since 2026-12-02 (`internal/pyref`; journal 2026-12-02). Still per
+  Go-memory lease: a `runtime.Pinner` whose first `Pin` allocates and sets a finalizer,
+  and a `goBufs` map insert and delete (`newGoBuffer`, about 15% of the Workers1 profile
+  before that change, with `addfinalizer` at 5%). A pooled Pinner might pay; not
+  measured. Not done, by decision: a
   memoryview request body (ASGI requires `bytes`, and the prototype was no faster).
   — *source: journal 2026-11-20, OwnedBuffer leases*
 - [x] **Go-owned `bytes` (the fusion): landed as an opt-in, `py.Config.FusedBytes`
@@ -573,10 +583,16 @@ Added by good-sleep on 2026-11-17 (journal Work summary, 2026-11-14 to 11-17):
   `.agents-workspace/tmp/r5/shim3/exp/proto/`) cuts it to 0.24 s with a new file each time
   (A) or about 3.5 ms with a persistent cache file dyld loads (B: location, config and
   trust rule to decide; would allow loading eagerly again and retiring the lazy hook).
-  Left: non-Py names through `in_dll`, `_FuncPtr`, prototypes and `dlsym` still load it;
-  the cause is attached only on attribute/item paths; first fork pays the load; Go/purego
-  loading of a Py*-binding library must trigger the load itself; `PY_TIMEOUT_MAX` not
-  exported (outside `^_?Py`, Linux too); no lib-dynload. The hook relies on ctypes's
+  Done 2026-12-02: `PY_TIMEOUT_MAX` is exported on Linux and macOS (rule
+  `^(_?Py|PY_TIMEOUT_MAX$)`, `TestExtensionShimExports` on both). Won't do: non-Py names
+  through `in_dll`, `_FuncPtr`, prototypes and `_ctypes.dlsym` still load it, by design:
+  the getter cannot see the name, ctypes's types and metaclasses are immutable, and the
+  only hook that sees the name first (the `ctypes.dlsym` audit event) is a permanent audit
+  hook (+54-72 ns per ctypes call on 3.14, +57-64 ns per `sys._getframe`). Left: the cause
+  is attached only on attribute/item paths; first fork pays the load; Go/purego loading
+  of a Py*-binding library must trigger the load itself (needs an exported `py` function:
+  the user's API call); no lib-dynload. Option B (persistent cache, about 3.5 ms) would
+  retire all of these at once. The hook relies on ctypes's
   `CDLL.__getitem__`, `_handle` and `CDLL._load_library`: re-check on each CPython bump.
   Executable exports would need Go linker or bao work. — *source: journal 2026-11-18,
   macOS shim loads lazily; journal 2026-11-19, macOS shim failed load*

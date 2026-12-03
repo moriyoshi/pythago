@@ -10,7 +10,9 @@ import (
 
 // exported matches the C API names the extension shim exports, as on Linux: only the
 // interpreter's, never another library's (wheels' vendored copies must bind to their own).
-var exported = regexp.MustCompile(`^_?Py`)
+// PY_TIMEOUT_MAX (PyAPI_DATA, cpython/pythread.h) is libpython's one export outside ^_?Py.
+// extensionShimHookSrc's api_name applies the same rule.
+var exported = regexp.MustCompile(`^(_?Py|PY_TIMEOUT_MAX$)`)
 
 // loadExtensionShim makes the C API visible to C extensions. bao's loader, not dyld,
 // mapped the image's libpython, so dyld knows none of its symbols; extensions, linked
@@ -106,7 +108,14 @@ func extensionShimHook(cfg Config) error {
 //     too), except while CDLL.__getitem__ (behind dll.name and dll["name"]) looks up a
 //     name outside the C API, which the shim does not export. A dlopen(None) not made by
 //     CDLL._load_library, or made for a subclass that shadows _handle, loads the shim at
-//     once, as the returned handle reaches dlsym unseen;
+//     once, as the returned handle reaches dlsym unseen. The other lookups (in_dll,
+//     _FuncPtr and prototypes called with (name, dll), _ctypes.dlsym(dll._handle, name))
+//     load the shim whatever the name: the first two read _handle from C, and the third
+//     reads it before the call, so the getter cannot see the name; ctypes's base types and
+//     metaclasses are immutable, so in_dll and CFuncPtr's constructor cannot be wrapped.
+//     The one place that sees the name first is the ctypes.dlsym audit event, and an audit
+//     hook cannot be removed: every audit event would call it for the life of the process
+//     (each ctypes foreign call in 3.14, each sys._getframe);
 //   - _interpreters.create, behind concurrent.interpreters (3.14) and
 //     InterpreterPoolExecutor: a new interpreter has its own _imp and _ctypes, which these
 //     wrappers do not reach, so the shim is loaded before the first one is created. An
@@ -193,6 +202,10 @@ def _install(load):
             return cls
         return None
 
+    def api_name(name):
+        # Whether the shim exports name: the rule of exported (extshim_darwin.go).
+        return name.startswith(("Py", "_Py")) or name == "PY_TIMEOUT_MAX"
+
     def handle_on_lookup(cls):
         orig = cls.__dict__.get("_handle", missing)
         default = 0 if orig is missing else orig
@@ -212,9 +225,9 @@ def _install(load):
             def getitem_(self, name_or_ordinal):
                 if loaded:
                     return getitem(self, name_or_ordinal)
-                if isinstance(name_or_ordinal, str) and not name_or_ordinal.startswith(("Py", "_Py")):
-                    # The shim exports only the C API (^_?Py): this lookup finds the
-                    # same symbol, or none, with it or without.
+                if isinstance(name_or_ordinal, str) and not api_name(name_or_ordinal):
+                    # The shim exports only the C API: this lookup finds the same symbol,
+                    # or none, with it or without.
                     other = getattr(lookup, "other", False)
                     lookup.other = True
                     try:

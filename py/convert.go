@@ -12,6 +12,7 @@ import (
 
 	"github.com/moriyoshi/pythago/internal/fusion"
 	"github.com/moriyoshi/pythago/internal/lease"
+	"github.com/moriyoshi/pythago/internal/pyref"
 )
 
 // Tuple converts to a Python tuple; other slices convert to lists.
@@ -88,6 +89,8 @@ func fromRaw(v any) (uintptr, error) {
 	case *Object:
 		incRef(v.p)
 		return v.p, nil
+	case pyref.Ref:
+		return v.P, nil // stolen
 	case bool:
 		if v {
 			incRef(cTrue)
@@ -245,6 +248,9 @@ func build(kind uintptr, n int, item func(int) any) (uintptr, error) {
 	for i := range n {
 		if err = setValue(&items[i], item(i), &arena); err != nil {
 			releaseValues(items[:i])
+			for j := i + 1; j < n; j++ {
+				dropRef(item(j))
+			}
 			break
 		}
 	}
@@ -271,6 +277,9 @@ func callValues(callable uintptr, args []any, kwargs uintptr) (uintptr, error) {
 	for i, a := range args {
 		if err := setValue(&items[i], a, &arena); err != nil {
 			releaseValues(items[:i])
+			for _, x := range args[i+1:] {
+				dropRef(x)
+			}
 			sc.bytes.Adopt(arena)
 			return 0, err
 		}
@@ -345,6 +354,8 @@ func setValue(pv *pyValue, x any, arena *[]byte) error {
 			return setObject(pv, x)
 		}
 		setBorrowed(pv, v)
+	case pyref.Ref:
+		*pv = pyValue{tag: pvObject, a: uint64(v.P)} // stolen, as a value converted on its own
 	default:
 		return setObject(pv, x)
 	}

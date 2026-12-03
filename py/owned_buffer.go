@@ -143,10 +143,19 @@ func (b *OwnedBuffer) TakeObject() (*Object, error) {
 	if b == nil {
 		return None(), nil
 	}
+	p, err := b.take()
+	if err != nil {
+		return nil, err
+	}
+	return own(p), nil
+}
+
+// take is TakeObject's memoryview as a new reference, without an Object (pyref.Take).
+func (b *OwnedBuffer) take() (uintptr, error) {
 	b.mu.Lock()
 	if b.closed {
 		b.mu.Unlock()
-		return nil, errors.New("py: buffer is closed or transferred")
+		return 0, errors.New("py: buffer is closed or transferred")
 	}
 	b.closed = true
 	data, export, readOnly := b.data, b.export, b.readOnly
@@ -165,19 +174,24 @@ func (b *OwnedBuffer) TakeObject() (*Object, error) {
 		gb, err := newGoBuffer(&b.pin, unsafe.Pointer(unsafe.SliceData(data)), uintptr(len(data)), 1, readOnly,
 			&formatB[0], b.shape[:])
 		if err != nil {
-			return nil, err
+			return 0, err
 		}
 		r = call1(cMemoryViewFromObject, gb)
 		decRef(gb)
 	}
-	view, err := result(r)
+	p, err := rawResult(r)
 	if err != nil {
-		return nil, err
+		return 0, err
 	}
 	// Python exporters may be typed or multidimensional; expose a flat byte view.
 	if export != nil && (export.ItemSize() != 1 || export.Format() != "B" || len(export.Shape()) != 1) {
+		view := own(p)
 		defer view.Close()
-		return view.CallMethod("cast", "B")
+		flat, err := view.CallMethod("cast", "B")
+		if err != nil {
+			return 0, err
+		}
+		return flat.steal(), nil
 	}
-	return view, nil
+	return p, nil
 }

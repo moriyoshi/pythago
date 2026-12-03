@@ -228,7 +228,8 @@ http.client`. `-pyc-optimize 0,1,2` compiles those levels too, for about 20 MB m
 the image; list only the levels the program runs at (`-pyc-optimize 2` for a program
 that always runs with `-OO`). Application code in `Config.Files` follows the same rule:
 ship its `.opt-N.pyc` files with it (`python -m compileall -o 0 -o 1 -o 2
---invalidation-mode checked-hash`).
+--invalidation-mode checked-hash`). The standard library zip is reproducible: two builds
+of the same image, in any work directory, give the same bytes.
 
 For Windows, select `windows/arm64` or `windows/amd64` (the latter has not run outside
 the Windows CI jobs). A Windows image is not translated by bao: it is a
@@ -729,7 +730,9 @@ runs native Python code with the host process's privileges. The default Linux im
 requires glibc 2.18 or newer; loading C extensions requires glibc 2.28 or newer. On
 macOS, the extension shim loads (about 0.3-0.5 s, once per process) at the first
 extension import, `dlopen` of a library not loaded yet, C API lookup through ctypes
-(a C API name through `ctypes.pythonapi` or `CDLL(None)`), subinterpreter, or fork;
+(by attribute or item, a C API name through `ctypes.pythonapi` or `CDLL(None)`;
+`in_dll`, prototypes and `_ctypes.dlsym` through them load it for any name),
+subinterpreter, or fork;
 programs that do none of these start in about 0.045 s, `import ctypes` included.
 Subinterpreters (`concurrent.interpreters`) import from the embedded standard library and
 the application's file systems like the main interpreter, but cannot call Go functions.

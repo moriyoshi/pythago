@@ -68,7 +68,7 @@ Pipeline (the Go port of the spikes' `build.sh`):
 
 ### Outputs
 - Per target: `register_<os>_<arch>.go`, the bao `.syso`/`.go`/`.s` files, `pythago-dist_<os>_<arch>.json` (manifest: `glibc_floor`, `mode`, ...), `bao-manifest_linux_<arch>.json` (bao's, including `linux_imports_above_version_cap`), and the PBS license notices.
-- The stdlib zip, with `.pyc` files from `compileall -o <level>... --invalidation-mode unchecked-hash` by a same-version host Python, at the `-pyc-optimize` levels (0 by default).
+- The stdlib zip, with `.pyc` files from `compileall -o <level>... --invalidation-mode unchecked-hash -d /pythago-fs/lib/python<pyver>` by a same-version host Python (through a driver script that runs `gc.collect()` before each `marshal.dumps`), at the `-pyc-optimize` levels (0 by default). The zip is byte-reproducible: it depends neither on `-work` nor on when the compiling Python's collector ran (3.14t's deferred-refcount code objects otherwise set marshal FLAG_REF bits at random). Only bao's `bao-build_*.json` record in the generated package names the work directory.
 - Several targets share one package directory. bao writes to a scratch directory and only that target's files move in, so targets accumulate per GOARCH.
 
 ### Importer (`py/fsimport.go`)

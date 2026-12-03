@@ -134,6 +134,11 @@ func callArgs(callable uintptr, args []Arg) (uintptr, error) {
 	for i := range args {
 		if err := args[i].set(&items[i], &arena); err != nil {
 			releaseValues(items[:i])
+			for _, a := range args[i+1:] {
+				if a.kind == argAny {
+					dropRef(a.x)
+				}
+			}
 			sc.bytes.Adopt(arena)
 			return 0, err
 		}

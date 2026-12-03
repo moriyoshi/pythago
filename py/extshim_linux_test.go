@@ -81,3 +81,22 @@ assert r.returncode != 0 and "both a directory and a memfd" in r.stderr, (r.retu
 `)
 	})
 }
+
+// Only the interpreter's C API is in the global scope: ^_?Py and PY_TIMEOUT_MAX, libpython's
+// one export outside ^_?Py (a data symbol, LLONG_MAX / 1000 with POSIX threads, as stock
+// CPython's ctypes.pythonapi finds it), not the glue's pythago_* functions, which the image
+// also lists.
+func TestExtensionShimExports(t *testing.T) {
+	do(t, func() error {
+		return py.Exec(`
+import ctypes
+g = ctypes.CDLL(None)
+for name in ("PyLong_FromLong", "_Py_NoneStruct", "PyExc_SystemError", "_PyRuntime", "Py_IsInitialized"):
+    assert hasattr(g, name), f"{name} is not in the global scope"
+assert ctypes.c_longlong.in_dll(g, "PY_TIMEOUT_MAX").value == (2**63 - 1) // 1000
+assert ctypes.c_longlong.in_dll(ctypes.pythonapi, "PY_TIMEOUT_MAX").value == (2**63 - 1) // 1000
+for name in ("pythago_py_abi", "pythago_py_call", "pythago_symtab"):
+    assert not hasattr(g, name), f"{name} is in the global scope"
+`)
+	})
+}

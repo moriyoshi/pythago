@@ -74,9 +74,10 @@ assert r.returncode != 0 and "extension shim" in r.stderr and "missing" in r.std
 	})
 }
 
-// Only the interpreter's C API (^_?Py) is in the global scope: not the glue's pythago_*
-// functions, which the image also lists, nor PY_TIMEOUT_MAX, libpython's one export
-// outside the rule (no extension in the tested wheels binds it).
+// Only the interpreter's C API is in the global scope: ^_?Py and PY_TIMEOUT_MAX, libpython's
+// one export outside ^_?Py (a data symbol, LLONG_MAX / 1000 with POSIX threads, as stock
+// CPython's ctypes.pythonapi finds it), not the glue's pythago_* functions, which the image
+// also lists.
 func TestExtensionShimExports(t *testing.T) {
 	do(t, func() error {
 		return py.Exec(`
@@ -87,7 +88,8 @@ g = ctypes.CDLL(None)
 for name in ("PyLong_FromLong", "_Py_NoneStruct", "PyExc_SystemError", "_PyRuntime", "Py_IsInitialized",
              "PyLong_FromLongLong", "PyObject_CallMethod", "Py_InitializeEx"):
     assert hasattr(g, name), f"{name} is not in the global scope"
-for name in ("pythago_py_abi", "pythago_py_call", "pythago_symtab", "PY_TIMEOUT_MAX"):
+assert ctypes.c_longlong.in_dll(g, "PY_TIMEOUT_MAX").value == (2**63 - 1) // 1000
+for name in ("pythago_py_abi", "pythago_py_call", "pythago_symtab"):
     assert not hasattr(g, name), f"{name} is in the global scope"
 `)
 	})
@@ -113,11 +115,13 @@ extern PyObject *PyUnicode_FromString(const char *);
 extern int Py_IsInitialized(void);
 extern PyObject *PyExc_SystemError;
 extern char _Py_NoneStruct;
+extern const long long PY_TIMEOUT_MAX;
 PyObject *probe_long(long v) { return PyLong_FromLong(v); }
 PyObject *probe_str(void) { return PyUnicode_FromString("from a bundle"); }
 int probe_initialized(void) { return Py_IsInitialized(); }
 PyObject *probe_exc(void) { return PyExc_SystemError; }
 void *probe_none(void) { return &_Py_NoneStruct; }
+long long probe_timeout(void) { return PY_TIMEOUT_MAX; }
 `), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -133,11 +137,13 @@ lib.probe_long.argtypes = [ctypes.c_long]
 lib.probe_str.restype = ctypes.py_object
 lib.probe_exc.restype = ctypes.py_object
 lib.probe_none.restype = ctypes.c_void_p
+lib.probe_timeout.restype = ctypes.c_longlong
 assert lib.probe_initialized() == 1
 assert lib.probe_long(12345678901) == 12345678901
 assert lib.probe_str() == "from a bundle"
 assert lib.probe_exc() is SystemError, lib.probe_exc()
 assert lib.probe_none() == id(None)
+assert lib.probe_timeout() == ctypes.c_longlong.in_dll(ctypes.pythonapi, "PY_TIMEOUT_MAX").value == (2**63 - 1) // 1000
 `, bundle))
 	})
 }
@@ -451,6 +457,10 @@ func TestExtensionShimLazyCtypesLookup(t *testing.T) {
 		{"raw dlopen", "import _ctypes", "_ctypes.dlopen(None) != 0", false},
 		{"other first", "lib = ctypes.CDLL(None)\nassert lib.getpid() > 0 and lib['getpid']", "lib.Py_IsInitialized() == 1", false},
 		{"hasattr", "", `hasattr(ctypes.pythonapi, "Py_IsInitialized")`, false},
+		// PY_TIMEOUT_MAX is exported, though outside ^_?Py: CDLL.__getitem__ must not take
+		// it for another library's name.
+		{"timeout attribute", "", "ctypes.pythonapi.PY_TIMEOUT_MAX", false},
+		{"timeout in_dll", "", `ctypes.c_longlong.in_dll(ctypes.pythonapi, "PY_TIMEOUT_MAX").value == (2**63 - 1) // 1000`, false},
 		{"shadowed", "class Lib(ctypes.PyDLL): _handle = 0\nlib = Lib(None)", "lib.Py_IsInitialized() == 1", true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -686,6 +696,7 @@ for lib in (api, ctypes.PyDLL(None), ctypes.CDLL(None)):
     assert getattr(lib, "PyLong_FromLong", None) is None
     assert "symbol not found" in raises(AttributeError, lambda: lib.Py_IsInitialized)
     assert "symbol not found" in raises(AttributeError, lambda: lib["PyLong_FromLong"])
+    assert "symbol not found" in raises(AttributeError, lambda: lib.PY_TIMEOUT_MAX)
 raises(AttributeError, lambda: api._FuncPtr(("Py_IsInitialized", api)), cause=False)
 raises(AttributeError, lambda: ctypes.PYFUNCTYPE(ctypes.c_int)(("Py_IsInitialized", api)), cause=False)
 raises(ValueError, lambda: ctypes.c_int.in_dll(api, "Py_OptimizeFlag"), cause=False)

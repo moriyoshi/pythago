@@ -7177,3 +7177,365 @@ instead of turning the analyzer off, each conversion goes through one helper.
   - `internal/connectex` goes once the minimum Go contains `00be0f2640a1`.
 
 - **Round 15 gate (2026-12-01, the whole round's tree):** `ci/unit.sh` gil and ft (1453 s, 1436 s; the new `cmd/pythago-dist` tests included), `ci/windows.sh` gil and ft (Windows 11; 341 s, 363 s), `ci/windows-wine.sh` gil and ft (652 s, 734 s) and `ci/darwin.sh` gil and ft (arm64 only, with only `PYTHAGO_DARWIN_ARM64_HOST` set; 313 s, 318 s) passed, with no failing test in any log.
+
+## 2026-12-02 — tackle-todos round 16: aio lease messages without owned Objects, reproducible stdlib pycs, `PY_TIMEOUT_MAX` exported
+
+- **Context:** the user chose three items: the aio buffer message's owned Objects, the 3.14t pyc reproducibility found in round 15, and the macOS shim leftovers (not: a 3.15 readiness audit, though python-build-standalone 20261201 ships CPython 3.15.2). Upstream check: python/cpython#160321 is still open, with no fix PR. Three agents in parallel, on disjoint files; their entries follow.
+
+## 2026-12-02 — aio lease messages reach Python without an owned Object: Go→Python buffer receive 0.73 to 0.81 of the time, 10 to 5 allocations
+
+- **Who:** round 16 agent r16a, on the coordinator's TODO item "each Go→Python aio buffer
+  message still makes 2 owned Objects". Constraints: stay in `aio/` and non-darwin
+  `py/` files, no glue or ABI change, no `ci/unit.sh` (the shared image is ft).
+- **Audit (HEAD 99ffd40):** leases reach Python on two paths, both in `aio/channel.go`,
+  and only there. `Loop.Post` cannot carry one (`py.From` of an `*OwnedBuffer` is
+  "cannot convert"), and a channel's `[]byte` and `string` go into the build arena or a
+  raw `bytes`, with no Object.
+  - **Ready receive** (`startChannel`, `work == nil`): `TakeObject`'s memoryview
+    (`own`: an Object, its `AddCleanup`), then `py.From(py.Tuple{status, o})`, a second
+    Object and cleanup, which the Func's return stole (`Cleanup.Stop`), and `o.Close()`
+    (`Stop` and a `decRef` C call). Still 2 owned Objects, so the item was true here.
+  - **Pending receive** (`poll`, `channelResult.python`): the flat list
+    (`ListResult.Build`) made the result tuple go away, but the view was still an Object,
+    closed after `Build` (`Stop`, `decRef`). 1 owned Object.
+  - `*py.String` the same, except that the lease's Object already exists:
+    ready path 1 new Object (the tuple), plus `Stop` and `decRef` of the lease's.
+  - Profile (`BenchmarkChannelBuffer/GoToPython/Workers1/4096`, core 5, 3.14t):
+    `py.own` 7.3%, `Cleanup.Stop` 3.3%, `decRef` 1.7%, plus the GC work of their
+    allocations (`gcBgMarkWorker` 17% overall).
+- **Prototype first** (scratch, a raw reference type that conversion steals): ready
+  path 2370 to 1741 ns (10 to 5 allocations), poll path 1212 to 955 ns (6 to 4). It paid,
+  so it was landed.
+- **Change:**
+  - `internal/pyref` (new): `Ref{P uintptr}`, a new reference that py's conversion
+    steals, and `Take`, set by py at init, which takes a lease into a Ref.
+  - py: `setValue` describes a Ref as `pvObject` (the glue consumes those, also on
+    failure); `fromRaw` returns it. When a conversion fails in Go before reaching a Ref
+    (`build`, `callValues`, `callArgs`), `dropRef` releases the Refs after the failing
+    item, also inside a Tuple or `[]any`, so a Ref is stolen exactly once whatever
+    happens. `OwnedBuffer.TakeObject` is now `own(take())`; `takeRef` (py/pyref.go)
+    uses `take` for buffers and `steal` of the lease's Object for strings.
+  - aio: `channelResult.python` returns `pyref.Take(lease)` as the value, no Object, so
+    poll's list and `startChannel`'s `py.Tuple{status, ref}` (converted by the Func's
+    return) steal it. A lease that cannot be taken still fails only its operation
+    (`channelError`).
+  - No public API, glue or ABI change. Rejected: converting leases inside `py.From`
+    (public, and a cast or closed-lease failure would then fail the whole poll instead
+    of the operation); a pointer-shaped Ref to save its 8-byte box (a `cptr` of a
+    PyObject* could point into Go memory under `FusedBytes`).
+- **Numbers** (go1.26.11 linux/arm64, CPython 3.14.10t; `aio.base.test` from HEAD
+  99ffd40 and `aio.new.test` from the change, both with the new benchmark; 6 interleaved
+  rounds, order alternating, `-test.benchtime 1s`; script
+  `.agents-workspace/tmp/r16a/bench.sh`, logs `bench-c9.log`, `bench-c17.log`). Core 5
+  was taken by another agent's pinned benchmark, so core 9 (GOMAXPROCS 1) and cores 17-19
+  (GOMAXPROCS 3). Ratio new/base, median [min-max]:
+
+  | benchmark | core 9 | cores 17-19 | allocs/op |
+  |---|---|---|---|
+  | ChannelBuffer GoToPython Workers1 4 KiB | 0.730 [0.704-0.744] (2416 → 1740 ns) | 0.804 [0.787-0.862] | 10 → 5 |
+  | ChannelBuffer GoToPython Workers1 64 KiB | 0.770 [0.751-0.788] | 0.805 [0.771-0.830] | 10 → 5 |
+  | ChannelBuffer GoToPython Workers32 4 KiB | 0.939 [0.932-0.961] | 0.826 [0.679-0.955] | 11 → 7 (core 9), 10 → 5 |
+  | ChannelBuffer GoToPython Workers32 64 KiB | 0.908 [0.877-0.916] | 0.808 [0.606-0.860] | 11 → 7 (core 9), 10 → 5 |
+  | PollChannelBuffer events=1 (new, poll path alone) | 0.792 [0.783-0.805] (1210 → 960 ns) | 0.798 [0.746-0.813] | 6 → 4 |
+  | PollChannelBuffer events=8 | 0.814 [0.786-0.864] | 0.770 [0.698-0.801] | 55 → 39 |
+  | ChannelBuffer PythonToGo Workers1 4 KiB (untouched path, neutral) | 0.997 [0.988-1.005] | 0.987 [0.702-1.003] | 3 → 3 |
+
+  Not measured on 3.13 (the shared image held ft; it was not regenerated).
+- **Tests:**
+  - aio `TestPollChannelBufferAllocs` (internal): at most 5 allocations a message on the
+    poll path, the test's own 3 included (measured 4.00 and 4.88; was 6.00 and 6.88).
+  - aio `TestChannelBufferReadyAllocs`: at most 4 a ready receive (measured 4.02; was 9.02).
+  - aio `TestChannelLeaseReferences`: ready and pending paths, each with a Go-memory
+    buffer (views dead after `del`, pins back), a Python exporter (refcount and resize),
+    and a `*py.String` (refcount), 100 receives after a first.
+  - py `TestRefStolen`: From, a Tuple, nested `[]any`, a map, `ListResult.Build`, a Func's
+    result, Call, CallArgs, succeeding and failing on either side of the Ref and in C:
+    refcount unchanged. py `TestTakeRef`: nil leases give None, a taken or closed lease is
+    refused, a non-lease is refused.
+  - `BenchmarkPollChannelBuffer` (aio, internal): the poll path alone.
+- **Controls** (scratch tree `.agents-workspace/tmp/r16a/ctl`, go.work on the shared
+  image):
+  - C1, the lease through `TakeObject` again: `a buffer message on the poll path
+    allocates 6.00 times, want at most 5` (6.88 at events=8), and `a ready buffer receive
+    allocates 9.02 times, want at most 4`. `TestChannelLeaseReferences` passed, as
+    expected.
+  - C2, the Ref converted as borrowed (not stolen): all six `TestChannelLeaseReferences`
+    subtests fail, e.g. `AssertionError: after 100 receives 104, after the first 4: a
+    reference leaked or was released twice`; `TestRefStolen` fails on every succeeding
+    case (`From: the object's reference count went from 2 to 3`, ...).
+  - C3, a reference kept on the ready path only: the three Ready subtests fail, the three
+    Pending ones pass. C4, the same on the poll path only: the Pending ones fail, the Ready
+    ones pass. So each path is observed on its own.
+  - C5, no `dropRef` on a Go-side failure: `From of a Tuple, failing before it: the
+    object's reference count went from 2 to 3`, and the nested, ListResult, Call and
+    CallArgs cases.
+- **Gate (agent):** gofmt (pinned) and vet clean; `go test` of py, aio, asgi (inline and
+  `PYTHAGO_ASGI_LOOP_THREAD=1`), wsgi, workers, env on the ft image. `ci/unit.sh` not run
+  (left to the round gate).
+- **Carry:**
+  - An owned `*py.Object` costs an allocation, an `AddCleanup` (its closure is a second)
+    and a `Stop` plus a `decRef` call to release; on a per-message path that was a quarter
+    of the time. Hand references between py and aio as `pyref.Ref`, which conversion
+    steals, and keep the rule: a Ref reaches exactly one conversion.
+  - Benchmark patterns: `go test -bench` splits the pattern on `/`, so an alternation
+    across levels (`A/x$|B`) matches nothing; run each pattern on its own.
+  - Remaining per Go-memory lease: the Pinner's first-Pin allocation and finalizer and
+    the `goBufs` map (TODO).
+
+## 2026-12-02 — The stdlib zip is byte-reproducible: 3.14t's pycs depended on when its garbage collector ran, and every pyc named the work directory
+
+- **Context:** TODO "3.14t stdlib pycs are not byte-reproducible" (round 15), approved by
+  the user. Goal: two `pythago-dist` runs of the same image, with different `-work`,
+  give byte-identical `stdlib_<goos>_<goarch>.zip`, 3.13 and 3.14t, with nothing
+  changed at run time. Only `cmd/pythago-dist/stdlib.go` and `stdlib_test.go` changed.
+- **Audit (stock PBS 20261110 Pythons on linux/arm64, `-I -m compileall -q
+  --invalidation-mode unchecked-hash -o 0 -d /X` on copies of the stdlib with
+  packStdlib's drops, scripts in `.agents-workspace/tmp/r16p/audit/`):**
+  - Path: without `-d` every pyc's `co_filename` is `<work>/stdlib/...` (all 556 pycs
+    differ between two work directories). With a constant `-d`, copies in different
+    directories give identical bytes (0 differences over 8 runs), so `co_filename` is the
+    only path in a pyc. The zip itself is already fixed: entries in WalkDir (lexical)
+    order, no times (1980-01-01), no attributes; the pyc header is the unchecked-hash one
+    (flags 1, the source's SipHash), which depends only on the source.
+  - Marshal, 3.14.10t: `-j0` 4 runs: 8 pyc differences against run 1 (pdb, turtle,
+    typing, pathlib, unittest.case); `-j1` 4 runs: 4 (functools, pydoc,
+    email._header_value_parser); `PYTHONHASHSEED=0 -j0` 4 runs: 13. 3.14.10 (GIL) and
+    3.13.18 `-j0` 4 runs: 0. So neither parallelism nor the hash seed; the free-threaded
+    build.
+  - `-j1` with `gc.disable()` before compileall, 6 runs: 0 differences; with the
+    collector on, 6 runs: 9. A `marshal.dumps` of one compiled `pathlib` before and after
+    `gc.collect()` differs in-process on 3.14t only, and only in a `<genexpr>` code object
+    passed to `tuple(...)`: its localsplusnames tuple, linetable and exceptiontable carry
+    FLAG_REF before the collection and not after (and the ref indices after them shift).
+    Minimal case: `def f(x): return tuple(i for i in x)`, also `all(...)` and `any(...)`,
+    differs before/after a collection on 3.14t; `list(...)`, `sorted(...)` and the GIL
+    build do not.
+- **Cause (CPython v3.14.10):**
+  - marshal writes FLAG_REF for any object that is not uniquely referenced:
+    `w_ref`, Python/marshal.c L381-395
+    (https://github.com/python/cpython/blob/v3.14.10/Python/marshal.c#L381-L395), via
+    `_PyObject_IsUniquelyReferenced`, Include/internal/pycore_object.h L183-196 (on the
+    free-threaded build: owned by this thread, `ob_ref_local == 1`, `ob_ref_shared == 0`).
+    3.13 has the same rule as `Py_REFCNT(v) == 1` (v3.13.18 Python/marshal.c L321).
+  - 3.14's codegen compiles the generator expression argument of `tuple`, `all` and
+    `any` twice: once for the inlined loop (`maybe_optimize_function_call`,
+    Python/codegen.c L3863-3954, `VISIT(c, expr, generator_exp)` at L3917) and again for
+    the fallback call (`codegen_call`, L4051-4074, `codegen_call_helper` at L4069). The
+    two code objects share their tuples and bytes through the constant cache
+    (Python/assemble.c L447-453, L588-596, L652, `_PyCompile_ConstCacheMergeOne`,
+    Python/compile.c L1341), and one of them is dropped as a duplicate constant.
+  - On the free-threaded build every code object gets deferred reference counting when
+    it is created (Objects/codeobject.c L756-759: `_PyObject_AssignUniqueId`, which calls
+    `_PyObject_SetDeferredRefcount`, Python/uniqueid.c L96), so the dropped one is freed
+    only by the garbage collector. Until then its references keep the shared objects from
+    being uniquely referenced.
+  - The free-threaded collector runs when the process's memory has grown
+    (`gc_should_collect_mem_usage`, Python/gc_free_threading.c L2084-2120, reading RSS in
+    `get_process_mem_usage`), which differs from run to run: whether a collection fell
+    between the compile and the marshal of such a module decides its bytes.
+- **Fix:**
+  - `compileallDriver`, a script pythago-dist writes to `<work>/pythago_compileall.py` and
+    runs as `python -I <driver> -q -j0 --invalidation-mode unchecked-hash -o N... -d
+    <codeDir> <stage>`: it replaces `marshal.dumps` with `gc.collect()` then the real
+    `dumps`, and runs `compileall.main()`. The `-j0` workers (forkserver) import the
+    script as `__mp_main__`, so the patch reaches them (checked: `-j0` gives the same
+    bytes as an in-process `-j1` run on 3.14t, and 0 differences over 18 runs).
+  - `-d stdlibCodeDir(meta)` = `/pythago-fs/lib/python<pyver>`: where py mounts the
+    registered stdlib (fsRoot + `lib/` + pythonLibDir), so `_imp._fix_co_filename` in
+    GoFSLoader finds the name already set. Config.Files and Config.Stdlib trees, and a
+    stdlib compiled on a Windows host (compileall joins with backslashes there), still
+    get their path from the loader at load.
+  - Rejected: `-j1` (does not fix it: 4 differences in 4 runs, and 2 to 4 times slower);
+    `PYTHONHASHSEED` (no effect); `gc.disable()` (deterministic, but on 3.14t no code
+    object is ever freed, so every compile's objects stay for the process's life, and
+    it writes the extra FLAG_REF bits into 61 pycs); re-marshalling the pycs afterwards
+    (`dumps(loads(...))` interns strings and changes far more than the bits).
+- **Side findings (they do not vary between runs, so they are not fixed):**
+  - The bytes also depend on the strings the compiling process has interned: a
+    qualified-name constant (`finalize._Info`) is the interned `co_qualname` string or a
+    separate one depending on whether an equal string was already interned (Objects/
+    codeobject.c L525-527 interns `co_qualname` in place; `marshal.loads` interns the
+    strings of every module the process imported). So on 3.13 a single-process compile
+    (`-j1`, whose `compileall.main` imports argparse) writes argparse, typing and weakref
+    differently from the `-j0` workers (9 of 1602 pycs at 0,1,2), and a pyc compiled in a
+    process that has imported that module differs from one compiled in a fresh process.
+    Every `-j0` worker has the same imports (none happen during compiling: checked), and
+    `-j2`, `-j3`, `-j5`, `-j8` give the `-j0` bytes on 3.13 and 3.14t. A host without
+    a working ProcessPoolExecutor (compileall falls back to in-process) would get other,
+    but again fixed, bytes.
+  - On 3.13 a collection before `marshal.dumps` changes typing's pyc too (cyclic garbage
+    holds a reference): stable before only because the GIL collector's schedule happened
+    to be the same. The driver collects on every build.
+- **Results:** new pythago-dist, linux/arm64 shared mode, `-work` different each time:
+  3.14t level 0, 4 builds, identical stdlib zips; 3.14t `-pyc-optimize 0,1,2`, 10
+  builds, identical; 3.13 level 0, 4 builds, and 0,1,2, 3 builds, identical. HEAD's
+  pythago-dist, one `-work` reused, 5 3.14t builds: pairs differ in 2, 2, 0, 1 pycs.
+  Whole generated package (new tool, two `-work`): only `bao-build_linux_arm64.json`
+  differs (bao's record of its inputs, with the work and download paths; not embedded).
+- **Tests (`cmd/pythago-dist/stdlib_test.go`):**
+  - `TestPackStdlibReproducible`: packs a fixture (round 15's plus `genexp.py`, with
+    `tuple`/`all`/`any` generator expressions, and `tbmod.py`) at 0,1,2 in two work
+    directories; the zips must be identical, every pyc's `co_filename` must be under
+    `stdlibCodeDir`, and every pyc must equal `marshal.dumps` of its source compiled in
+    another process with a collection before the dump. The fixture's qualified names are
+    its own (`pythago_fixture_*`), so no module loaded in either process interns them.
+  - `TestPackRealStdlibReproducible`: copies the test image's whole stdlib (556 sources on
+    3.14t) out through `_pythago_fs`, packs it twice, same checks without the
+    cross-process bytes comparison (the interned-strings effect above makes that fail
+    for typing, weakref, argparse, ftplib, which are imported or compiled differently in
+    the checking process). About 1.3 s natively.
+  - `TestPackedCodeNames`: a child serves the packed fixture as Config.Files and imports
+    it and some of the stdlib: tbmod's `__file__` is `/pythago-fs/app/tbmod.py`, read
+    from its pyc; every nested code object and the four traceback entries name it, with
+    their source lines; `json.loads("{")`'s traceback names `json/__init__.py` and
+    `json/decoder.py` under `/pythago-fs/lib/python<ver>`; and every function defined in
+    a GoFSLoader module (2665 code objects on 3.14t) names its module's `__file__`.
+  - `TestParsePycOptimize` pins the new command line and `stdlibCodeDir`.
+  - Passed on the shared ft image (HEAD-built), on new-tool 3.14t and 3.13 images
+    (`.agents-workspace/tmp/r16p/img/new-ft-a`, `new-gil-a`) and on a HEAD-built 3.13
+    image; `go test ./py` passed on both new-tool images.
+- **Controls (scratch trees `.agents-workspace/tmp/r16p/ctl/`):**
+  - C1, no `-d`: 3.14t and 3.13 `TestPackStdlibReproducible` fails `the stdlib zips of
+    two work directories differ (12610 and 12754 bytes) in 12 of 17 entries` and `12 of
+    12 .pyc files do not name their module under /pythago-fs/lib/python3.14t`;
+    `TestPackRealStdlibReproducible` `differ (22068682 and 22075354 bytes) in 556 of
+    1112 entries`; `TestParsePycOptimize` fails on the command line.
+    `TestPackedCodeNames` passes (the loader renames).
+  - C2, driver without `gc.collect()`: 3.14t `TestPackStdlibReproducible` fails `6 of 12
+    .pyc files are not marshal.dumps of their code with no garbage alive (marshal's
+    FLAG_REF bits): __pycache__/genexp.cpython-314.opt-1.pyc ... tbmod...`;
+    `TestPackRealStdlibReproducible` fails 10 of 10 runs (5 to 10 of 1112 entries differ:
+    _collections_abc, enum, inspect, pdb, random, shutil, tracemalloc, typing, ...); the
+    fixed tree passes 20 of 20 runs. On 3.13 C2 passes (expected: no deferred code
+    objects).
+  - C4, GoFSLoader passing no source path to `_compile_bytecode` (no
+    `_fix_co_filename`): `TestPackedCodeNames` fails on every image: `tbmod code objects
+    naming another file than /pythago-fs/app/tbmod.py: [pythago_fixture_outer ...]` and a
+    traceback of `/pythago-fs/lib/python3.14t/tbmod.py`; on the HEAD-built image also
+    the json traceback and stdlib functions (`<HOME>/.cache/pythago-dist/work/...
+    /stdlib/encodings/__init__.py`); on a new-tool image the stdlib checks pass without
+    the loader (the pycs already name the run-time path).
+- **Cost (interleaved, 5 rounds, medians; stock PBS 20261110 Pythons; stdlib copies with
+  packStdlib's drops; `taskset -c 5-9`, cores 15-19 in parentheses; script
+  `.agents-workspace/tmp/r16p/bench.sh`):**
+
+  | | stock `-m compileall` -j0 | driver -j0 | stock -j1 | driver -j1 |
+  |---|---|---|---|---|
+  | 3.14t level 0 | 0.36 s (0.44) | 0.59 s (0.65) | 0.84 s (0.80) | 1.38 s (1.16) |
+  | 3.14t 0,1,2 | 0.79 s (0.94) | 1.48 s (1.55) | 2.31 s (2.23) | 3.89 s (3.24) |
+  | 3.13 level 0 | 0.24 s (0.29) | 0.44 s (0.43) | 0.64 s (0.63) | 0.93 s (0.87) |
+  | 3.13 0,1,2 | 0.56 s (0.70) | 1.10 s (1.03) | 1.78 s (1.75) | 2.69 s (2.51) |
+
+  Whole `pythago-dist -mode shared` run, warm caches, `taskset -c 5-9`, 5 interleaved
+  rounds: 3.14t 0.58 s (HEAD) to 0.81 s, 3.13 0.44 s to 0.61 s.
+- **Carry:**
+  - A pyc's bytes depend on the compiling process: references alive at `marshal.dumps`
+    (FLAG_REF), and the strings it has interned. Compile in processes that start the
+    same way (compileall's workers), with a collection before each dump, and never
+    compare a pyc against a compile in a process with other imports.
+  - On a free-threaded build, code objects (deferred reference counting) live until the
+    collector runs: anything that counts references (marshal, `sys.getrefcount`) sees
+    garbage code objects until then.
+  - pythago-dist names stdlib modules `/pythago-fs/lib/python<pyver>/...` in the pycs;
+    keep it in step with py's fsRoot and pythonLibDir (only a speed matter: the loader
+    renames otherwise).
+```
+
+## 2026-12-02 — macOS shim: `PY_TIMEOUT_MAX` is exported on both Unixes; non-Py lookups through `in_dll`, prototypes and `dlsym` keep loading the shim, by design
+
+- **Context:** the user approved two leftovers of TODO "macOS extension shim, after the
+  lazy load": (1) non-Py names looked up through `in_dll`, `_FuncPtr`/prototypes and
+  `_ctypes.dlsym` should not load the shim, as attribute/item lookups already don't;
+  (2) export `PY_TIMEOUT_MAX` if it is a real data symbol in 3.13 and 3.14t and stock
+  libpython exports it. Fork, purego and lib-dynload stay out of scope.
+- **(2) `PY_TIMEOUT_MAX`, landed:**
+  - It is `PyAPI_DATA(const long long) PY_TIMEOUT_MAX` in `Include/cpython/pythread.h`
+    (3.13.18 and 3.14.10), defined in `Python/thread.c` as `LLONG_MAX / 1000` with POSIX
+    threads. Stock PBS `libpython3.13.so.1.0` and `libpython3.14t.so.1.0` (aarch64) export
+    it (`nm -D`: `R PY_TIMEOUT_MAX`); their only other exports outside `^_?Py` are `_init`
+    and `_fini`. Stock `ctypes.c_longlong.in_dll(ctypes.pythonapi, "PY_TIMEOUT_MAX").value`
+    is 9223372036854775 on both.
+  - It was already in the test image's symbol list (the bao manifest names it); only the
+    shim's filter left it out.
+  - `exported` is `^(_?Py|PY_TIMEOUT_MAX$)` in `py/extshim_linux.go` and
+    `py/extshim_darwin.go`. The macOS hook's `CDLL.__getitem__` wrapper skipped the load
+    for names outside `^_?Py`; it now asks `api_name`, which applies the same rule. Without
+    that, `ctypes.pythonapi.PY_TIMEOUT_MAX` in a process that has not loaded the shim
+    raised AttributeError, since the wrapper took it for another library's name.
+- **Tests:**
+  - `TestExtensionShimExports` (new on Linux; macOS's asserted the opposite before): the
+    value through `CDLL(None)` and `pythonapi` is `(2**63 - 1) // 1000`, as stock.
+  - `TestExtensionShimFlatNamespace` (macOS): the cc-built flat-namespace bundle also
+    binds `extern const long long PY_TIMEOUT_MAX` and returns it.
+  - `TestExtensionShimLazyCtypesLookup`: `timeout attribute` and `timeout in_dll` cases.
+  - `TestExtensionShimLazyError`: after a failed load, `lib.PY_TIMEOUT_MAX` raises
+    AttributeError with the load's error as its cause.
+- **Controls** (scratch copies under `.agents-workspace/tmp/r16m/`, Mac runs in
+  `~/pythago-work/r16m` with `mac.sh`, gil):
+  - `ctl-regex` (rule back to `^_?Py`, both OSes): Linux `TestExtensionShimExports` fails
+    with `ValueError: .../py.test: undefined symbol: PY_TIMEOUT_MAX`; macOS fails
+    `TestExtensionShimExports` (`ValueError: dlsym(RTLD_DEFAULT, PY_TIMEOUT_MAX): symbol
+    not found`), `TestExtensionShimFlatNamespace` (`OSError: dlopen(.../probe.so, 0x0006):
+    symbol not found in flat namespace '_PY_TIMEOUT_MAX'`) and both `timeout` lookup cases.
+  - `ctl-apiname` (rule kept, the hook's `api_name` without `PY_TIMEOUT_MAX`): only
+    `timeout attribute` (`AttributeError: dlsym(RTLD_DEFAULT, PY_TIMEOUT_MAX): symbol not
+    found`) and the three `TestExtensionShimLazyError` subtests (`AssertionError: (...,
+    'None')`, no cause) fail; `timeout in_dll` passes, as in_dll loads whatever the name.
+- **Gate:** Linux `go vet ./py`, `go test ./py` (ft image, arm64) and the shim tests for
+  amd64 under qemu (`run_arch`) pass; `ci/darwin.sh gil` and `ci/darwin.sh ft` pass on
+  the arm64 Mac (logs `.agents-workspace/tmp/r16m/darwin-{gil,ft}.log`). `ci/unit.sh` was
+  not run (the shared image is another agent's).
+- **(1) non-Py names through `in_dll`, prototypes and `dlsym`: not done, by design:**
+  - `in_dll` (`CDataType_in_dll_impl`) and `PyCFuncPtr_FromDll` (behind `_FuncPtr` and
+    prototypes called with `(name, dll)`) read `dll._handle` from C with
+    `PyObject_GetAttrString` right after parsing the name, so the `_handle` getter cannot
+    see it. `_ctypes.dlsym(dll._handle, name)` reads `_handle` in Python before the call.
+  - Wrapping the callers is not possible: `_ctypes.CFuncPtr`, `PyCSimpleType`,
+    `PyCStructType` and `PyCFuncPtrType` are immutable on 3.13 and 3.14
+    (`cannot set '__new__' attribute of immutable type '_ctypes.CFuncPtr'`). A `__new__` on
+    every Python-level subclass (each CDLL's `_FuncPtr`, every CFUNCTYPE/PYFUNCTYPE
+    product, `_c_functype_cache`, user subclasses) would cover prototypes only, and
+    `in_dll` would need a classmethod on every ctypes type.
+  - The one place that sees the name before the `_handle` read is the `ctypes.dlsym` audit
+    event (`PySys_Audit("ctypes.dlsym", "Os", dll, name)`, and `ctypes.dlsym/handle` for
+    `_ctypes.dlsym`). An audit hook cannot be removed, so every audit event would call it
+    for the life of the process. Measured with a no-op Python hook (`audit_cost.py`,
+    stock PBS Pythons, linux/arm64 core 6, best of 5 x 200000 calls, ns per call):
+
+    | Python | ctypes `getpid()` | `sys._getframe()` | `os.getpid()` |
+    |---|---|---|---|
+    | 3.13.18, no hook / hook | 174-179 / 179 | 16.5 / 77.8 | 123 / 119-124 |
+    | 3.14.10, no hook / hook | 194 / 248-251 | 16.1 / 73 | 119 / 119 |
+    | 3.14.10t, no hook / hook | 159-165 / 236 | 18-20 / 83 | 114-121 / 121 |
+
+    3.14 raises `ctypes.call_function` in `_ctypes_callproc`, so every foreign call pays it
+    (3.13 raises it only in the private `call_function` helpers); `sys._getframe` runs for
+    every `logging` record.
+  - The benefit is small: only handles from `dlopen(NULL)` (`CDLL(None)`, `pythonapi`,
+    `CDLL(handle=)`) are lazy; a library opened from a file loaded the shim at its dlopen,
+    and an image loaded already never loads it. Attribute and item lookups, the common
+    idiom, are lazy already.
+  - The reason is now in the hook's doc comment (`py/extshim_darwin.go`).
+- **What to carry:** the shim's export rule and the hook's `api_name` must change
+  together; `TestExtensionShimLazyCtypesLookup/timeout_attribute` guards the pair. Before
+  hooking a ctypes path, check whether the type is immutable and whether the name reaches
+  Python before `_handle` is read; the audit event is the only general hook and it is
+  permanent.
+- **Left (not attempted):**
+  - The cause on `in_dll`/prototype/`dlsym` errors: `_ctypes.dlsym` is a module function
+    and could get a wrapper that blames its OSError cheaply; `in_dll` and prototypes have
+    the same immutability problem as above.
+  - First fork pays the load, and Go code that loads a Py*-binding library with purego
+    must trigger the load: an exported `py` function (for example `py.LoadExtensionShim()`)
+    that runs the same `sync.OnceValue`, which is an API decision for the user. Option B
+    (persistent cache file, about 3.5 ms) would make both moot and would let the shim load
+    eagerly again.
+- **Versions:** HEAD 99ffd40 plus this change; go1.26.11; PBS 20261110 (3.13.18,
+  3.14.10t). On the arm64 Mac, `~/pythago-work/go` was linked to the Go module cache's go1.26.11
+  toolchain (which `ci/darwin-host.sh` uses when present); `~/pythago-work/src` was
+  there from the previous gate (the agent's report that the directory was missing was
+  wrong).
+
+### 2026-12-02 — Round 16 gate: every tier passed
+
+- **Round 16 gate (2026-12-02, the whole round's tree):** `ci/unit.sh` gil and ft (1451 s, 1461 s; the gil tier also runs the aio lease and `internal/pyref` changes on 3.13, which the agent did not measure), `ci/windows.sh` gil and ft (Windows 11; 342 s, 366 s), `ci/windows-wine.sh` gil and ft (665 s, 793 s; the watchdog stopped no container) and `ci/darwin.sh` gil and ft (arm64 only; 308 s, 316 s) passed, with no failing test in any log (`.agents-workspace/tmp/gate-r16-*.log`).
