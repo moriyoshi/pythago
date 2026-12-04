@@ -294,7 +294,9 @@ servers.
 
 - **Primary mechanism:** a code-free ELF of SHN_ABS `Py*` symbols, at the live addresses
   from the symtab.
-  - It is loaded with `dlopen(RTLD_GLOBAL)` from a memfd before the first extension import.
+  - It is loaded with `dlopen(RTLD_GLOBAL)` before the first extension import, from a file
+    in a new private directory under `$TMPDIR` (removed once loaded; directories another
+    user could change are refused) or from a memfd.
   - Extensions then `dlopen` normally from real files.
   - Only `^_?Py` symbols (plus `PY_TIMEOUT_MAX`, libpython's one export outside that
     rule) are exported, so a wheel's vendored OpenSSL or zlib never binds to ours.
@@ -322,7 +324,7 @@ servers.
 | linux/arm64 | proven (3.13, 3.14t; 3.15 and 3.15t pass `ci/unit.sh` gil315 and ft315, 2026-12-03, not in CI yet) | native here; GB10 GPU for heavy tests |
 | linux/amd64 | proven under qemu (3.13, 3.14t; 3.15 and 3.15t, 2026-12-03) | no workarounds (bao main); native CI pending |
 | darwin arm64/amd64 | proven, pure Python (3.13, 3.14t; macOS 26.5 M1, 26.6 Intel; 3.15 and 3.15t on arm64, `ci/darwin.sh`, 2026-12-04) | shared mode: PBS dylib + unity glue via bao `-darwin-dylib` (v0.0.8); C extensions: a runtime-generated, ad-hoc-signed dylib of absolute exports (done 2026-11-18; about 0.36 s per process for macOS's first-load check) |
-| windows amd64/arm64 | arm64: `py`, `aio`, `asgi`, `wsgi`, `workers` (3.13, 3.14, 3.14t; tests pass under Wine 11.22, 2026-11-18); amd64: the same, natively on Windows 11 24H2 (3.13, 3.14t, fusion passes included; `ci/windows.sh`, 2026-11-29); 3.15 and 3.15t: arm64 under Wine and amd64 natively, fusion passes included (2026-12-04); abi3t extensions load on both builds | extract-and-load: `python3XY.dll` and the glue DLL written to a cache directory and loaded by the Windows loader; overlapped pipes and sockets on Go's I/O completion port; native arm64 and the GitHub Actions jobs remain |
+| windows amd64/arm64 | arm64: `py`, `aio`, `asgi`, `wsgi`, `workers` (3.13, 3.14, 3.14t; tests pass under Wine 11.22, 2026-11-18); amd64: the same, natively on Windows 11 24H2 (3.13, 3.14t, fusion passes included; `ci/windows.sh`, 2026-11-29); 3.15 and 3.15t: arm64 under Wine and amd64 natively, fusion passes included (2026-12-04); abi3t extensions load on both builds (`TestAbi3tExtension`) | extract-and-load: `python3XY.dll` and the glue DLL written to a cache directory and loaded by the Windows loader; overlapped pipes and sockets on Go's I/O completion port; native arm64 and the GitHub Actions jobs remain |
 
 ## 12. Public API (py) — current and planned
 
@@ -519,9 +521,11 @@ subinterpreter creation, fork). Windows remains.
     | 4 KiB | 834–843 | 1.6–2.0k |
 - **Tests:** `aio` runs in the unit tier, on both variants, natively and under qemu.
   - **Real wheels (2026-11-21):** `aio` and `asgi` also load pinned binary wheels
-    (`ci/test-wheels.txt`: pyreqwest, pyzmq), fetched per target by
-    `internal/tools/fetchwheels` (PyPI's sha256) and extracted by `internal/testwheels`
-    (`PYTHAGO_TEST_WHEELS`), in every tier: unit and qemu, Wine, darwin, native Windows.
+    (`ci/test-wheels.txt`: pyreqwest, pyzmq), and on 3.15 and later `py` bcrypt's abi3t
+    wheel (`TestAbi3tExtension`, 2026-12-04; not on darwin/amd64, which has none), fetched
+    per target by `internal/tools/fetchwheels` (PyPI's sha256; per-pin `python`/`target`
+    conditions) and extracted by `internal/testwheels` (`PYTHAGO_TEST_WHEELS`), in every
+    tier: unit and qemu, Wine, darwin, native Windows.
   - **Readers and writers (2026-11-21):** `GoEventLoop.add_reader`/`add_writer` keep a
     GoSelector whose watchers post `EV_READY` into the loop's completion queue, so
     `zmq.asyncio` runs on every loop and in ASGI apps. Since 2026-11-29 its `sock_*`

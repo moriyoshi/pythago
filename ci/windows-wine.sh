@@ -14,7 +14,7 @@
 #                                theirs) and run the py, aio, asgi (inline and loop thread),
 #                                wsgi, workers, asgiserve and wsgiserve tests under Wine,
 #                                and py's and asgi's again with the fusion on
-#                                (PYTHAGO_TEST_FUSION=1); aio's and asgi's with the
+#                                (PYTHAGO_TEST_FUSION=1); py's, aio's and asgi's with the
 #                                binary wheels in run/wheels
 #                                (PYTHAGO_TEST_WHEELS, relative to the working directory)
 . "$(dirname "$0")/lib.sh"

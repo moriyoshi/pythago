@@ -11,6 +11,8 @@ pythago's verification is a set of bash tiers under `ci/`: `unit.sh` (every pack
 - **Cross architecture under qemu-user** only when binfmt for it is enabled (`have_qemu`); otherwise the tier runs native only and logs it.
 - **`PYTHAGO_MODE`** selects `pythago-dist -mode` for test images: `shared` (default) or `lto`. The CI workflow runs both.
 - **GPU checks run twice**, under pythago and under the environment's stock Python. A check fails the tier only when it fails under pythago while the control passes (or has no control).
+- **`ci/test-wheels.txt` pins may carry conditions** after `;` (`python >= 3.15`, `target != darwin/amd64`; fetchwheels logs a pin it leaves out). bcrypt 5.1.0 (abi3t, py's `TestAbi3tExtension`) is fetched for 3.15+ except darwin/amd64; py's, aio's and asgi's tests use the wheels.
+- **`py/internal/extshim`'s package tests** run in `ci/unit.sh` (Linux file checks) and `ci/darwin-host.sh` (export trie, Load, file checks) since 2026-12-04; py's test binary does not include them.
 - CI caches live in `~/.cache/pythago-ci` (`PYTHAGO_CI_CACHE`), `~/.cache/pythago-dist` and `~/.cache/pythago/pbs`.
 
 ## Details

@@ -35,6 +35,15 @@ var files = []string{
 	"dual-1.0-cp315-abi3.abi3t-manylinux_2_17_aarch64.whl",  // both stable ABIs
 	"dual-1.0-cp315-cp315t-manylinux_2_17_aarch64.whl",      // ABI-specific beats it
 	"older-1.0-cp312-abi3.abi3t-manylinux_2_17_aarch64.whl", // an older stable ABI
+	// bcrypt 5.1.0's (a selection): abi3.abi3t for 3.15, plain abi3 for older ones.
+	"bcrypt-5.1.0-cp39-abi3-manylinux_2_28_aarch64.whl",
+	"bcrypt-5.1.0-cp39-abi3-win_amd64.whl",
+	"bcrypt-5.1.0-cp314-cp314t-manylinux_2_28_aarch64.whl",
+	"bcrypt-5.1.0-cp315-abi3.abi3t-macosx_11_0_arm64.whl",
+	"bcrypt-5.1.0-cp315-abi3.abi3t-manylinux_2_28_aarch64.whl",
+	"bcrypt-5.1.0-cp315-abi3.abi3t-manylinux_2_34_aarch64.whl",
+	"bcrypt-5.1.0-cp315-abi3.abi3t-win_amd64.whl",
+	"bcrypt-5.1.0-cp315-abi3.abi3t-win_arm64.whl",
 }
 
 func pick(t *testing.T, tg target, prefix string) string {
@@ -83,6 +92,13 @@ func TestChoice(t *testing.T) {
 		{"3.15", "freethreaded", "linux/arm64", "older-", "older-1.0-cp312-abi3.abi3t-manylinux_2_17_aarch64.whl"},
 		{"3.14", "freethreaded", "linux/arm64", "older-", ""},
 		{"3.15", "freethreaded", "linux/arm64", "decoy-", ""}, // abi3 only: never free-threaded
+		// py's TestAbi3tExtension: the abi3t build on both 3.15 builds, never cp39-abi3.
+		{"3.15", "", "linux/arm64", "bcrypt-", "bcrypt-5.1.0-cp315-abi3.abi3t-manylinux_2_28_aarch64.whl"},
+		{"3.15", "freethreaded", "linux/arm64", "bcrypt-", "bcrypt-5.1.0-cp315-abi3.abi3t-manylinux_2_28_aarch64.whl"},
+		{"3.15", "", "windows/amd64", "bcrypt-", "bcrypt-5.1.0-cp315-abi3.abi3t-win_amd64.whl"},
+		{"3.15", "freethreaded", "windows/arm64", "bcrypt-", "bcrypt-5.1.0-cp315-abi3.abi3t-win_arm64.whl"},
+		{"3.15", "freethreaded", "darwin/arm64", "bcrypt-", "bcrypt-5.1.0-cp315-abi3.abi3t-macosx_11_0_arm64.whl"},
+		{"3.15", "", "darwin/amd64", "bcrypt-", ""}, // no macOS x86_64 wheel: test-wheels.txt leaves it out
 	} {
 		tg, err := newTarget(tc.python, tc.variant, tc.target, "2.28", "11.0")
 		if err != nil {
@@ -90,6 +106,39 @@ func TestChoice(t *testing.T) {
 		}
 		if got := pick(t, tg, tc.pkg); got != tc.want {
 			t.Errorf("%s %s %s %s: %q, want %q", tc.python, tc.variant, tc.target, tc.pkg, got, tc.want)
+		}
+	}
+}
+
+// TestApplies: a pin's conditions after the semicolon (ci/test-wheels.txt).
+func TestApplies(t *testing.T) {
+	for _, tc := range []struct {
+		cond, python, target string
+		want                 bool
+	}{
+		{"", "3.13", "linux/arm64", true},
+		{" python >= 3.15, target != darwin/amd64", "3.15", "linux/arm64", true},
+		{" python >= 3.15, target != darwin/amd64", "3.16", "windows/amd64", true},
+		{" python >= 3.15, target != darwin/amd64", "3.14", "linux/arm64", false},
+		{" python >= 3.15, target != darwin/amd64", "3.15", "darwin/amd64", false},
+		{" python >= 3.15, target != darwin/amd64", "3.15", "darwin/arm64", true},
+		{"python<3.15", "3.13", "linux/amd64", true},
+		{"python<3.15", "3.15", "linux/amd64", false},
+		{"python<=3.15", "3.15", "linux/amd64", true},
+		{"python>3.15", "3.15", "linux/amd64", false},
+		{"python==3.15", "3.15", "linux/amd64", true},
+		{"python!=3.15", "3.15", "linux/amd64", false},
+		{"target==windows/arm64", "3.15", "windows/arm64", true},
+		{"target==windows/arm64", "3.15", "windows/amd64", false},
+	} {
+		got, err := applies(tc.cond, tc.python, tc.target)
+		if err != nil || got != tc.want {
+			t.Errorf("applies(%q, %s, %s) = %v, %v; want %v", tc.cond, tc.python, tc.target, got, err, tc.want)
+		}
+	}
+	for _, cond := range []string{"python", "python = 3.15", "python ! 3.15", "python >= 3", "target < linux/arm64", "glibc >= 2.28"} {
+		if _, err := applies(cond, "3.15", "linux/arm64"); err == nil {
+			t.Errorf("applies(%q): no error", cond)
 		}
 	}
 }

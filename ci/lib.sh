@@ -48,7 +48,7 @@ python_args() {
 # test_wheels VARIANT GOOS ARCH fetches the wheels in ci/test-wheels.txt for the variant
 # and target (internal/tools/fetchwheels; PyPI's published sha256 checked, downloads
 # cached in $CACHE/wheels/cache) into $CACHE/wheels/VARIANT-GOOS-ARCH and prints that
-# directory: the PYTHAGO_TEST_WHEELS of aio's and asgi's tests.
+# directory: the PYTHAGO_TEST_WHEELS of py's, aio's and asgi's tests.
 test_wheels() {
   local dir=$CACHE/wheels/$1-$2-$3
   [ -x "$CACHE/bin/fetchwheels" ] && [ -z "$(find "$ROOT/internal/tools/fetchwheels" -newer "$CACHE/bin/fetchwheels")" ] ||

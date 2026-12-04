@@ -240,6 +240,24 @@ func TestLoadSource(t *testing.T) {
 	if _, err := Load("libshimsrc.dylib", syms, Source{Dir: missing}); err == nil || !strings.Contains(err.Error(), missing) {
 		t.Errorf("missing Dir: %v, want an error naming %s", err, missing)
 	}
+	// A directory another user could change is refused before anything is written there.
+	shared := filepath.Join(t.TempDir(), "shared")
+	if err := os.Mkdir(shared, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(shared, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	real, err := filepath.EvalSymlinks(shared) // /var/folders/... is /private/var/folders/...
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load("libshimsrc.dylib", syms, Source{Dir: shared}); err == nil || !strings.Contains(err.Error(), real+" is writable by other users and not sticky") {
+		t.Errorf("world-writable Dir: %v, want an error naming %s", err, real)
+	}
+	if ents, _ := os.ReadDir(shared); len(ents) > 0 {
+		t.Errorf("world-writable Dir: left %v behind", ents)
+	}
 	if _, err := Build("libdup.dylib", []Symbol{{"PyA", 1}, {"PyA", 2}}); err == nil {
 		t.Error("Build accepted a name twice")
 	}

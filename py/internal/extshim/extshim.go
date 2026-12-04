@@ -14,7 +14,6 @@ import (
 	"encoding/binary"
 	"fmt"
 	"os"
-	"path/filepath"
 	"runtime"
 	"sort"
 	"syscall"
@@ -147,10 +146,12 @@ func Build(soname string, syms []Symbol) ([]byte, error) {
 }
 
 // Source says where Load loads the shim from. The zero value loads it from a file under
-// os.TempDir, or from a memfd if that fails.
+// os.TempDir, or from a memfd if that fails (also when another user could change
+// os.TempDir's path: see writeFile).
 type Source struct {
 	// Dir is the directory under which a new temporary directory holds the shim's file
-	// while it is loaded. If set, a failure is an error rather than a fallback to a memfd.
+	// while it is loaded. If set, a failure is an error rather than a fallback to a memfd;
+	// so is a Dir another user could change.
 	Dir string
 	// Memfd loads the shim from a memfd only.
 	Memfd bool
@@ -183,17 +184,13 @@ func Load(soname string, syms []Symbol, src Source) (uintptr, error) {
 
 // loadFile loads img from a file named soname in a new temporary directory under parent
 // (os.TempDir if empty), then removes both. The directory is new, so no loaded object has
-// the path's name.
+// the path's name. writeFile refuses a parent another user could change.
 func loadFile(parent, soname string, img []byte, syms []Symbol) (uintptr, error) {
-	dir, err := os.MkdirTemp(parent, "pythago-shim-")
+	path, remove, err := writeFile(parent, soname, img)
 	if err != nil {
 		return 0, err
 	}
-	defer os.RemoveAll(dir)
-	path := filepath.Join(dir, soname)
-	if err := os.WriteFile(path, img, 0o400); err != nil {
-		return 0, err
-	}
+	defer remove()
 	return open(path, syms)
 }
 

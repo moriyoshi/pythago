@@ -137,7 +137,11 @@ type Config struct {
 	// ExtensionShimDir is the directory (Linux, macOS) under which the extension shim is
 	// written to a new temporary directory, loaded and removed. It defaults to os.TempDir
 	// ($TMPDIR), falling back to a memfd on Linux if that fails; when set, a failure is an
-	// error (at Init on Linux, at the first extension load on macOS).
+	// error (at Init on Linux, at the first extension load on macOS). The directory and
+	// every one above it (symbolic links resolved) must be owned by root or this process's
+	// user and not writable by other users unless sticky, as /tmp is: otherwise another
+	// user could replace the file before it is loaded, and it is refused (a memfd instead
+	// on Linux by default).
 	ExtensionShimDir string
 	// ExtensionShimMemfd loads the extension shim from a memfd (Linux only; an error on
 	// macOS), for systems with no writable directory. The memfd stays open (descriptor N,

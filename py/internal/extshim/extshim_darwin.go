@@ -11,8 +11,6 @@ package extshim
 
 import (
 	"fmt"
-	"os"
-	"path/filepath"
 
 	"github.com/ebitengine/purego"
 )
@@ -27,7 +25,8 @@ type Symbol struct {
 // os.TempDir.
 type Source struct {
 	// Dir is the directory under which a new temporary directory holds the shim's file
-	// while it is loaded.
+	// while it is loaded. Load fails if another user could change its path (see
+	// writeFile).
 	Dir string
 	// Memfd is unsupported: dyld loads only files (it maps the file and attaches its code
 	// signature by descriptor), and macOS has no memfd. Load fails if it is set.
@@ -48,15 +47,11 @@ func Load(installName string, syms []Symbol, src Source) (uintptr, error) {
 	if err != nil {
 		return 0, err
 	}
-	dir, err := os.MkdirTemp(src.Dir, "pythago-shim-")
+	path, remove, err := writeFile(src.Dir, installName, img)
 	if err != nil {
 		return 0, err
 	}
-	defer os.RemoveAll(dir)
-	path := filepath.Join(dir, installName)
-	if err := os.WriteFile(path, img, 0o400); err != nil {
-		return 0, err
-	}
+	defer remove()
 	h, err := purego.Dlopen(path, purego.RTLD_NOW|purego.RTLD_GLOBAL)
 	if err != nil {
 		return 0, err

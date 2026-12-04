@@ -96,6 +96,20 @@ with tempfile.TemporaryDirectory() as d:
     r = child(PYTHAGO_TEST_EXTSHIM_DIR=os.path.join(d, "missing"))
 assert r.returncode != 0 and "extension shim" in r.stderr and "missing" in r.stderr, (r.returncode, r.stdout, r.stderr)
 
+# A directory another user could change (here world-writable and not sticky) is refused:
+# an error when asked for, a memfd by default (os.TempDir, $TMPDIR).
+with tempfile.TemporaryDirectory() as d:
+    shared = os.path.join(d, "shared")
+    os.mkdir(shared)
+    os.chmod(shared, 0o777)
+    r = child(PYTHAGO_TEST_EXTSHIM_DIR=shared)
+    assert r.returncode != 0 and "extension shim" in r.stderr and shared + " is writable by other users and not sticky" in r.stderr, (r.returncode, r.stdout, r.stderr)
+    r = child(TMPDIR=shared)
+    assert r.returncode == 0, r.stderr
+    pid, name = r.stdout.splitlines()[:2]
+    assert re.fullmatch(r"/proc/%s/fd/\d+" % pid, name), r.stdout
+    assert os.listdir(shared) == [], os.listdir(shared)
+
 with tempfile.TemporaryDirectory() as d:
     r = child(PYTHAGO_TEST_EXTSHIM_DIR=d, PYTHAGO_TEST_EXTSHIM_MEMFD="1")
 assert r.returncode != 0 and "both a directory and a memfd" in r.stderr, (r.returncode, r.stdout, r.stderr)

@@ -18,6 +18,7 @@ import (
 
 	_ "github.com/moriyoshi/pythago/internal/testimage" // registers the native image and stdlib
 	"github.com/moriyoshi/pythago/internal/testwatch"
+	"github.com/moriyoshi/pythago/internal/testwheels"
 	"github.com/moriyoshi/pythago/py"
 )
 
@@ -156,6 +157,7 @@ func TestMain(m *testing.M) {
 		code = 1
 	}
 	os.RemoveAll(env)
+	testwheels.Remove() // the site TestAbi3tExtension extracted, if any
 	os.Exit(code)
 }
 

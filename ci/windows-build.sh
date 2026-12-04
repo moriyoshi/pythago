@@ -4,7 +4,7 @@
 # for the Linux tiers) and the py, aio, asgi, wsgi and workers test binaries in DIR/run,
 # with internal/tools/asgiserve's and wsgiserve's (asgiserve.test.exe, wsgiserve.test.exe).
 # Each binary embeds the image and is its own sys.executable, and DIR/run/wheels holds the
-# binary wheels aio's and asgi's tests load (ci/test-wheels.txt, for the variant and
+# binary wheels py's, aio's and asgi's tests load (ci/test-wheels.txt, for the variant and
 # windows/<arch>; PYTHAGO_TEST_WHEELS), so DIR/run is all a Windows machine needs
 # (ci/windows-run.ps1 runs them). The glue DLL is glue/prebuilt's, or with
 # PYTHAGO_WINDOWS_SDK compiled.

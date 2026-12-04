@@ -8007,3 +8007,111 @@ instead of turning the analyzer off, each conversion goes through one helper.
   coverage on GitHub, never run as a whole tier before: `ci/unit.sh gil315|ft315` with
   `PYTHAGO_MODE=lto` (round 17 ran the packages in lto on arm64 only), x86 Linux natively,
   darwin/amd64 (no Intel Mac locally) and native windows/arm64.
+
+### 2026-12-04 — First GitHub Actions run with gil315 and ft315: all 43 jobs pass
+
+- Run 47215461042 for f4d13d0, 18 minutes wall time (the last 23-job run took about 10). Every
+  job passed on its first attempt, among them the coverage new to 3.15: `ci/unit.sh
+  gil315|ft315` in `-mode lto` on both architectures, natively on x86 Linux,
+  darwin/amd64 (macos-26-intel) and native windows/arm64 (windows-11-arm).
+
+### 2026-12-04 — The extension shim's temporary file is written only where no other user can swap it: a directory check from the parent up to /
+
+- **Decision (user):** the shim keeps loading from a temporary file by default (not the
+  round-18 memfd), "but keep it secure".
+- **Audit (before):** Linux `loadFile` and macOS `Load` did `os.MkdirTemp(parent)` (a new
+  0700 directory, exclusive), `os.WriteFile(path, img, 0o400)` (`O_CREATE|O_TRUNC`, follows
+  links) and `dlopen(path)`. The new directory alone is safe, but dlopen resolves the path
+  again: anyone who can rename an entry on it between the write and the dlopen (the parent
+  or any directory above it writable by them without the sticky bit, or owned by them)
+  chooses the object this process loads and runs its constructors. `$TMPDIR` and
+  `ExtensionShimDir` were not checked; the default `/tmp` (root, 01777) was safe.
+- **Change (`py/internal/extshim/file_unix.go`, Linux and macOS):** `writeFile` resolves
+  the parent's real path (`Abs`, `EvalSymlinks`), then checks it and every directory above
+  it up to `/` with `Lstat`: a directory, owned by root or the effective uid, and not
+  group- or world-writable unless sticky. The new directory must be the euid's with no
+  group/other bits. The file is created `O_WRONLY|O_CREATE|O_EXCL|O_NOFOLLOW|O_CLOEXEC`,
+  0400. A refused default directory falls back to the memfd on Linux (as any failure
+  did); a refused `ExtensionShimDir` is an error. The process's own user is trusted (it
+  can write the process's memory anyway). ACLs are not looked at.
+- **Found while testing:** under umask 002, which this host uses, a directory made with
+  `os.Mkdir(p, 0o777)` (`t.TempDir()`'s `001`) is group-writable and refused; so is an
+  `ExtensionShimDir` a user made that way. Go's `os.Chmod` ignores a numeric `0o1000`;
+  the sticky bit is `os.ModeSticky`.
+- **Tests:**
+  - `TestDirProblem` (table: owners, modes, sticky, a file, the new directory);
+    `TestWriteFile` (world-writable, group-writable, below a world-writable directory,
+    a link to one: each an error naming the bad directory and nothing left behind; a
+    sticky world-writable parent: accepted, file 0400 in a 0700 directory, removed).
+  - `TestExtensionShimSource` (Linux, child processes): `ExtensionShimDir` set to a 0777
+    directory fails naming it; `TMPDIR` set to it loads from a memfd and leaves it empty.
+  - `TestLoadSource` (macOS): a 0777 `Dir` fails naming its real path (`/private/var/...`).
+  - On the arm64 Mac (test binary cross-built, run over ssh): `TestExportTrie`,
+    `TestLoad` (default `$TMPDIR` under `/var/folders`, accepted), `TestLoadSource`,
+    `TestDirProblem`, `TestWriteFile` pass. The darwin tier runs `py`, `aio`, `asgi`,
+    `wsgi` and `workers` only, so `py/internal/extshim`'s own tests ran here by hand.
+- **Controls (scratch copies `.agents-workspace/tmp/r19s/{sticky,walk}`, go.work on the
+  shared image):**
+  - sticky check off (`case false && ...`): `TestDirProblem` fails three rows, `TestWriteFile`
+    all four cases ("error <nil>, want an error containing .../open is writable by other
+    users and not sticky"), `TestExtensionShimSource` fails (`AssertionError: (0,
+    '.../shared/pythago-shim-.../libpython-pythago.so', '')`); on the Mac `TestLoadSource`
+    fails ("world-writable Dir: <nil>, want an error naming /private/var/...").
+  - only the parent checked, no walk up: `TestWriteFile` fails "below a world-writable
+    directory"; `TestExtensionShimSource` passes (it tests the parent itself), as expected.
+- **Versions:** HEAD f4d13d0, go1.26.11, macOS 26 arm64; the shared image (3.15t).
+- **Carry:** files the process then opens by path (dlopen) must be written under a chain
+  of directories no other user can change, resolved first; a fresh 0700 directory is not
+  enough on its own.
+
+### 2026-12-04 — abi3t extensions have a regression test: py's TestAbi3tExtension imports bcrypt 5.1.0's cp315-abi3.abi3t wheel on 3.15 and 3.15t in every tier but darwin/amd64
+
+- **Context:** round 19, agent r19a, on TODO "CPython 3.15, after the audit" (an abi3t regression test; only the round-18 hand check covered it). User-approved; preference: a real abi3t wheel from PyPI over a test-compiled extension. Ran from clean snapshots (`git archive HEAD` plus r19a's files) with private `PYTHAGO_CI_CACHE`, `PYTHAGO_WINDOWS_DIR` and `PYTHAGO_DARWIN_DIR`, while the coordinator edited `py/internal/extshim`, `py/extshim_*` and `py/runtime.go` (journal 2026-12-04, shim directory check).
+- **PyPI survey (2026-12-04):** of about 100 packages with binary wheels checked through PyPI's JSON API, three ship abi3t wheels, all tagged `cp315-abi3.abi3t` (one extension that both 3.15 builds load): cryptography 51.0.0 (needs cffi, 4-5 MB), argon2-cffi-bindings 26.2.0 (needs cffi) and bcrypt 5.1.0 (no runtime dependencies, about 250 KB, uploaded 2026-12-01). None has a macOS x86_64 build (bcrypt has none at all; its macOS wheels are arm64 only).
+- **bcrypt 5.1.0's abi3t wheel, audited:** `bcrypt/_bcrypt.abi3t-<arch>-linux-gnu.so` (Linux), `_bcrypt.abi3t-darwin.so`, `_bcrypt.pyd` (Windows). Each exports only `PyModExport__bcrypt` (no `PyInit__bcrypt`; llvm-nm, llvm-readobj). The win_amd64 and win_arm64 `.pyd` import `python3t.dll` (not `python3.dll`). The Linux `.so` binds 69 Py symbols, among them the abi3t function forms `Py_TYPE`, `Py_IS_TYPE`, `_Py_IncRef`, `_Py_DecRef` and `Py_GetConstantBorrowed`. Stock PBS 3.15.2 (GIL) lists `.abi3t-aarch64-linux-gnu.so` and `.abi3t.so` in `EXTENSION_SUFFIXES` after the abi3 ones, 3.15.2t only the abi3t ones; both import it, hash and check a password, and 3.15t keeps the GIL off.
+- **fetchwheels choice:** for 3.15 GIL the interpreter tags are cp315-cp315, then cp315-abi3 ... cp32-abi3: the multi-tag wheel matches cp315-abi3 and beats bcrypt's `cp39-abi3` wheel (plain abi3, imports `python3.dll`), so the GIL build gets the abi3t build. 3.15t has no cp315t wheel and takes cp315-abi3t. Checked for linux arm64/amd64, windows arm64/amd64 and darwin/arm64, both builds (`TestChoice` rows).
+- **Change:**
+  - `internal/tools/fetchwheels`: a pin may end in conditions after `;`, comma-separated, all of which must hold: `python` (==, !=, <, <=, >, >=, against `-python`) and `target` (== or !=, against `-target`). A pin left out is logged (`bcrypt==5.1.0: left out for darwin/amd64, python 3.15 (...)`). `TestApplies`; `TestChoice` has bcrypt rows.
+  - `ci/test-wheels.txt`: `bcrypt==5.1.0 ; python >= 3.15, target != darwin/amd64`. gil and ft wheel sets are unchanged.
+  - `py/abi3t_test.go` `TestAbi3tExtension`: skips below 3.15 (`abi3t extensions (PEP 803) need CPython 3.15 or later`) and, like aio's and asgi's wheel tests, when `PYTHAGO_TEST_WHEELS` is unset; requires the bcrypt wheel to be there and be the `cp315-abi3.abi3t` one (fails otherwise; on darwin/amd64 it skips with the reason above); imports `bcrypt._bcrypt` from the extracted wheel site (put on `sys.path` for the import only), checks the file is the wheel's and, off Windows, named `_bcrypt.abi3t*`; `hashpw`/`checkpw` round trip; the GIL state is unchanged by the import; on Windows, `python3t.dll` is loaded from the same directory as `python3XY[t].dll` (`GetModuleHandleW`/`GetModuleFileNameW`). `py/py_test.go` TestMain calls `testwheels.Remove()` after Finalize.
+  - No tier script change was needed to run it: every tier already sets `PYTHAGO_TEST_WHEELS` for py's binary too (`ci/unit.sh` exports it before py's tests, `ci/windows-run.ps1` and `ci/darwin-host.sh` for the whole run, `ci/windows-wine.sh` per `docker run`). Comments in `ci/lib.sh`, `ci/unit.sh`, `ci/windows-build.sh`, `ci/windows-run.ps1`, `ci/windows-wine.sh` and `ci/darwin-host.sh` now say py's tests use the wheels too. GitHub Actions: the unit, windows and darwin jobs already run gil315 and ft315 with these scripts; the cache keys hash `ci/**`, so the new pin invalidates them. No `ci.yml` change.
+  - `ci/darwin-host.sh` (coordinator's request): runs `py/internal/extshim`'s own tests (`TestExportTrie`, `TestLoad`, `TestLoadSource`, and the coordinator's new file tests) after py's, as `$CACHE/extshim-<variant>.test` from `py/internal/extshim`; py's test binary never included them, so neither `ci/darwin.sh` nor the GitHub darwin jobs ran them before. `ci/unit.sh` now runs it too (coordinator), since `file_unix_test.go` has Linux tests.
+- **Controls (scratch snapshots only):**
+  - Linux, the extension shim without `Py_TYPE` (`py/extshim_linux.go` export filter, `&& name != "Py_TYPE"`), gil315 linux/arm64:
+    ```
+    abi3t_test.go:98: bcrypt-5.1.0-cp315-abi3.abi3t-manylinux_2_28_aarch64.whl: ImportError: /tmp/pythago-wheels-1919456454/bcrypt/_bcrypt.abi3t-aarch64-linux-gnu.so: undefined symbol: Py_TYPE
+    ```
+  - Windows, the gil315 windows/arm64 image without `python3t.dll` (removed from the generated `testimage/image_windows_arm64`, py's binary rebuilt against it), under Wine:
+    ```
+    abi3t_test.go:98: bcrypt-5.1.0-cp315-abi3.abi3t-win_arm64.whl: ImportError: DLL load failed while importing _bcrypt: Module not found.
+    ```
+    The same with the ft315 image (only `python315t.dll`, `pythago_glue.dll` and the VC runtime left): the same `ImportError: DLL load failed while importing _bcrypt: Module not found.` The unchanged images pass (`-test.v`, under Wine and natively).
+  - The wheel guard: the wheel set with bcrypt's `cp39-abi3` wheel in place of the abi3t one: `bcrypt-5.1.0-cp39-abi3-manylinux_2_28_aarch64.whl: not the cp315-abi3.abi3t wheel`; with no bcrypt wheel: `no bcrypt wheel in PYTHAGO_TEST_WHEELS ([pyreqwest-... pyzmq-...]): ci/test-wheels.txt pins one for CPython 3.15 and later`.
+- **Results:**
+
+  Linux (snapshot of HEAD f4d13d0 plus r19a's test files; `-test.run TestAbi3tExtension -test.v`): gil315 and ft315 pass on linux/arm64 (native) and linux/amd64 (qemu-user); gil (3.13) skips, `abi3t extensions (PEP 803) need CPython 3.15 or later; this image is 3.13`.
+
+  Full tiers (clean snapshot `git archive HEAD` f4d13d0 plus every r19a file; private caches and remote directories):
+
+  | tier | gil315 | ft315 |
+  |---|---|---|
+  | `ci/windows.sh` (Windows 11, amd64, native) | pass, 357 s | pass, 392 s |
+  | `ci/windows-wine.sh` (windows/arm64, Wine) | pass, 703 s | pass, 849 s |
+  | `ci/darwin.sh` (arm64 Mac) | pass, 371 s | pass, 386 s |
+
+  The tiers run test binaries without `-v`; `TestAbi3tExtension -test.v` was rerun on each tier's binaries afterwards (native Windows, Wine, the Mac): PASS on both variants, not skipped. The darwin runs include the new `py/internal/extshim` step (PASS; at HEAD's version of that package, without the coordinator's uncommitted files).
+
+- **Not covered:** darwin/amd64 (no wheel; the GitHub `macos-26-intel` jobs skip the test with its reason), native windows/arm64 outside GitHub Actions, the full `ci/unit.sh` gates (left to the coordinator).
+- **Versions:** go1.26.11, PBS 20261110 (3.15.2, 3.15.2t), bcrypt 5.1.0 (sha256: linux aarch64 manylinux_2_28 540cfbf5..., x86_64 manylinux_2_28 2cbd0443..., win_amd64 4342a19d..., win_arm64 9bc45445..., macosx_11_0_arm64 4f6ab4e0...), LLVM 23.1.5, Wine image `pythago-wine:11.21-1`.
+- **Carry:** abi3t wheels are tagged `cp3X-abi3.abi3t`, so a GIL build selects them through the abi3 tag, before older plain-abi3 wheels of the same release; a test that means abi3t must check the wheel tag (or the `.abi3t` suffix), as a `cp39-abi3` wheel would also import on the GIL build. When an abi3t wheel with a macOS x86_64 build appears on PyPI, drop the `target != darwin/amd64` condition (or switch the pin) and the darwin/amd64 skip.
+
+### 2026-12-04 — Round 19 gate: every tier passes with the shim directory check and the abi3t test
+
+- **Tree:** HEAD f4d13d0 plus the shim directory check and r19a's abi3t test (entries
+  above), uncommitted; go1.26.11; PBS 20261110.
+- **Tiers, all rc=0, no `--- FAIL`:** `ci/unit.sh` gil (1469 s), ft (1461 s), gil315
+  (1452 s), ft315 (1467 s), each now running `py/internal/extshim`'s tests;
+  `ci/windows.sh` gil (342 s), ft (366 s); `ci/windows-wine.sh` gil (640 s), ft (809 s),
+  watchdog silent; `ci/darwin.sh` gil (332 s), ft (333 s), with the new extshim step. The
+  3.15 Windows and darwin tiers ran in r19a's snapshot (entry above), not repeated.
+- The shared test image holds ft315.

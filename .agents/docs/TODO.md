@@ -63,22 +63,15 @@ Open items, moved from the "Open items" section of `JOURNAL.md` on 2026-11-17. R
   SYN retransmits, connect times, other processes' CPU on the server core and
   `conntrack_pct`, so check those when it recurs. — *source: journal
   2026-11-17, HTTP server benchmark; journal 2026-11-17, conntrack table*
-- [ ] **Extension shim source default (Linux), user decision:** the memfd source is gdb-safe
-  since round 18: the memfd stays open and sealed for the life of the process and is loaded
-  as `/proc/<pid>/fd/N` (`TestExtensionShimGDB`). The default stays a file in a new
-  temporary directory, removed once loaded (link map: a deleted path; gdb warns and goes
-  on). Switching the default to the open memfd would drop the temporary file and give gdb
-  the shim's symbols (only useful for stripped binaries: the Go binary's symtab already names
-  every `Py*` address). Against it: one descriptor held for the life of the process; a
-  program that closes it and reuses the number for a pipe makes gdb hang again (shown,
-  journal 2026-12-04); a forked child's link map names the parent's descriptor, so gdb on
-  the child after the parent exited reads nothing, or (if the pid was reused by a process
-  of the same user with a pipe at N) hangs; the same holds for cores. A noexec `/tmp` is not
-  a reason: the shim has no executable segment and loads from a noexec tmpfs. Keep the
-  default unless the user decides otherwise. Unverified, for the bao agent: bao's
-  `-static-tls` stub is also dlopened as `/proc/self/fd/N`, so a `-static-tls` image may hang
-  gdb the same way. — *source: journal 2026-11-17, gdb and the extension shim; journal
-  2026-11-18, load source; journal 2026-12-04, memfd shim*
+- [x] **Extension shim source default (Linux):** decided 2026-12-04 by the user: a temporary
+  file stays the default, kept secure. Since then the directory under which it is written
+  (default `$TMPDIR`) and every one above it must be owned by root or the process's user and
+  not writable by other users unless sticky; refused directories give an error when set and
+  a memfd by default (Linux); the file is created `O_EXCL|O_NOFOLLOW` in a new 0700
+  directory (Linux and macOS). Still unverified, for the bao agent: bao's `-static-tls` stub
+  is dlopened as `/proc/self/fd/N`, so a `-static-tls` image may hang gdb the way the old
+  memfd shim did. — *source: journal 2026-12-04, memfd shim; journal 2026-12-04, shim
+  directory check*
 - [ ] **Go-built read-only containers (user idea, 2026-11-17):** a read-only sequence or
   mapping type in the glue over a C array of the values Go describes (as for
   `pythago_py_build`), materializing each item on first access (cached; atomic on 3.14t),
@@ -595,7 +588,7 @@ Added by good-sleep on 2026-11-17 (journal Work summary, 2026-11-14 to 11-17):
   - (done 2026-12-04, round 18: prebuilt cp315/cp315t glue, 12 new objects in `glue/prebuilt` for Linux, darwin and Windows, arm64 and amd64; shared-mode 3.15 images build without LLVM; `ci/glue.sh` and `ci/darwin.sh glue` reproduce them);
   - (done 2026-12-04: darwin, `ci/darwin.sh gil315|ft315` pass on arm64, no Intel Mac for amd64; the ctypes hook's `TestExtensionShim*` pass on both);
   - (done 2026-12-04: Windows, `internal/layout` has 3.15 and 3.15t Windows definitions, equal to 3.14.10's; `ci/windows.sh gil315|ft315` (amd64, native) and `ci/windows-wine.sh gil315|ft315` (arm64, Wine) pass; an abi3t extension loads on both builds through the image's adjacent `python3t.dll`, as PBS has no `abi3t-compat` directory; checked by hand);
-  - an abi3t regression test: only a hand check covers abi3t loading (journal 2026-12-04). It needs an abi3t wheel on PyPI in `ci/test-wheels.txt` (none of the current ones ships one) or a test that compiles a tiny abi3t extension (a C compiler on the test host: clang with Wine's SDK on Linux for Windows, Xcode's on darwin) (user decision);
+  - (done 2026-12-04, round 19: `py`'s `TestAbi3tExtension` imports bcrypt 5.1.0's `cp315-abi3.abi3t` wheel (PyModExport only; on Windows it imports `python3t.dll`) on 3.15 and 3.15t in every tier: Linux arm64 and amd64, Wine, native Windows, darwin/arm64. Left: darwin/amd64 skips, as no abi3t wheel on PyPI has a macOS x86_64 build (bcrypt and cryptography dropped Intel macOS); recheck when one appears, or compile a tiny abi3t extension there with Xcode (user decision); journal 2026-12-04, abi3t regression test);
   - `py.Main` ignores `-X utf8=0` (the glue forces UTF-8 mode; stock 3.15 honours it, as it is already the default there): leave it, or let the glue keep -1 on 3.15 when it parses argv (user decision);
   - optional: PEP 788's finalization-safe attach could replace the hand-made guard in `owned_delete`;
   - the stdlib compile now spawns a worker per module (about 1.4 s more per image build on 20 cores); measure on CI runners.

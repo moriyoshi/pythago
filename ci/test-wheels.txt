@@ -1,4 +1,9 @@
-# Binary wheels the aio and asgi tests load (internal/tools/fetchwheels, PYTHAGO_TEST_WHEELS):
-# async Python awaiting native code. Exact pins; both have no runtime dependencies.
+# Binary wheels the py, aio and asgi tests load (internal/tools/fetchwheels, PYTHAGO_TEST_WHEELS).
+# Exact pins; none has runtime dependencies. Conditions after ";" limit a pin to some
+# Pythons or targets (fetchwheels's doc).
+# aio and asgi: async Python awaiting native code.
 pyreqwest==0.15.1 # Rust on tokio: futures completed from tokio threads (call_soon_threadsafe)
 pyzmq==27.3.0     # bundled libzmq; zmq.asyncio waits on the ZMQ fd with add_reader
+# py's TestAbi3tExtension: a PEP 803 abi3t extension (cp315-abi3.abi3t, PyModExport only;
+# on Windows it imports python3t.dll). No macOS x86_64 wheel exists for it.
+bcrypt==5.1.0 ; python >= 3.15, target != darwin/amd64

@@ -122,7 +122,11 @@ builds a code-free ELF shared object containing absolute addresses for the expor
 `Py*` symbols, writes it to a new temporary directory, loads it with `RTLD_GLOBAL`,
 and removes the file. Compatible extensions can then resolve their Python API
 references when loaded normally. `Config.ExtensionShimDir` chooses the directory
-(default `$TMPDIR`, falling back to a memfd), and `Config.ExtensionShimMemfd` loads
+(default `$TMPDIR`, falling back to a memfd). The directory and every one above it must
+be owned by root or the process's user and not writable by other users unless sticky
+(as `/tmp` is), so that no other user can swap the file before it is loaded; a directory
+that fails this check is refused (an error when set, a memfd by default).
+`Config.ExtensionShimMemfd` loads
 from a memfd, for systems with no writable directory. A memfd stays open (sealed,
 close-on-exec) for the life of the process and is named `/proc/<pid>/fd/N` in the link
 map, so debuggers can read it; closing that descriptor makes gdb hang attaching.

@@ -20,8 +20,15 @@
 // extension shim; musllinux never), macOS tags up to -macos (default 11.0) for the
 // architecture or universal2, win_amd64 or win_arm64.
 //
-// -r FILE reads further name==version lines (# comments allowed). The tool uses only the
-// standard library, so it builds without the test image (GOWORK=off).
+// -r FILE reads further name==version lines (# comments allowed). A pin may end in
+// conditions after a semicolon, all of which must hold for it to be fetched; otherwise it
+// is left out, and logged:
+//
+//	bcrypt==5.1.0 ; python >= 3.15, target != darwin/amd64
+//
+// python compares the -python version (==, !=, <, <=, >, >=), target the -target
+// GOOS/GOARCH (== or !=). The tool uses only the standard library, so it builds without
+// the test image (GOWORK=off).
 package main
 
 import (
@@ -89,6 +96,16 @@ func main() {
 	var sums []string
 	keep := map[string]bool{"SHA256SUMS": true}
 	for _, pin := range pins {
+		pin, cond, _ := strings.Cut(pin, ";")
+		pin = strings.TrimSpace(pin)
+		ok, err := applies(cond, *python, *target)
+		if err != nil {
+			log.Fatalf("%q: %v", pin, err)
+		}
+		if !ok {
+			log.Printf("%s: left out for %s, python %s (%s)", pin, *target, *python, strings.TrimSpace(cond))
+			continue
+		}
 		name, version, ok := strings.Cut(pin, "==")
 		if !ok || name == "" || version == "" {
 			log.Fatalf("%q: want name==version", pin)
@@ -138,6 +155,72 @@ func readPins(file string) ([]string, error) {
 		}
 	}
 	return pins, sc.Err()
+}
+
+// applies evaluates a pin's conditions (comma-separated, all must hold; none is true)
+// for the Python version and the GOOS/GOARCH target.
+func applies(cond, python, goosArch string) (bool, error) {
+	for _, c := range strings.Split(cond, ",") {
+		c = strings.TrimSpace(c)
+		if c == "" {
+			continue
+		}
+		i := strings.IndexAny(c, "=!<>")
+		if i < 0 {
+			return false, fmt.Errorf("condition %q: want KEY OP VALUE", c)
+		}
+		key := strings.TrimSpace(c[:i])
+		op := c[i:]
+		if len(op) > 1 && op[1] == '=' {
+			op = op[:2]
+		} else {
+			op = op[:1]
+		}
+		value := strings.TrimSpace(c[i+len(op):])
+		var cmp int
+		switch key {
+		case "python":
+			have, err := parseVersion(python)
+			if err != nil {
+				return false, fmt.Errorf("-python: %w", err)
+			}
+			want, err := parseVersion(value)
+			if err != nil {
+				return false, fmt.Errorf("condition %q: %w", c, err)
+			}
+			cmp = cmpVersion(have, want)
+		case "target":
+			if op != "==" && op != "!=" {
+				return false, fmt.Errorf("condition %q: target takes == or !=", c)
+			}
+			if goosArch != value {
+				cmp = 1
+			}
+		default:
+			return false, fmt.Errorf("condition %q: want python or target", c)
+		}
+		var ok bool
+		switch op {
+		case "==":
+			ok = cmp == 0
+		case "!=":
+			ok = cmp != 0
+		case "<":
+			ok = cmp < 0
+		case "<=":
+			ok = cmp <= 0
+		case ">":
+			ok = cmp > 0
+		case ">=":
+			ok = cmp >= 0
+		default:
+			return false, fmt.Errorf("condition %q: unknown operator %q", c, op)
+		}
+		if !ok {
+			return false, nil
+		}
+	}
+	return true, nil
 }
 
 // target is what a wheel must match: interpreter tags (python, abi) best first, and

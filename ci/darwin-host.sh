@@ -2,9 +2,9 @@
 # The macOS half of ci/darwin.sh, run on the host from the synced tree (macOS's own bash
 # 3.2 runs it). gil, ft, gil315 and ft315 (CPython 3.13, 3.14t, 3.15, 3.15t) generate the
 # test image for darwin/ARCH (.work/testimage and .work/go.work, as ci/lib.sh does on
-# Linux) and run py's, aio's, asgi's, wsgi's and
+# Linux) and run py's, py/internal/extshim's, aio's, asgi's, wsgi's and
 # workers' tests, asgi's again on the loop thread (PYTHAGO_ASGI_LOOP_THREAD=1), py's and
-# asgi's (both loop modes) with the fusion on (PYTHAGO_TEST_FUSION=1), aio's and asgi's
+# asgi's (both loop modes) with the fusion on (PYTHAGO_TEST_FUSION=1), py's, aio's and asgi's
 # with binary wheels (PYTHAGO_TEST_WHEELS), and (gil) examples/hello from an
 # empty directory and environment. glue rebuilds the darwin glue
 # objects (pinned LLVM and macOS SDK, see cmd/pythago-dist/prebuild.go) into ../ci/glue and
@@ -77,7 +77,7 @@ printf '%s\n' \
 printf '%s\n' "go 1.26.0" "" "use (" "	.." "	./testimage" ")" >"$WORK_DIR/go.work"
 export GOWORK=$WORK_DIR/go.work
 
-# aio's and asgi's tests load binary wheels (ci/test-wheels.txt, for the variant and
+# py's, aio's and asgi's tests load binary wheels (ci/test-wheels.txt, for the variant and
 # darwin/ARCH: internal/tools/fetchwheels, which checks PyPI's sha256).
 log "test wheels, $variant darwin/$arch"
 GOWORK=off go build -o "$CACHE/fetchwheels" ./internal/tools/fetchwheels
@@ -92,6 +92,11 @@ for pkg in py aio asgi wsgi workers; do
   go test -c -o "$CACHE/$pkg-$variant.test" "./$pkg"
   (cd "$pkg" && "$CACHE/$pkg-$variant.test" -test.timeout 2400s)
 done
+# The extension shim's own package tests (export trie, Load, its file writes), which py's
+# test binary does not include.
+log "py/internal/extshim tests, $variant darwin/$arch"
+go test -c -o "$CACHE/extshim-$variant.test" ./py/internal/extshim
+(cd py/internal/extshim && "$CACHE/extshim-$variant.test" -test.timeout 600s)
 log "asgi tests, loop thread (Options.LoopThread), $variant darwin/$arch"
 (cd asgi && PYTHAGO_ASGI_LOOP_THREAD=1 "$CACHE/asgi-$variant.test" -test.timeout 600s)
 # The fusion (py.Config.FusedBytes) on: py, and asgi inline and on the loop thread.

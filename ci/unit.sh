@@ -10,7 +10,7 @@
 #     (PYTHAGO_TEST_FETCH=1: fetches a stock interpreter);
 #   - py's and asgi's (both loop modes) again with the fusion on (PYTHAGO_TEST_FUSION=1:
 #     py.Config.FusedBytes), natively and under qemu, and aio's and wsgi's natively;
-#   - aio's and asgi's with real binary wheels (ci/test-wheels.txt, fetched per arch:
+#   - py's, aio's and asgi's with real binary wheels (ci/test-wheels.txt, fetched per arch:
 #     PYTHAGO_TEST_WHEELS) in every run above;
 #   - examples/hello (gil only: it go-generates its own 3.13 image) from an empty
 #     directory with an empty environment, on each arch.
@@ -49,8 +49,8 @@ vet=$({ go vet "${pkgs[@]}"; [ ${#baovet[@]} -eq 0 ] || go vet -unsafeptr=false 
 fmt=$("$(go env GOROOT)/bin/gofmt" -l py aio asgi wsgi workers internal/httpfield internal/h2raw internal/testwatch internal/arena internal/lease internal/fusion internal/testwheels internal/consoletest env cmd internal/pbs internal/ghrelease internal/tools glue examples)
 [ -z "$fmt" ] || { echo "gofmt: $fmt"; exit 1; }
 
-log "testwatch, arena, fusion, testwheels, fetchwheels and pythago-dist tests"
-go test -count=1 ./internal/testwatch ./internal/arena ./internal/fusion ./internal/testwheels ./internal/tools/fetchwheels ./cmd/pythago-dist
+log "testwatch, arena, fusion, testwheels, fetchwheels, extshim and pythago-dist tests"
+go test -count=1 ./internal/testwatch ./internal/arena ./internal/fusion ./internal/testwheels ./internal/tools/fetchwheels ./py/internal/extshim ./cmd/pythago-dist
 log "env tests"
 PYTHAGO_TEST_FETCH=1 go test -count=1 ./env
 
@@ -69,7 +69,7 @@ for arch in "${arches[@]}"; do
   fi
   log "test wheels, $variant linux/$arch"
   PYTHAGO_TEST_WHEELS=$(test_wheels "$variant" linux "$arch")
-  export PYTHAGO_TEST_WHEELS # aio's and asgi's wheel tests (internal/testwheels)
+  export PYTHAGO_TEST_WHEELS # py's, aio's and asgi's wheel tests (internal/testwheels)
   log "py tests, $variant linux/$arch"
   GOARCH=$arch go test -c -o "$CACHE/py-$variant-$arch.test" ./py
   (cd py && unset PYTHONHOME && run_arch "$arch" "$CACHE/py-$variant-$arch.test" -test.timeout 2400s)
