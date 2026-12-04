@@ -8115,3 +8115,46 @@ instead of turning the analyzer off, each conversion goes through one helper.
   watchdog silent; `ci/darwin.sh` gil (332 s), ft (333 s), with the new extshim step. The
   3.15 Windows and darwin tiers ran in r19a's snapshot (entry above), not repeated.
 - The shared test image holds ft315.
+
+### 2026-12-04 — CI run 47249078784 (4cfdbe8): two failures, neither from the commit: a swallowed sysroot download failure, and a cancel race in TestSockMethods's stock-loop case
+
+- **Result:** 41 of 43 jobs passed. Failed: `unit (ubuntu-26.04, gil, lto)` and
+  `unit (ubuntu-26.04-arm, ft315, shared)`.
+- **gil lto (amd64 runner, building the arm64 image):** `curl: (56) Recv failure:
+  Connection reset by peer` while `ci/sysroot.sh` fetched the arm64 packages (no cache: the
+  key was new and the restore key matched nothing), then clang failed: `bits/local_lim.h:38:
+  fatal error: 'linux/limits.h' file not found`.
+  - Cause: `ci/sysroot.sh` failed (set -e) after extracting the packages before
+    `linux-libc-dev`, but `ci/lib.sh`'s `sysroot` runs in `$(...)`, where bash does not
+    apply set -e, so the failure was swallowed, the function printed the path and the
+    caller used the partial sysroot. A later call would also have reused it (`[ -d
+    DIR/usr ]`), and a successful job would have cached it.
+  - Fix: `sysroot` returns 1 when `ci/sysroot.sh` fails, so `sr=$(sysroot ...)` stops the
+    tier; `ci/sysroot.sh` assembles into `DIR.partial.<pid>` and renames it to DIR at the
+    end (DIR exists only complete), and its downloads retry (`curl --retry 5
+    --retry-all-errors`).
+  - Checks (scratch `.agents-workspace/tmp/r19s/`): `ci/sysroot.sh arm64` builds a
+    sysroot with `usr/include/linux/limits.h`; with a fake `curl` failing on
+    `linux-libc-dev`, it exits 56 and leaves neither DIR nor a partial directory. Control on
+    the function alone, with a fake `ci/sysroot.sh` that makes `DIR/usr` and exits 56: HEAD's
+    `sysroot` lets `set -e; sr=$(sysroot arm64)` go on ("reached with sr=..."), the new one
+    stops it (rc 1).
+- **ft315 shared (arm64):** aio `TestSockMethods`, the stock `asyncio.SelectorEventLoop`
+  case: `AssertionError: ('asyncio.SelectorEventLoop', 189229)`, from `assert f.tell() ==
+  5` after a cancelled native `sock_sendfile` (offset 100).
+  - Cause: stock asyncio (3.15.2 `unix_events.py:387`, `_sock_sendfile_native_impl`):
+    when the writer runs after the cancel, its `fut.cancelled()` branch sets the file's
+    position to where the send stopped (offset 100 plus 189129 bytes sent). That happens
+    when the socket turned writable in the loop step that cancelled: the writer's handle
+    runs before the done callback that removes it. The test's comment named this case but
+    the assertion did not allow it. It applies to GoEventLoop as well (the same unix-loop
+    code). Not from 4cfdbe8 (no aio change); the same job passed in 47215461042.
+  - Fix: the position is read after the cancel and checked after the received bytes are
+    counted: 5, or 100 plus the bytes received.
+  - `go test -count=3 -run TestSockMethods ./aio` passes on the ft315 image. The race was
+    not reproduced locally; the numbers from the CI run fit the new assertion
+    (189229 = 100 + 189129).
+- A 3.15 stock asyncio quirk in the same log, not a failure: `Exception ignored while
+  calling deallocator <function _SelectorTransport.__del__>`, `TypeError: 'NoneType'
+  object is not iterable` in `Server._wakeup`, from a transport collected after its server
+  closed.

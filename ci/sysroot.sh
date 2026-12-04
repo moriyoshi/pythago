@@ -7,6 +7,8 @@
 # itself is fetched over HTTPS from the Ubuntu mirror; its Release signature is not
 # checked). Contents: libc6 (+dev), linux-libc-dev, libgcc (+dev), libstdc++6, zlib1g:
 # enough for bao, clang, and running test binaries and wheels under qemu-user.
+# The sysroot is assembled next to DIR and renamed to it at the end, so that DIR exists only
+# complete (ci/lib.sh's sysroot reuses any DIR/usr). Downloads retry transient failures.
 set -euo pipefail
 arch=$1 dir=$2
 case $arch in
@@ -15,9 +17,11 @@ case $arch in
   *) echo "unsupported arch $arch" >&2; exit 2 ;;
 esac
 dl=$(mktemp -d)
-trap 'rm -rf "$dl"' EXIT
+tmp=$dir.partial.$$
+trap 'rm -rf "$dl" "$tmp"' EXIT
+fetch() { curl -fsSL --retry 5 --retry-all-errors --retry-delay 2 -o "$1" "$2"; }
 for suite in noble noble-updates; do
-  curl -fsSL -o "$dl/Packages-$suite.gz" "$mirror/dists/$suite/main/binary-$arch/Packages.gz"
+  fetch "$dl/Packages-$suite.gz" "$mirror/dists/$suite/main/binary-$arch/Packages.gz"
 done
 python3 -I - "$dl" > "$dl/want" <<'PY'
 import gzip, os, sys
@@ -35,19 +39,22 @@ if missing:
 for name, (path, sha) in sorted(best.items()):
     print(path, sha)
 PY
-mkdir -p "$dir"
+rm -rf "$tmp"
+mkdir -p "$tmp"
 while read -r path sha; do
   f="$dl/$(basename "$path")"
-  curl -fsSL -o "$f" "$mirror/$path"
+  fetch "$f" "$mirror/$path"
   echo "$sha  $f" | sha256sum -c --quiet
-  dpkg-deb -x "$f" "$dir"
+  dpkg-deb -x "$f" "$tmp"
 done < "$dl/want"
 # Merged-/usr layout links and the ELF interpreter path qemu-user looks up.
-ln -sfn usr/lib "$dir/lib"
-mkdir -p "$dir/usr/lib64"
-ln -sfn usr/lib64 "$dir/lib64"
+ln -sfn usr/lib "$tmp/lib"
+mkdir -p "$tmp/usr/lib64"
+ln -sfn usr/lib64 "$tmp/lib64"
 case $arch in
-  amd64) ln -sfn ../lib/x86_64-linux-gnu/ld-linux-x86-64.so.2 "$dir/usr/lib64/ld-linux-x86-64.so.2" ;;
-  arm64) ln -sfn aarch64-linux-gnu/ld-linux-aarch64.so.1 "$dir/usr/lib/ld-linux-aarch64.so.1" ;;
+  amd64) ln -sfn ../lib/x86_64-linux-gnu/ld-linux-x86-64.so.2 "$tmp/usr/lib64/ld-linux-x86-64.so.2" ;;
+  arm64) ln -sfn aarch64-linux-gnu/ld-linux-aarch64.so.1 "$tmp/usr/lib/ld-linux-aarch64.so.1" ;;
 esac
+rm -rf "$dir"
+mv "$tmp" "$dir"
 echo "sysroot for $arch in $dir"

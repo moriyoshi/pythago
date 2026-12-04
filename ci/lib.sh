@@ -64,7 +64,8 @@ sysroot() {
   [ "$arch" = "$HOST_ARCH" ] && return
   var=PYTHAGO_SYSROOT_$(echo "$arch" | tr a-z A-Z)
   if [ -n "${!var:-}" ]; then echo "${!var}"; return; fi
-  [ -d "$CACHE/sysroot-$arch/usr" ] || "$ROOT/ci/sysroot.sh" "$arch" "$CACHE/sysroot-$arch" >&2
+  # Callers run this in $(...), where set -e does not apply: a failed build must return.
+  [ -d "$CACHE/sysroot-$arch/usr" ] || "$ROOT/ci/sysroot.sh" "$arch" "$CACHE/sysroot-$arch" >&2 || return 1
   echo "$CACHE/sysroot-$arch"
 }
 

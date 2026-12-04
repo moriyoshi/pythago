@@ -567,7 +567,11 @@ async def sock_methods(name):
             # A cancelled native sock_sendfile (waiting: the other end reads nothing)
             # removes its writer and leaves the file's position where it was: os.sendfile
             # reads at an offset of its own, and the unix loop sets the position only when
-            # the send ends (done or failed), or when its writer runs after the cancel.
+            # the send ends (done or failed), or when its writer runs after the cancel:
+            # when the socket turned writable in the loop step that cancelled, the writer
+            # can run before the cancellation callback removes it, and then sets the
+            # position to where the send stopped (unix_events.py,
+            # _sock_sendfile_native_impl's fut.cancelled() branch), stock loops included.
             f.seek(5)
             task = asyncio.ensure_future(loop.sock_sendfile(a, f, 100, fallback=False))
             await asyncio.sleep(0.05)
@@ -580,7 +584,7 @@ async def sock_methods(name):
             else:
                 raise AssertionError((name, "sock_sendfile was not cancelled"))
             no_callbacks(a)
-            assert f.tell() == 5, (name, f.tell())
+            pos = f.tell()
             # What was sent before the cancel is the file's from the offset on: more than
             # nothing and less than all of it.
             a.shutdown(socket.SHUT_WR)
@@ -588,6 +592,7 @@ async def sock_methods(name):
             while chunk := await loop.sock_recv(b, 65536):
                 got += chunk
             assert 0 < len(got) < len(BIG) - 100 and got == BIG[100:100 + len(got)], (name, len(got))
+            assert pos in (5, 100 + len(got)), (name, pos, len(got))
     no_callbacks(a, b)
     a.close()
     b.close()
