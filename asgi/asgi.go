@@ -232,6 +232,9 @@ type Server struct {
 	// onDrop, when set (tests only: export_test.go, before the server serves), runs on a
 	// response's goroutine each time it drops a queue array (keepQuiet).
 	onDrop func()
+	// onPoll, when set (tests only: export_test.go, before the server serves), runs on a
+	// loop thread each time awaitPoll has waited for a network poll.
+	onPoll func()
 }
 
 // slot is a worker index: the worker attached last, and its restarts.
@@ -269,6 +272,11 @@ type worker struct {
 	// OnPollFailed, on the loop thread, before the poll's posts are dropped), or its loop
 	// closed (closeDone).
 	down atomic.Bool
+
+	// LoopThread: the loop thread's own (awaitPoll, from respond and body; closeDone).
+	barrier   *pollBarrier // started at the first wait
+	noBarrier bool         // none can be started: awaitPoll does nothing
+	polled    time.Time    // when the last wait returned
 
 	// The holder's own (no lock: one holder at a time).
 	spare []*request                // pending's other array, swapped in by Serve
@@ -318,7 +326,8 @@ func (w *worker) closeDone() (late []*request) {
 	for _, c := range done {
 		c.Close()
 	}
-	w.serve.Close() // nil (LoopThread) does nothing
+	w.serve.Close()   // nil (LoopThread) does nothing
+	w.barrier.close() // nil (inline, or never waited) does nothing
 	return late
 }
 
@@ -2405,7 +2414,11 @@ func module() map[string]any {
 			if err != nil {
 				return nil, err
 			}
-			return q.queueBody(b), nil
+			wait := q.queueBody(b)
+			if q.wk.serve == nil { // LoopThread: on the loop thread
+				q.srv.awaitPoll(q.wk)
+			}
+			return wait, nil
 		}),
 		// respond(server, h, status, headers, count, trailers, data, more): start and the
 		// first body in one call, which is how most responses go; returns as body does.
@@ -2424,7 +2437,11 @@ func module() map[string]any {
 				return nil, err
 			}
 			q.push(st)
-			return q.queueBody(b), nil
+			wait := q.queueBody(b)
+			if q.wk.serve == nil { // LoopThread: on the loop thread
+				q.srv.awaitPoll(q.wk)
+			}
+			return wait, nil
 		}),
 		// trailers(server, h, headers, count, more_trailers)
 		"trailers": py.Func(func(a []*py.Object, _ py.Kwargs) (any, error) {

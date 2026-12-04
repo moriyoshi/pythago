@@ -52,7 +52,7 @@ var (
 	cPyInstallModule, cConfigSetSignals, cPyFsInstall              uintptr
 	cPySetSpawn, cPySetLimit                                       uintptr
 	cPyStarted, cPyStopping, cPyDepth, cPyEnter, cPyLeave          uintptr
-	cPyDoThread                                                    uintptr
+	cPyDoThread, cConfigNewError                                   uintptr
 	cPyRelease, cPyReacquire, cPyThreadMain, cPySetCallback        uintptr
 	cPyFastcall, cPyKind, cPyGILDisabled, cPyStats                 uintptr
 	cGILStateGetThisThreadState                                    uintptr
@@ -165,6 +165,8 @@ func resolve(base uintptr) error {
 	} else {
 		return fmt.Errorf("py: pythago_py_do_thread is missing from pythago_symtab")
 	}
+	cConfigNewError, _ = lookupSymbol(syms, "pythago_config_new_error") // 0 in older images
+
 	cExcRuntimeError = *(*uintptr)(cptr(cExcRuntimeError)) // a PyObject* cell
 	cExcSystemExit = *(*uintptr)(cptr(cExcSystemExit))
 	initSingletons()

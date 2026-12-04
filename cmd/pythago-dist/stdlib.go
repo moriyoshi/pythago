@@ -196,19 +196,27 @@ func stdlibCodeDir(meta pbsMeta) string { return "/pythago-fs/lib/python" + meta
 //     one object unless the process compiled pydoc.py first (both builds; 3.13 and 3.14 do
 //     the same, but their stdlib has no such pair). compileall -j0 hands each worker
 //     process modules four at a time, to whichever is free, so its .pyc differed between
-//     two runs about one time in four. Hence a fresh worker for each module
-//     (max_tasks_per_child=1, chunks of one): the bytes then depend on the module alone.
+//     two runs about one time in four. Hence a fresh process for each module: the bytes
+//     then depend on the module alone. compileall's workers stay, but each forks a child
+//     per module and compiles nothing itself, so every child starts from the same state.
+//     Where there is no fork (Windows), the pool replaces its worker after each module
+//     instead (max_tasks_per_child=1, chunks of one); that is how every platform did it at
+//     first, and it costs much more: the pool starts the replacements one at a time
+//     (forkserver round trips from its management thread), so on a 4-core GitHub runner
+//     the stdlib took 3-4 s on 3.13, 13-17 s on 3.14t and 7-21 s on 3.15, against 2.3, 3.0
+//     and 3.0 s forked, with the same bytes.
 //
-// The workers import this script as __mp_main__, which applies the collection in them
-// too. Workers rather than the main process: the strings the compiling process has
-// interned (its imports) decide whether a qualified name's constant is the interned string,
-// so compiling in the main process (-j1, whose compileall.main imports argparse) writes a
-// few modules (argparse, typing, weakref on 3.13) differently, though again the same way
-// every time.
-const compileallDriver = `# Written by pythago-dist: compileall with each module compiled in a fresh worker
-# process and a garbage collection before each marshal.dumps.
+// The workers import this script as __mp_main__, which applies the collection in them and
+// in the children they fork. Workers rather than the main process: the strings the
+// compiling process has interned (its imports) decide whether a qualified name's constant
+// is the interned string, so compiling in the main process (-j1, whose compileall.main
+// imports argparse) writes a few modules (argparse, typing, weakref on 3.13) differently,
+// though again the same way every time.
+const compileallDriver = `# Written by pythago-dist: compileall with each module compiled in a fresh process and a
+# garbage collection before each marshal.dumps.
 import gc
 import marshal
+import os
 
 _dumps = marshal.dumps
 
@@ -220,22 +228,45 @@ def _collect_and_dump(*args):
 
 marshal.dumps = _collect_and_dump
 
+
+def _compile_forked(*args, **kwargs):
+    import compileall
+    import sys
+
+    compile_file = getattr(compileall, "_pythago_compile_file", compileall.compile_file)
+    sys.stdout.flush()
+    sys.stderr.flush()
+    pid = os.fork()
+    if pid == 0:
+        code = 2
+        try:
+            code = 0 if compile_file(*args, **kwargs) else 1
+        finally:
+            sys.stdout.flush()
+            sys.stderr.flush()
+            os._exit(code)
+    return os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]) == 0
+
+
 if __name__ == "__main__":
     import compileall
     import concurrent.futures
     import sys
 
-    class _OneModulePerProcess(concurrent.futures.ProcessPoolExecutor):
-        def __init__(self, *args, **kwargs):
-            kwargs["max_tasks_per_child"] = 1
-            super().__init__(*args, **kwargs)
+    if hasattr(os, "fork"):
+        compileall._pythago_compile_file = compileall.compile_file
+        compileall.compile_file = _compile_forked
+    else:
+        class _OneModulePerProcess(concurrent.futures.ProcessPoolExecutor):
+            def __init__(self, *args, **kwargs):
+                kwargs["max_tasks_per_child"] = 1
+                super().__init__(*args, **kwargs)
 
-        def map(self, fn, *iterables, **kwargs):
-            kwargs["chunksize"] = 1
-            return super().map(fn, *iterables, **kwargs)
+            def map(self, fn, *iterables, **kwargs):
+                kwargs["chunksize"] = 1
+                return super().map(fn, *iterables, **kwargs)
 
-    # compileall -j0 imports it from concurrent.futures when it compiles.
-    concurrent.futures.ProcessPoolExecutor = _OneModulePerProcess
+        concurrent.futures.ProcessPoolExecutor = _OneModulePerProcess
     sys.exit(int(not compileall.main()))
 `
 

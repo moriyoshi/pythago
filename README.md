@@ -146,8 +146,9 @@ worker that may exit.
 The importer builds an immutable index at initialization. Changes to `Config.Files`
 after initialization are not reflected in imports; use search paths or an environment
 on disk for files that must change while the interpreter is running. Python's isolated
-configuration starts in UTF-8 mode. Embedded package resources should be accessed
-through `importlib.resources` or `pkgutil.get_data`.
+configuration starts in UTF-8 mode (`py.Main` on 3.15 and later honours `-X utf8=0`).
+Embedded package resources should be accessed through
+`importlib.resources` or `pkgutil.get_data`.
 
 ### Processes and signals
 
@@ -160,7 +161,10 @@ re-executed child. `py.Main` parses the command line as `python -I` does, so `PY
 environment variables such as `PYTHONTRACEMALLOC` are ignored, and `-X` options apply:
 `-X dev` (with the memory allocators' debug hooks), `-X faulthandler`,
 `-X tracemalloc[=N]`, `-X perf` and `-X perf_jit` (Linux), `-X int_max_str_digits=N`
-and the rest.
+and the rest. From CPython 3.15, `py.Main` also decides UTF-8 mode from the command line
+as `python -I` does: `-X utf8=0` turns it off, and the LC_CTYPE locale comes from the
+environment (a C locale is coerced to C.UTF-8, PEP 538). `PYTHONUTF8` is ignored. Before
+3.15, and in `py.Init`, UTF-8 mode is always on.
 
 The default multiprocessing start method is `forkserver`; set
 `Config.MultiprocessingStart` to `"default"` to retain Python's default. **A child

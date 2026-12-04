@@ -421,7 +421,14 @@ unloaded("a dlopen of a loaded image")
 assert libc.getpid() == os.getpid()
 assert ctypes.c_void_p.in_dll(system, "__stdoutp").value
 assert not hasattr(system, "Py_IsInitialized") and not hasattr(libc, "PyLong_FromLong")
+assert type(_ctypes.dlsym).__name__ == "function", _ctypes.dlsym
 assert _ctypes.dlsym(h, "getpid")
+try:
+    _ctypes.dlsym(h, "Py_IsInitialized")
+except OSError as e:
+    assert e.__cause__ is None, repr(e.__cause__)
+else:
+    raise AssertionError("Py_IsInitialized found through libSystem")
 if sys.version_info >= (3, 14):
     assert any(n.endswith("/libSystem.B.dylib") for n in ctypes.util.dllist())
 unloaded("a lookup through a loaded image")
@@ -476,6 +483,8 @@ assert %s
 assert len(_shimprobe.shims()) == 1, ("not loaded by the lookup", _shimprobe.shims())
 assert ctypes.CDLL.__dict__["_handle"] == 0, ctypes.CDLL.__dict__["_handle"]
 assert "__wrapped__" not in vars(ctypes.CDLL.__getitem__), ctypes.CDLL.__getitem__
+import _ctypes
+assert type(_ctypes.dlsym).__name__ == "builtin_function_or_method", _ctypes.dlsym
 assert ctypes.pythonapi.Py_IsInitialized() == 1
 print("lookup ok")
 `, c.setup, before, c.check))
@@ -635,8 +644,11 @@ func plainLibrary(t *testing.T) string {
 // and getattr's default is returned, a lookup raises AttributeError, ValueError (in_dll)
 // or OSError (dlsym), and a dlopen of a library that binds the C API fails in dyld; a
 // library that does not bind it loads. The exceptions that pass through the hook's
-// wrappers carry the load's error as their __cause__. Each case makes its first attempt
-// at the load from a different place: an import, hasattr, getattr with a default.
+// wrappers (a lookup of a C API name by attribute, by item or with _ctypes.dlsym, and a
+// dlopen) carry the load's error as their __cause__; the others (_FuncPtr, prototypes,
+// in_dll, and a name outside the C API) have none. Each case makes its first attempt at
+// the load from a different place: an import, hasattr, getattr with a default, and
+// _ctypes.dlsym, whose wrapper sees the error of the load that reading _handle made.
 func TestExtensionShimLazyError(t *testing.T) {
 	dir := probeExtensions(t, 1)
 	plain := plainLibrary(t)
@@ -660,6 +672,17 @@ m = None
 		{"getattr", `
 import ctypes
 assert getattr(ctypes.pythonapi, "Py_IsInitialized", 1) == 1
+os.makedirs(missing, exist_ok=True)
+m = None
+`},
+		{"dlsym", `
+import ctypes, _ctypes
+try:
+    _ctypes.dlsym(ctypes.pythonapi._handle, "Py_IsInitialized")
+except OSError as e:
+    assert type(e.__cause__) is OSError and missing in str(e.__cause__), ("first dlsym", repr(e), repr(e.__cause__))
+else:
+    raise AssertionError("found")
 os.makedirs(missing, exist_ok=True)
 m = None
 `},
@@ -689,6 +712,8 @@ def raises(exc, f, cause=True):
         assert type(e) is exc, (exc, repr(e))
         if cause:
             assert type(e.__cause__) is OSError and str(e.__cause__) == m, (repr(e), repr(e.__cause__))
+        else:
+            assert e.__cause__ is None, ("a cause", repr(e), repr(e.__cause__))
         return str(e)
     raise AssertionError("no " + exc.__name__)
 for lib in (api, ctypes.PyDLL(None), ctypes.CDLL(None)):
@@ -700,7 +725,11 @@ for lib in (api, ctypes.PyDLL(None), ctypes.CDLL(None)):
 raises(AttributeError, lambda: api._FuncPtr(("Py_IsInitialized", api)), cause=False)
 raises(AttributeError, lambda: ctypes.PYFUNCTYPE(ctypes.c_int)(("Py_IsInitialized", api)), cause=False)
 raises(ValueError, lambda: ctypes.c_int.in_dll(api, "Py_OptimizeFlag"), cause=False)
-raises(OSError, lambda: _ctypes.dlsym(api._handle, "Py_IsInitialized"), cause=False)
+assert "Py_IsInitialized" in raises(OSError, lambda: _ctypes.dlsym(api._handle, "Py_IsInitialized"))
+assert "PY_TIMEOUT_MAX" in raises(OSError, lambda: _ctypes.dlsym(ctypes.CDLL(None)._handle, "PY_TIMEOUT_MAX"))
+raises(OSError, lambda: _ctypes.dlsym(api._handle, "pythago_no_such_symbol"), cause=False)
+raises(AttributeError, lambda: api.pythago_no_such_symbol, cause=False)
+assert type(_ctypes.dlsym).__name__ == "function", _ctypes.dlsym  # the wrapper stays
 assert "symbol not found in flat namespace" in raises(OSError, lambda: ctypes.CDLL(probe))
 assert ctypes.CDLL(plain).pythago_answer() == 42
 assert ctypes.CDLL(None).getpid() == os.getpid() and api.getpid() == os.getpid()

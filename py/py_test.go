@@ -38,6 +38,9 @@ func testConfig() py.Config {
 					n, err := args[0].Int64()
 					return 3 * n, err
 				}),
+				"echo": py.Func(func(args []*py.Object, _ py.Kwargs) (any, error) {
+					return args[0].GoString() // a str through Go and back (TestMainUTF8Mode)
+				}),
 				"keep":  py.Func(keepArg),
 				"probe": py.Func(probeKept),
 				"debug_hooks": py.Func(func([]*py.Object, py.Kwargs) (any, error) {
@@ -643,6 +646,7 @@ def spawn(g):
 }
 
 // UTF-8 mode: text I/O does not depend on the (C) locale of an isolated configuration.
+// Init always forces it, on 3.15 too; for py.Main see TestMainUTF8Mode.
 func TestUTF8Mode(t *testing.T) {
 	do(t, func() error {
 		return py.Exec(`

@@ -106,12 +106,26 @@ static int status_result(PyStatus st, const char **err)
     return -1;
 }
 
+static const char *config_new_err;
+
+/* pythago_config_new_error is why the last pythago_config_new returned NULL: the
+ * preinitialization's error (an invalid -X utf8 value, from 3.15), or NULL if allocating
+ * the configuration failed. */
+const char *pythago_config_new_error(void)
+{
+    return config_new_err;
+}
+
 /* pythago_config_new returns an isolated configuration that stops after the core
  * phase (_init_main = 0) and leaves signal handling to Go. The runtime is preinitialized
  * in UTF-8 mode (PEP 540; the default from 3.15, PEP 686): an isolated configuration never
  * sets the locale from the environment, so open() would otherwise default to ASCII.
  * Given a python command line (py.Main; argc 0 otherwise), preinitialization reads it as
- * python's does: -X dev decides there, with the memory allocators' debug hooks. */
+ * python's does: -X dev decides there, with the memory allocators' debug hooks. From 3.15
+ * it also decides UTF-8 mode, which -X utf8=0 turns off, and the LC_CTYPE locale comes
+ * from the environment, a C locale coerced to a UTF-8 one (PEP 538), as python -I does;
+ * PYTHONUTF8 stays ignored. Before 3.15 UTF-8 mode would be off by default there, so it
+ * stays forced and the locale "C". */
 PyConfig *pythago_config_new(int argc, char **argv)
 {
     PyPreConfig pre;
@@ -121,11 +135,19 @@ PyConfig *pythago_config_new(int argc, char **argv)
     if (argc > 0) {
         pre.parse_argv = 1;
         pre.dev_mode = -1;
+#if PY_VERSION_HEX >= 0x030F0000
+        /* PyPreConfig_InitPythonConfig's values; use_environment stays 0. */
+        pre.utf8_mode = -1;
+        pre.configure_locale = 1;
+        pre.coerce_c_locale = -1;
+        pre.coerce_c_locale_warn = -1;
+#endif
         st = Py_PreInitializeFromBytesArgs(&pre, argc, argv);
     } else {
         st = Py_PreInitialize(&pre);
     }
     if (PyStatus_Exception(st)) {
+        config_new_err = st.err_msg != NULL ? st.err_msg : st.func;
         return NULL;
     }
     PyConfig *config = PyMem_RawCalloc(1, sizeof(*config));

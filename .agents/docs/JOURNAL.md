@@ -8158,3 +8158,480 @@ instead of turning the analyzer off, each conversion goes through one helper.
   calling deallocator <function _SelectorTransport.__del__>`, `TypeError: 'NoneType'
   object is not iterable` in `Server._wakeup`, from a transport collected after its server
   closed.
+
+### 2026-12-04 — The stdlib compile forks a child per module from long-lived workers: 3.0 s instead of 13-21 s per 3.14t/3.15 image on 4 cores, same bytes
+
+- **Context:** round 17 made each module compile in a fresh process for reproducible
+  .pyc files (`max_tasks_per_child=1`, chunks of one; journal 2026-12-03, CPython 3.15),
+  costing about 1.4 s more per image on 20 cores; TODO asked for the cost on CI runners.
+- **Measured on GitHub Actions** (from the job logs, "compile .pyc files" to "stdlib:",
+  per image, run 47256108089 for f2bb30f, 4-core runners): 3.13 3-4 s, 3.14t 12-17 s,
+  3.15 7-13 s. Before round 17 (run 46648222930 for 99ffd40): 0-1 s for 3.13 and 3.14t.
+  Every unit job builds two or four images.
+- **Cause:** with `max_tasks_per_child`, the pool replaces each worker after its task, and
+  its management thread starts the replacements one at a time (compileall uses the
+  forkserver context, so each is a forkserver round trip and a fresh worker that then
+  imports compileall), so the cost hardly falls with more cores.
+- **Change (`cmd/pythago-dist/stdlib.go`, `compileallDriver`):** where `os.fork` exists,
+  `compileall.compile_file` is replaced, in the main process before `compileall.main`, by
+  `_compile_forked`, which the pool's workers run: it forks, the child compiles the module
+  with the original `compile_file` and exits 0/1 (2 on an exception), the worker waits. The
+  workers stay for the whole run and compile nothing themselves, so every child starts
+  from the same state. The garbage collection before `marshal.dumps` is inherited.
+  Without fork (Windows), the round-17 pool is kept.
+- **Numbers** (go1.26.11 host, PBS 20261110 aarch64 Pythons, stdlib sources without
+  test/idlelib/tkinter, `-q -j0 --invalidation-mode unchecked-hash -o 0`, `taskset -c 5-8`,
+  2 rounds interleaved, order alternating; `.agents-workspace/tmp/r20s/time.sh`): 3.13
+  4.07-4.09 s → 2.26-2.27 s; 3.14t 15.58-15.75 s → 2.96-3.13 s; 3.15 14.29-21.14 s →
+  3.03-3.04 s. The .pyc files are byte-identical between the two drivers for each version
+  (digest of all .pyc files: 1933639c4931, 56eca94c6095, 16e90507eacf), and nothing on
+  stderr.
+- **Tests:** `TestPackStdlibPycOptimize`, `TestPackStdlibReproducible`,
+  `TestPackRealStdlibReproducible`, `TestPackStdlibModuleIndependent`,
+  `TestPackedCodeNames` pass (ft315 image). A module with a syntax error: exit 1 and the
+  SyntaxError printed, as before.
+- **Control** (scratch `.agents-workspace/tmp/r20s/ctl`): `_compile_forked` compiling in the
+  worker without forking: `TestPackStdlibModuleIndependent` fails 3 of 3,
+  `__pycache__/webbrowser.cpython-315.pyc: 34903 bytes packed with [pydoc.py typing.py
+  weakref.py webbrowser.py], 34893 bytes alone`.
+- **Carry:** `ProcessPoolExecutor(max_tasks_per_child=1)` serializes worker starts in the
+  pool's management thread; for a fresh process per task, fork from a long-lived worker.
+
+### 2026-12-04 — `py` API audit (r20a): iteration, exceptions and type checks are the gaps; every NewFunc is kept for the life of the process
+
+- **Context:** round 20, agent r20a. The user approved auditing the TODO "`py` API growth:
+  iteration, contexts, types (buffers are done); possibly stale" against what embedders
+  need and what pybind11, PyO3 (Bound API), go-python/cpy3 and the CPython C API offer.
+  Read-only; the API itself is the user's call.
+- **Stale parts:** buffers are done, and strings (`String`, `Unicode*`), `Kwargs`,
+  `CallArgs` landed since; iteration, `DoContext` (PLAN's meaning of "contexts") and type
+  objects are not. PLAN section 12's "Exists" list omits `String`, `NewString`,
+  `Unicode*`, `OwnedBuffer`, `ListResult`, `Kwargs`, `CheckBorrows`, `ImageInfo`.
+- **Bug: Funcs are never released.** `funcs` (`py/func.go`) only grows, the glue's self is
+  a `PyLong` index (`glue/pythago_py.c`, `PyLong_AsSsize_t(self)`) and the `PyMethodDef` is
+  `PyMem_RawCalloc`'d for the process (the comment says so). 200 `NewFunc`s capturing
+  1 MiB each, closed, `gc.collect()`, `runtime.GC()` twice: Go heap 0 → 200 MiB.
+  `aio/channel.go:186` makes one per Go channel converted. Not caught: no test checks that
+  a closed Func is released, and production Funcs are module-level, made once. (Code
+  checked by the coordinator.)
+- **Bug: `ExecIn(src, nil)`** panics, `runtime error: invalid memory address or nil
+  pointer dereference` at `py.run` (`py/run.go:55`, `globals.p`).
+- **Measurements** (out-of-tree probe, CPython 3.15.2t image, linux/arm64, `taskset -c 5`,
+  go1.26.11, f2bb30f; ns/op, two runs within 3%): `Attr` hit 292, miss (AttributeError)
+  18900; dict `Item` hit 531, miss (KeyError) 6700; `hasattr` called from Go 102;
+  `dict.get` 85. Iterating `range(1000)`: `CallMethod("__next__")` 690/item,
+  `next(it, sentinel)` through `CallArgs` 330/item, `list(...).Go()` 205/item. A failed
+  call's cost is `fetchError` formatting the traceback eagerly. `iter.Pull`'s coroutine
+  ran on the caller's locked OS thread inside `Do` (same tid). A builtin Func set as a
+  class attribute does not bind `self`. `Attr` copies the name to a new C string per call.
+- **Proposed priorities:** P0 the Func release; P1 `Object.Iter`/`Iterator`/`ForEach`
+  (`PyIter_Next`), `NewError`/`Raise`/`OSError`/`Error.Matches`/`Builtin`,
+  `HasAttr`/`LookupAttr`/`LookupItem`/`Contains`/`Del*`; P2 `Type`/`IsInstance`/
+  `IsSubclass`, `Object.With`, `DoContext` (admission wait only); P3 Go-to-Python
+  iterators, `NewMethod`/`NewClass`, keyword `Arg`s, set/ordered-dict builders, lazy
+  `Traceback`, `aio` `Loop.Await`. Rejected: heap types with Go slots (glue trampolines,
+  ABI bump) while `PyInstanceMethod_New` + `type()` cover methods and classes. Compared
+  with the others, pythago leads on buffers, zero-copy strings, threads, admission and
+  asyncio, and trails on the everyday object protocol.
+- **Carry:** P1 and P2 need no glue change: `symbol()` resolves the C API, and the
+  3.13-floor functions (`PyObject_GetOptionalAttrString`,
+  `PyObject_HasAttrStringWithError`, `PyMapping_GetOptionalItem`,
+  `PyType_GetFullyQualifiedName`) exist on every supported variant; avoid
+  `PyIter_NextItem` (3.14+). Any API that creates a Go callback per object waits for the
+  Func release. Match exceptions by class (`PyErr_GivenExceptionMatches`), never by
+  `Error.Type` string. Probe sources: `.agents-workspace/tmp/r20a/{probe,leak}`.
+
+### 2026-12-04 — py.Main on CPython 3.15 preinitializes as python -I: -X utf8=0 honoured, LC_CTYPE from the environment, a C locale coerced
+
+- **Context:** round 20, agent r20u. The 3.15 audit (journal 2026-12-03) left "`py.Main` ignores `-X utf8=0`" as a user decision; the user chose "Honour it on 3.15". Constraints: keep 3.13, 3.14t and `py.Init` as they are; no change to a structure shared with Go (`PYTHAGO_PY_ABI` lives in `glue/pythago_py.c`, owned by another agent).
+- **Audit:**
+  - `py.Main` passes argv twice: `pythago_config_new(argc, argv)` preinitializes with `Py_PreInitializeFromBytesArgs` on a `PyPreConfig_InitIsolatedConfig` (with `parse_argv = 1`, `dev_mode = -1`), then `pythago_config_set_argv` gives the same argv to the `PyConfig` (`PyConfig_SetBytesArgv`). UTF-8 mode, the locale and the argv decoding are decided in preinitialization only.
+  - The isolated preconfig fixes `utf8_mode = 1`, `configure_locale = 0`, `coerce_c_locale = 0` and `use_environment = 0`. CPython 3.15.2 `Python/preconfig.c` `preconfig_init_utf8_mode` reads `-X utf8` and `PYTHONUTF8` only while `utf8_mode < 0`, and `PYTHONUTF8` only with `use_environment`; `preconfig_init_coerce_c_locale` does nothing without `configure_locale`; `_PyPreConfig_Write` sets LC_CTYPE from the environment only with `configure_locale`.
+  - Stock `python` starts from `PyPreConfig_InitPythonConfig` (`utf8_mode`, `coerce_c_locale`, `coerce_c_locale_warn` -1, `configure_locale` 1) and `-I` turns `use_environment` off. So `python -I` honours `-X utf8=0` and ignores `PYTHONUTF8`, and its locale comes from the environment.
+  - Stock PBS 3.15.2 `python3.15 -I` (Linux arm64): with `-X utf8=0`, `LC_ALL=C` gives `utf8_mode 0`, `getpreferredencoding` `ANSI_X3.4-1968`, file system encoding `ascii`, `sys.argv` `'\udcc3\udca9'` for `é`; `LC_ALL=C.UTF-8`, `LANG=en_US.UTF-8` or `LANG=C` give `UTF-8` (`LANG=C` and an empty environment coerce LC_CTYPE to `C.UTF-8` and set `LC_CTYPE=C.UTF-8` in `os.environ`); `PYTHONUTF8=0` changes nothing. 3.14t behaves the same with `-X utf8=0`, but its default is UTF-8 mode off under a UTF-8 locale.
+  - Only setting `utf8_mode = -1` would honour the flag but keep LC_CTYPE "C", so `-X utf8=0` would mean ASCII under every locale (control "nolocale" below), unlike stock. Hence the locale fields too.
+- **Change:**
+  - `glue/pythago_glue.c` `pythago_config_new`: with argv and `PY_VERSION_HEX >= 0x030F0000`, `utf8_mode`, `coerce_c_locale` and `coerce_c_locale_warn` are -1 and `configure_locale` 1 (`PyPreConfig_InitPythonConfig`'s values; `use_environment` stays 0). Before 3.15 and without argv (`py.Init`) nothing changes: UTF-8 mode forced, LC_CTYPE "C".
+  - Rejected: the same on 3.13/3.14t (out of the user's decision, and it would turn UTF-8 mode off by default under a UTF-8 locale there); honouring `PYTHONUTF8` (stock `python -I` ignores it, and `py.Main` documents `python -I` semantics).
+  - A new failure: an invalid `-X utf8=x` now fails preinitialization on 3.15, which `py` reported as `py: cannot allocate PyConfig`. The glue keeps the status message and exports `pythago_config_new_error`; `py` looks it up optionally (0 in older images, so no ABI bump) and reports `py: preinitialization: invalid -X utf8 option value`, exit status 1 as in stock.
+  - `glue/prebuilt`: all 24 objects rebuilt (the new function is in every version; `pythago_symtab` 50 symbols, was 49). Linux and Windows with `pythago-dist -prebuild-glue`, darwin with `ci/darwin.sh glue-update` on the arm64 Mac (macOS 26.5.2). Reproduced by a second Linux/Windows prebuild (SHA256SUMS identical, files checked) and `ci/darwin.sh glue`. Before the error function was added, the `#if` change alone left the cp313 and cp314t objects byte-identical.
+  - New SHA256SUMS (first 8 digits): cp313 darwin amd64 201c02b6, arm64 a8d0bbab, linux amd64 b24eab17, arm64 c487594f, windows amd64 7227df89, arm64 205b9278; cp314t darwin amd64 b6e58b53, arm64 65d6b6d8, linux amd64 0bd3b871, arm64 ca65db9a, windows amd64 36f6eda1, arm64 5bcc34d6; cp315 darwin amd64 5254341c, arm64 72fbac86, linux amd64 e21f1476, arm64 608a7519, windows amd64 2520e7b9, arm64 db0fb69d; cp315t darwin amd64 3198c2f0, arm64 3831c7db, linux amd64 ce965134, arm64 36773d40, windows amd64 2dfdae69, arm64 4094fd39.
+  - `py.Main`'s doc comment says what 3.15 changes. `TestUTF8Mode` (Init) is unchanged: Init still forces UTF-8 mode on 3.15.
+- **Test:** `py/mainutf8_test.go` `TestMainUTF8Mode` runs `sys.executable` children (py.Main) with `-X utf8=0`, `-X utf8`, `-X utf8=x` and `PYTHONUTF8=0` under `LC_ALL=C`, `LC_ALL=C.UTF-8` and `LANG=C`, and checks `sys.flags.utf8_mode`, the preferred and file system encodings, LC_CTYPE, `os.environ["LC_CTYPE"]` and `sys.argv` against stock `python3.15 -I`'s values, and the "before 3.15" values on 3.13/3.14t. Every child also imports `appmod` through the fs.FS importer and passes a str through a Go function (new `gocfg.echo` in `testConfig`). The encodings are checked on Linux only; the C.UTF-8 cases run when the child can set that locale.
+- **Why nothing caught it before:** no test ran `py.Main` with `-X utf8`; `TestUTF8Mode` covers `py.Init` only. The audit found it by comparing with stock.
+- **Results (scratch `.agents-workspace/tmp/r20u/snap`, linux/arm64 unless noted):**
+  - `TestMainUTF8Mode` passes on gil315 and ft315 (shared and, gil315, lto), gil and ft, and gil315 linux/amd64 under qemu; `go test ./py` passes on gil315, ft315, gil and ft (no test wheels).
+  - Stock comparison: the same probe (`utf8_mode`, encodings, stdout errors, LC_CTYPE, `os.environ["LC_CTYPE"]`, `sys.argv` of `é`, and a script in a non-ASCII directory importing a sibling module) through `py.Main` and through stock `python3.15 -I` / `python3.15t -I` gives identical output and exit status in 168 of 168 cases on each of 3.15 and 3.15t (`LC_ALL=C`, `LANG=C`, `LC_ALL=C.UTF-8`, `LANG=en_US.UTF-8`, `LC_ALL=POSIX`, `LC_CTYPE=C`, empty; no option, `-X utf8=0`, `-X utf8`, `-X utf8=1`; no `PYTHONUTF8`, 0, 1).
+  - 3.13 and 3.14t unchanged: HEAD's and the new `py.Main` give identical output in 210 of 210 cases (the matrix above plus `-X utf8=x`).
+  - Like stock, a non-ASCII `-c` command under `LC_ALL=C -X utf8=0` fails with `Unable to decode the command from the command line: UnicodeEncodeError: 'utf-8' codec can't encode characters in position ...: surrogates not allowed` (an early version of the test tripped on it).
+- **Controls (scratch copies `.agents-workspace/tmp/r20u/ctl-*`, gil315, `-run TestMainUTF8Mode`):**
+  - Old forcing restored (the `#if` block removed):
+    ```
+    AssertionError: ('-X utf8=0, LC_ALL=C', 'got, want:', {'utf8': (1, 0), 'pref': ('utf-8', 'ANSI_X3.4-1968'), 'fs': ('utf-8', 'ascii'), 'argv': (['é'], ['\udcc3\udca9'])})
+    ('-X utf8=x', 0, '', "want exit status 1 and 'py: preinitialization: invalid -X utf8 option value'")
+    ('-X utf8=0, LC_ALL=C.UTF-8', 'got, want:', {'utf8': (1, 0), 'ctype': ('C', 'C.UTF-8'), 'pref': ('utf-8', 'UTF-8')})
+    ('no option, LANG=C', 'got, want:', {'ctype': ('C', 'C.UTF-8'), 'lc_ctype': (None, 'C.UTF-8')})
+    ```
+  - `utf8_mode = -1` only (no locale fields):
+    ```
+    AssertionError: ('-X utf8=0, LC_ALL=C.UTF-8', 'got, want:', {'ctype': ('C', 'C.UTF-8'), 'pref': ('ANSI_X3.4-1968', 'UTF-8'), 'fs': ('ascii', 'utf-8'), 'argv': (['\udcc3\udca9'], ['é'])})
+    ('no option, LANG=C', 'got, want:', {'ctype': ('C', 'C.UTF-8'), 'lc_ctype': (None, 'C.UTF-8')})
+    ```
+  - `configure_locale` without the coercion fields: `('no option, LANG=C', 'got, want:', {'ctype': ('C', 'C.UTF-8'), 'lc_ctype': (None, 'C.UTF-8')})`.
+  - `py` not reading `pythago_config_new_error`: `('-X utf8=x', 1, 'py: cannot allocate PyConfig\n', "want exit status 1 and 'py: preinitialization: invalid -X utf8 option value'")`.
+- **Not covered by r20u:** darwin and Windows tiers on 3.15 (the test checks only `sys.flags.utf8_mode` and the conversions there; Windows has no C locale coercion, and darwin's locale encoding is always UTF-8); the full `ci/unit.sh` tiers (coordinator's gate).
+- **Differences from stock that remain:** before 3.15, `py.Main` forces UTF-8 mode, keeps LC_CTYPE "C" and accepts `-X utf8=x` (TODO). `py.Init` on every version forces UTF-8 mode with LC_CTYPE "C" (embedding; no command line).
+- **Versions:** go1.26.11, bao v0.0.8, LLVM 23.1.5, PBS 20261110 (3.13.18, 3.14.10, 3.15.2), CPython v3.15.2 sources (`.agents-workspace/tmp/r17p/src`), macOS 26.5.2 SDK 26.5 for the darwin glue.
+- **Carry:** a `py.Main` behaviour that has a stock counterpart is checked against stock `python -I` over a matrix of locales and options, not one case. Honouring a preconfig flag can need the preconfig fields it depends on (`configure_locale` for `utf8_mode`). An optional glue symbol (looked up, 0 in older images) adds a glue function without an ABI bump.
+
+### 2026-12-04 — macOS shim: after a failed load, `_ctypes.dlsym`'s OSError for a C API name carries the load's error as its cause, as attribute and item lookups do
+
+- **Context:** agent r20m, user-approved leftover of TODO "macOS extension shim, after the
+  lazy load" (journal 2026-12-02, "Left (not attempted)": "`_ctypes.dlsym` is a module
+  function and could get a wrapper that blames its OSError cheaply"). Constraint: no audit
+  hook, no per-call cost on the success path, the hook's other behaviour kept.
+- **Audit (CPython 3.13.18 and 3.14.10 `Modules/_ctypes/callproc.c`, `py_dl_sym`):**
+  parses `"O&s:dlsym"` (the name is a `str`), raises the `ctypes.dlsym/handle` audit
+  event, then `OSError` with dyld's `dlerror()` text (`dlsym(RTLD_DEFAULT, NAME): symbol not
+  found`) or `symbol 'NAME' not found`. No module of either stdlib calls `_ctypes.dlsym`
+  (`grep -rn dlsym Lib/ctypes`): only user code that imports `_ctypes` reaches it.
+- **Change (`py/extshim_darwin.go`, `extensionShimHookSrc`'s `wrap_ctypes`):** next to the
+  `_ctypes.dlopen` wrapper, `_ctypes.dlsym` gets a wrapper registered with `wrap`, so the
+  load puts the builtin back like the others. It calls the builtin and, on OSError for a
+  name `api_name` accepts (`^_?Py` or `PY_TIMEOUT_MAX`, the shim's export rule), calls
+  `blame`, which sets `__cause__ = OSError(<load's error>)` only after a failed load. It
+  does not load the shim itself: in `_ctypes.dlsym(dll._handle, name)` the `_handle`
+  getter has already loaded it (or failed) before the wrapper runs, and since Python looks
+  `_ctypes.dlsym` up before evaluating the arguments, the first call after a failed load
+  through `_handle` goes through the wrapper too (case `dlsym` below). A name outside the
+  C API gets no cause, as `CDLL.__getitem__` does. The doc comment now names the dlsym
+  wrapper and why `in_dll`, `_FuncPtr` and prototypes still raise without a cause.
+- **Rejected:** installing the wrapper only when the load fails (zero cost before the
+  load): the call that triggers the load has already looked up the builtin, so the first
+  failing `_ctypes.dlsym(pythonapi._handle, ...)` would go without a cause. Blaming only
+  global handles (dlopen(NULL)) for precision: would need handle tracking on the
+  pre-load path; the attribute path has the same imprecision (a C API name looked up
+  through a library's own handle after a failed load also gets the cause).
+- **Tests (`py/extshim_darwin_test.go`):**
+  - `TestExtensionShimLazyError`: new case `dlsym`, whose first attempt at the load is
+    `_ctypes.dlsym(ctypes.pythonapi._handle, "Py_IsInitialized")` and asserts the cause;
+    in every case `_ctypes.dlsym` of `Py_IsInitialized` and `PY_TIMEOUT_MAX` (through
+    `pythonapi` and `CDLL(None)`) carry the load's error, `_ctypes.dlsym` of
+    `pythago_no_such_symbol` and `api.pythago_no_such_symbol` do not; `raises(...,
+    cause=False)` now asserts `__cause__ is None` (so `_FuncPtr`, prototype and `in_dll`
+    errors are pinned as cause-less).
+  - `TestExtensionShimLazyCtypesLookup`: after each lookup that loads the shim,
+    `_ctypes.dlsym` is the builtin again.
+  - `TestExtensionShimLazyCtypesImport`: before the load `_ctypes.dlsym` is the wrapper,
+    and a miss through a loaded image (`Py_IsInitialized` through libSystem) has no cause
+    and loads nothing.
+  - Stock comparison: PBS CPython 3.13.14 (uv, macOS arm64)
+    `_ctypes.dlsym(ctypes.pythonapi._handle, "Py_NoSuchName")` raises
+    `OSError('dlsym(RTLD_DEFAULT, Py_NoSuchName): symbol not found')` with
+    `__cause__ None`; pythago after a failed load raises the same type and message, plus
+    the cause.
+- **Controls** (scratch copies under `.agents-workspace/tmp/r20m/`, Mac runs in
+  `~/pythago-work/r20m` with `mac.sh`, gil, `-test.run
+  'TestExtensionShimLazy(Error|CtypesImport|CtypesLookup)$'`):
+  - `ctl-nowrap` (the `wrap(mod, "dlsym", ...)` line removed): all four
+    `TestExtensionShimLazyError` subtests fail,
+    ```
+    AssertionError: ("OSError('dlsym(RTLD_DEFAULT, Py_IsInitialized): symbol not found')", 'None')
+    AssertionError: ('first dlsym', "OSError('dlsym(RTLD_DEFAULT, Py_IsInitialized): symbol not found')", 'None')
+    ```
+    and `TestExtensionShimLazyCtypesImport` fails (`AssertionError: <built-in function
+    dlsym>`); `TestExtensionShimLazyCtypesLookup` passes.
+  - `ctl-anyname` (`blame` for any name): all four `TestExtensionShimLazyError` subtests
+    fail on the non-API miss,
+    `AssertionError: ('a cause', "OSError('dlsym(RTLD_DEFAULT, pythago_no_such_symbol): symbol not found')", "OSError('py: extension shim (...): lstat .../missing: no such file or directory')")`.
+  - `ctl-norestore` (`setattr` instead of `wrap`, so the load does not put the builtin
+    back): all 16 `TestExtensionShimLazyCtypesLookup` subtests fail with
+    `AssertionError: <function _install.<locals>.wrap_ctypes.<locals>.dlsym_ at 0x...>`.
+- **Cost** (`.agents-workspace/tmp/r20m/bench_dlsym.py`, run in the lazy test process
+  `PYTHAGO_TEST_LAZYSHIM=1 py.test -c ...`, Apple M1 Max, macOS 26.5.2, no core pinning on
+  macOS; 7 interleaved rounds of 200000 calls of `dlsym(libSystem handle, "getpid")` and
+  20000 misses; best / median ns per call; two runs each agree within 15 ns):
+
+  | Python | wrapper hit | builtin hit | wrapper miss | builtin miss | after the load | install |
+  |---|---|---|---|---|---|---|
+  | 3.13.18 (gil) | 774 / 802 | 757 / 772 | 10532 / 11278 | 10098 / 10658 | 773 / 776 | 973 |
+  | 3.14.10t (ft) | 814 / 818 | 764 / 787 | 10749 / 10900 | 10087 / 10341 | 777 / 785 | 1386 |
+
+  Once the shim is loaded, `_ctypes.dlsym` is the builtin itself (no cost). Before the
+  load the wrapper adds about 17-30 ns (gil) and 30-50 ns (ft) per hit (2-6%), paid only
+  by direct `_ctypes.dlsym` calls, which the stdlib does not make. The install ("install"
+  column, a replica of `wrap` on a stand-in module) is about 1-1.4 us once per process at
+  `_ctypes`'s exec.
+- **Gate:** `gofmt -l` (go1.26.11) clean; Linux `go vet ./py` clean; on the Mac
+  `GOOS=darwin go vet ./py` (in `mac.sh`) clean and all `TestExtensionShim*` pass for gil
+  and ft; `ci/darwin.sh gil` and `ci/darwin.sh ft` (arm64) from a snapshot of HEAD
+  f2bb30f plus the two files, private `PYTHAGO_DARWIN_DIR` and `PYTHAGO_CI_CACHE`:
+  both pass (359 s and 364 s; logs `.agents-workspace/tmp/r20m/darwin-{gil,ft}.log`). `ci/unit.sh` not run
+  (the change is darwin-only and the shared image is another agent's).
+- **What to carry:** a ctypes entry point that is a module function can be wrapped to
+  blame a failed load, but install the wrapper before the load (Python looks the callee up
+  before the `_handle` read that makes the load) and register it with `wrap`, so the load
+  restores the builtin. `in_dll`, `_FuncPtr` and prototype errors stay cause-less until
+  something other than an audit hook can see them.
+
+### 2026-12-04 — `owned_delete` races `Py_RunMain`'s finalization (not `py.Finalize`'s): a hung exiting thread; PEP 788's guard fixes it on 3.15 only, an atexit hook on every version
+
+- **Context:** round 20, agent r20p. TODO "CPython 3.15, after the audit" asked whether
+  PEP 788 (`PyInterpreterGuard`, 3.15) should replace `owned_delete`'s guard.
+  User-approved audit, scratch copies only, f2bb30f, go1.26.11, PBS 20261110 (3.13.18,
+  3.14.10t, 3.15.2t), linux/arm64, shared mode.
+- **What the code does:** `owned_delete` (`glue/pythago_py.c`) deletes the thread state
+  `pythago_py_enter` created for a Do thread. It is called by `owned_key`'s destructor when
+  that OS thread exits (Go ends one only when a goroutine exits still locked), and by
+  `owned_drop` before a Python thread runs, which is unreachable with a non-NULL `owned`
+  since `runThread` refuses threads with a GILState thread state. Go cleanups of
+  `*py.Object` never reach it: they queue to `pending`. `alive`/`deleting` is a correct
+  Dekker handshake, and `pythago_py_stopping` waits with `mainTS` detached, so
+  `py.Finalize` is covered. `py.Main` (`Py_RunMain`) never clears `alive`, and
+  `Py_IsInitialized() && !Py_IsFinalizing()` is not atomic with `PyEval_RestoreThread`.
+  CPython hangs a thread that attaches after the runtime is finalizing (`MustExit` →
+  `PyThread_hang_thread`, 3.13.18/3.14.10/3.15.2), and finalization clears and deletes a
+  listed thread state whose own `Clear` is still running.
+- **Bug (reproduced):** 16 goroutines each `LockOSThread`, run one Do and park, and a `-c`
+  script's atexit callback releases them during `py.Main`'s exit
+  (`.agents-workspace/tmp/r20p/repro/main.go`; glue traced in the scratch copy). Runs with
+  a delete that passed the check and was still unfinished after 300 ms, out of 60 each:
+  - w0 (no sleeping `__del__`): 3.13 11-44, 3.14t 12-15, 3.15t 9-15; hung in
+    `PyEval_RestoreThread`;
+  - w1 (a context object whose `__del__` sleeps 2 ms): 51-55 on every variant; mostly cut
+    off inside `Clear`, whose thread state finalization then cleared again;
+  - control, the same release under `py.Finalize`: 0/30 per variant (all skipped by
+    `alive=0`).
+
+  Every exit status was 0, and 0 crashes in about 2,700 runs. The harm is a leaked, hung OS
+  thread. The free-threaded double-clear SIGSEGV (2026-11 asgi entry) is possible, but was
+  not seen. One 3.15t run hung before the atexit release (outside `owned_delete`); it did
+  not recur in 420 more runs.
+- **Why nothing caught it:** no test lets a Do thread's OS thread exit during `py.Main`'s
+  finalization, and pythago's own code never ends a Do thread (Do, the fusion check and
+  `runThread` unlock or never cache one). glibc runs no key destructors at process exit,
+  and the hang does not change the exit status.
+- **Fixes prototyped (scratch only):**
+  - A, PEP 788 (3.15t glue): `PyInterpreterGuard_FromView(PyInterpreterView_FromMain())`,
+    and only with a guard: restore, clear, delete, close. 0/240 `py.Main` runs and 0/30
+    `py.Finalize` runs anomalous. Finalization waits, detached, for guards and closes them
+    by compare-and-swap before marking the runtime finalizing.
+  - B, Go only: `setup` for `py.Main` registers an atexit builtin that runs
+    `Release(pythago_py_stopping)`; registered first, it runs last, before the runtime is
+    marked finalizing. 3.13 0/240 against 62/80 interleaved without it; 3.14t 0/240 against
+    37/80. `go test ./py ./aio ./workers` pass with it (wheels skipped). Caveats: atexit
+    callbacks registered during site import run after it; `os._exit` skips it; spare
+    threads stop early; on 3.15 the atexit phase can repeat (the hook is idempotent).
+- **Control:** observable without tracing: after `py.Main` returns, `pythago_py_stopping`
+  must return within 1 s (a hung thread keeps `deleting` > 0). w1, 20 runs each: 3.13
+  16/20 fail without B and 0/20 with it; 3.14t 19/20 and 0/20.
+- **Decision:** PEP 788 not adopted. It covers 3.15+ only and costs a rebuild of the 12
+  cp315/cp315t prebuilt objects (no ABI bump). B covers every version with no glue
+  change. Landing B: user decision.
+- **Carry:** `alive` covers `py.Finalize` only. Anything that ends with `Py_RunMain` (or
+  another CPython-internal finalization) needs its own stop point before the runtime is
+  marked finalizing: an atexit callback registered first is the last one that runs.
+  Re-check the guard when 3.15 is the floor, where it could replace `alive`/`deleting`.
+  Scratch: `.agents-workspace/tmp/r20p/` (repro, scripts, runs, patches, snapshots).
+
+### 2026-12-04 — LoopThread: the loop thread now waits for a network poll every 250 µs, which ends the GOMAXPROCS=1 tails (p999 24-29 → 2.5 ms) and raises 100 B req/s 22%
+
+- **Context:** round 20, agent r20l. TODO item "LoopThread tails at GOMAXPROCS=1" (journal
+  2026-12-04, "LoopThread's first chunk already reads to the declared length..."): with
+  one P, connection goroutines that only sysmon's netpoll finds wait up to 60 ms in the
+  global run queue. Task: find a mitigation in asgi (py/aio only with the lead's
+  approval), prototype in scratch, land it only if p999 falls without losing req/s or
+  p99, and inline is unchanged.
+- **Audit (f2bb30f):**
+  - The hand-offs are in aio and asgi, with no explicit scheduling anywhere:
+    - ServeHTTP posts the request with `aio.Loop.Post` → `batch.post`, which appends
+      under a mutex and `kick`s the loop's `wake` channel (buffered 1) only when the
+      batch was empty.
+    - The loop thread's goroutine (locked to its thread) waits for that channel in
+      `batch.wait`, inside `py.Release`, only when the batch is empty; under load it
+      never is, so it never parks there.
+    - Python's `send()` calls `_pythago_asgi.respond`/`body` (a `py.Func`, Go called
+      from C on the loop thread), which `push`es the actions and kicks the request's
+      `q.kick` channel; ServeHTTP writes the response; net/http reads the next request,
+      at once if it has arrived, or parks in the network poller.
+  - Each kick readies a goroutine into the P's `runnext`, which inherits the time slice.
+    `findRunnable` (go1.26.11 proc.go:3389) polls the network (netpoll(0), :3495) only
+    after both the local and the global run queue are empty. So a connection whose
+    goroutine parked in the poller is found by sysmon (every 10 ms, injected to the
+    global queue), and the P takes one global goroutine per 61 non-inherited schedticks
+    (:3443). That is the starvation of the earlier entry.
+  - What can make the P poll: only running out of local and global work. A Gosched puts
+    the goroutine on the global queue, which findRunnable takes before it polls; a
+    timer readies its goroutine at the top of findRunnable (`timers.check`), also before.
+    Neither is a "wait for a poll".
+- **The barrier (asgi/netpoll.go):** a pipe (`os.Pipe`: non-blocking, in the network
+  poller on Linux and darwin) whose reader goroutine waits in `Read`. `wait` writes one
+  byte and receives from `done`, which the reader sends to once its Read returns. The
+  reader can only become runnable by a network poll, so `wait` returns only after the
+  scheduler polled. With the loop goroutine parked, the P runs its local work, runs out,
+  polls, and queues what the poll found (the waiting connections and the reader) in
+  order. `awaitPoll` runs it from `respond` and `body`, on the loop thread in LoopThread
+  mode only (`q.wk.serve == nil`), at most once per `pollEvery` (250 µs; `time.Since`
+  per call), inside `py.Release`. The barrier starts at the first wait and closes in
+  `closeDone`. Windows: none (os.Pipe is blocking there, outside the poller).
+- **Prototypes (scratch `.agents-workspace/tmp/r20l/src/P`, one binary, mode by env;
+  then `src/L`, the landed code plus a scratch env override of pollEvery):**
+  - `gosched`: `py.Release(runtime.Gosched)` every 1 ms.
+  - `poll`: the pipe barrier, every 4 ms, 1 ms, 250 µs (then 500, 100, 50 µs in L).
+  - `release`: `py.Release(func(){})` alone every 250 µs (cost of the Release).
+  - `pollnorelease`: the barrier without py.Release.
+- **Setup:**
+  - go1.26.11, linux/arm64 (Cortex-X925), PBS 20261110: CPython 3.13.18 (gil) and
+    3.14.10t (ft) images copied from r18c's scratch (`r18c/gil`, `r18c/ft`); the shared
+    `.work` image (3.15t) was not touched. Server binaries built from a snapshot of
+    f2bb30f (`r20l/build.sh`).
+  - `asgiserve -loop-thread` (or inline), `bench/uvicorn/app.py` `/upload`, GOMAXPROCS=1
+    on core 17 unless noted; GOMAXPROCS=2 runs on cores 16,17.
+  - Load: r18c's scratch httpload (p999 and max added), `-c 64 -d 5s -w 2s -body N`,
+    GOMAXPROCS=2 on cores 18,19. `taskset -cp` checked: the other agents' load was
+    unpinned (spread over all cores), so runs whose server cores had over 5% foreign
+    busy time were dropped (`/proc/schedstat` minus the server's threads).
+  - Scripts `r20l/cfg.sh` / `cfg2.sh` (interleaved; order rotated each round and
+    reversed every other round; GODEBUG=gctrace=1 to count Go GCs), `sum.py`; results
+    `r20l/results/s*.txt`, summaries `s*.sum`.
+- **Numbers (medians over rounds; p999 with the range):**
+  - Series 1, 8 rounds, 100 B (`s1`): ratio of req/s to tree, p99, p999.
+
+    | | tree | gosched 1 ms | poll 4 ms | poll 1 ms | poll 250 µs |
+    |---|---|---|---|---|---|
+    | ft | 1.000, 2.56, 25.6 (12.4-30.7) | 1.072, 3.65, 5.1 | 1.084, 4.50, 5.2 | 1.153, 2.43, 3.3 | 1.258, 2.13, 2.6 (2.4-3.3) |
+    | gil | 1.000, 2.59, 24.5 (19.7-32.4) | 1.049, 4.45, 6.0 | 1.016, 4.54, 5.2 | 1.114, 2.39, 4.0 | 1.206, 2.21, 2.8 (2.5-3.4) |
+
+    Gosched bounds the tail (sysmon's 10 ms finds still wait) and doubles p99; a sparse
+    barrier caps p999 near its interval.
+  - Series 2, the landed code, 8 rounds, 100 B, no runs dropped (`s2`):
+
+    | | req/s (ratio) | p50 | p99 | p999 (range) | max | Go GCs |
+    |---|---|---|---|---|---|---|
+    | ft tree | 50113 (1.000) | 1.24 | 2.30 | 29.0 (21.9-33.2) | 43.3 | 533 |
+    | ft 500 µs | 57225 (1.142) | 1.16 | 2.17 | 2.46 | 3.3 | 688 |
+    | ft 250 µs (landed) | 61274 (1.223) | 0.98 | 2.08 | 2.45 (2.41-2.50) | 4.0 | 746 |
+    | ft 100 µs | 61130 (1.220) | 1.03 | 1.87 | 2.15 | 3.3 | 724 |
+    | ft 50 µs | 60594 (1.209) | 1.02 | 1.80 | 2.09 | 4.0 | 694 |
+    | gil tree | 52409 (1.000) | 1.18 | 2.17 | 28.5 (23.7-30.0) | 42.5 | 547 |
+    | gil 500 µs | 59638 (1.138) | 1.12 | 2.10 | 2.35 | 3.1 | 720 |
+    | gil 250 µs (landed) | 64262 (1.226) | 0.89 | 2.09 | 2.51 (2.48-7.11) | 4.4 | 788 |
+    | gil 100 µs | 64043 (1.222) | 0.96 | 1.85 | 2.14 | 4.0 | 777 |
+    | gil 50 µs | 63670 (1.215) | 0.97 | 1.74 | 2.08 | 3.0 | 751 |
+
+  - Series 3 and 6, GOMAXPROCS=2 on 16,17 (LoopThread) and inline GOMAXPROCS=1 on 17,
+    8 and 6 rounds, 100 B (`s3`, `s6`): req/s ratio, p99, p999.
+
+    | | tree | landed (250 µs) | 100 µs (s6) |
+    |---|---|---|---|
+    | ft LoopThread G2 | 61740, 9.21, 17.5 | 1.021, 2.60, 3.36 | 1.011, 2.62, 3.35 |
+    | gil LoopThread G2 | 71046, 2.27, 2.91 | 1.024, 2.07, 2.67 | 1.000, 2.03, 2.60 |
+    | ft inline G1 | 65840, 2.01, 2.28 | 1.004, 2.00, 2.27 | |
+    | gil inline G1 | 72834, 1.86, 2.11 | 1.000, 1.86, 2.11 | |
+
+    No gating on GOMAXPROCS is needed: with two Ps the barrier still helps (ft runs two
+    loops at G2 and had the same tail).
+  - Series 4, one connection (`-c 1`), 6 rounds (`s4`): ft 39194 → 39299 req/s, gil
+    40661 → 40581; p50 0.02 ms, p99 0.03 ms, p999 0.12-0.17 ms in both. The barrier
+    costs nothing visible at low load.
+  - Series 5, 7, 8, 10, 64 KiB uploads, 6/6/6/4 rounds (`s5`, `s7`, `s8`, `s10`):
+    - ft: +7.8-8.2% req/s; p99 5.1-5.5 → 2.9 ms; p999 21-25 → 3.5 ms.
+    - gil: req/s ratio 0.947, 0.935, 0.960, 0.923 (medians of the four series); bimodal
+      per round: 33.3-39.9k against tree's steady 37.2-37.8k. p99 6.4 → 3.2-3.3 ms, p999
+      21-26 → 3.8-3.9 ms, max ~50 → 4.8 ms.
+    - Interval does not explain it: 1 ms loses more (0.861, `s7`), 500 µs 0.936,
+      100 µs 1.005 and 50 µs 0.881 (`s10`, 4 rounds, the same bimodality).
+    - Not the barrier's own cost: `release` (py.Release only) 1.007 and the tree's
+      tails; `pollnorelease` 0.966, as the landed 0.960 (`s8`). The server core is
+      99.7-99.9% busy in both (`s9`).
+    - The cause, from `perf stat -e instructions,cycles,L2D_CACHE_REFILL,LL_CACHE_MISS_RD
+      -p <server>` over 4 s of load (`r20l/prof/perf-*.txt`): L2 refills 85-88M (tree)
+      against 330-331M (barrier), LL read misses 1.3-1.4M against 3.8M, instructions
+      24.4G against 23.4-23.5G. The CPU profile (`-cpuprofile`, `prof/*.prof`): cgocall
+      (Python, where the 64 KiB lease is copied into bytes) 8.3 µs per request (tree)
+      against 8.9-11.1 µs; runtime.futex 10.2% against 1.4-1.9% of samples. With the
+      barrier, the P reads every ready connection's 64 KiB body before the loop copies
+      the first of them, so the copies come from L2 misses. The tree's starvation keeps
+      most connections waiting, a smaller working set: its 64 KiB throughput is the
+      unfairness that produces the 25 ms tail. ft gains anyway.
+    - Go GCs at 64 KiB: 260-280 (tree) against 80-97 (barrier); not investigated.
+- **Decision:** landed, 250 µs, LoopThread only, every GOMAXPROCS.
+  - 100 µs and 50 µs give 0.3-0.4 ms better p99 and p999 at 100 B with the same req/s,
+    but 100 µs is 2.8% below 250 µs at gil GOMAXPROCS=2; 250 µs is the conservative
+    choice.
+  - Rejected: Gosched (doubles p99, keeps 5-6 ms tails); a timer sleep (fires at the top
+    of findRunnable, before the poll); gating on GOMAXPROCS=1 (two Ps gain too); a
+    change in aio's batch.wait (outside asgi; the barrier needs nothing from aio).
+  - The CPython 3.13 64 KiB cost (4-8% req/s, for p99 halved and p999 ÷6) is the one
+    exception to "req/s not worse"; the lead decides whether it is acceptable.
+- **Tests and controls:**
+  - `TestPollBarrierWaitsForPoll` (internal): GOMAXPROCS=1; a TCP reader parked in the
+    poller; data written; `wait`; at most two Goscheds; the reader must have run (20
+    rounds). Controls in a scratch copy (`r20l/src/Lc`): `wait` a no-op, and `wait` =
+    `runtime.Gosched()`: both fail with "round 0: a connection's goroutine whose data
+    had arrived did not run after the barrier: no network poll". The landed code passed
+    40 repetitions (`-count=40`).
+  - `TestLoopThreadAwaitsPoll`: `SetPollEvery(0)`, 20 uploads through ServeHTTP on an
+    inline and a LoopThread server; `OnPoll` counts. Controls: without the calls in
+    respond/body, "LoopThread: 0 waits for a network poll in 20 responses, want one
+    each"; without the `serve == nil` gate, "inline: 20 waits for a network poll, want
+    none".
+  - The scheduling effect itself (the tails) is not a unit test: the benchmark above is
+    its evidence.
+- **Gate (agent):** gofmt clean; `go vet ./asgi`; `go test ./asgi` inline and
+  `PYTHAGO_ASGI_LOOP_THREAD=1` on the shared ft315 image (45.5 s, 45.1 s), and in the
+  scratch copy on the 3.13 and 3.14t images, both modes. ci/unit.sh left to the lead.
+- **Carry:**
+  - In a Go program where a locked goroutine and others hand work to each other under
+    load with one P, nothing polls the network but sysmon. A goroutine that waits until
+    a pipe's reader in the poller wakes is the only user-level "wait for a netpoll";
+    Gosched and timers come before the poll.
+  - The tree's LoopThread 64 KiB req/s was partly the starvation (a smaller working set);
+    compare fairness changes with `perf stat` cache counters, not req/s alone.
+
+## 2026-12-04: Round 20 gate; the poll barrier test on macOS
+
+- **Gate (the whole round 20 tree, `.agents-workspace/tmp/gate-r20*.log`):** gofmt and
+  vet clean, `ci/glue.sh` rc=0. `ci/unit.sh` gil, ft, gil315, ft315 (1757, 1718, 1673,
+  1882 s) and `ci/windows.sh` on all four variants (Windows 11; 344-390 s) passed, with no
+  failing test. `ci/windows-wine.sh` ft, gil315 and ft315 passed (702-810 s); gil: see
+  below. `ci/darwin.sh` (arm64) failed on all four variants, each only on
+  `TestPollBarrierWaitsForPoll`, "round 0: a connection's goroutine whose data had
+  arrived did not run after the barrier: no network poll".
+- **Cause (the test):** on macOS a write on loopback TCP does not make the data readable
+  at the peer by the time write returns: the segment goes through the network stack's
+  input thread (dlil), so the barrier's poll can come before it. The pipe write in
+  `pollBarrier.wait` is synchronous, so the test's premise ("data had arrived") did not
+  hold. The barrier is fine: a connection whose data arrives after a poll is found by
+  the next one, as anywhere.
+- **Fix (test only):** the test's connection is a Unix stream socket pair
+  (`syscall.Socketpair`, `net.FileConn`: in the poller, readable when write returns);
+  the file is `//go:build !windows` (no pollBarrier and no Socketpair there) instead of a
+  runtime skip.
+- **Controls (darwin/arm64 test binaries of package asgi's internal tests, 30 runs
+  each, on the arm64 Mac):** the fix passes 30 of 30; the old TCP test fails at round 0;
+  the fix with `wait` a no-op fails at round 0 with the message above. On Linux, the
+  no-op `wait` in a scratch copy fails the same way; the fix passes `-count=20`.
+- **Rerun:** `ci/darwin.sh` gil, ft, gil315, ft315 passed (327-350 s), no failing test.
+- **Wine gil:** the watchdog stopped the container after 1800 s twice. In the first
+  run, the hang was in py's tests, and nothing was printed. In the rerun, py passed, and
+  aio hung after `wineserver: server/fd.c:1612: set_fd_events: Assertion
+  'poll_users[user] == fd' failed.` (TODO's Wine 11.21 item). Round 19's tree passed
+  Wine gil.
+- **Wine gil, continued:** a third `ci/windows-wine.sh gil` hung in py's tests again,
+  silently (the watchdog stopped it after 1857 s). Its binaries, run one package at a
+  time from the same run directory: py `-test.v` passed (`TestMainUTF8Mode` 0.31 s,
+  140 PASS lines, one `wine client error:5d0` line, which the second run's py printed
+  too, as `sendmsg: Bad file descriptor`), and so did every other run the tier makes
+  (aio, asgi inline and LoopThread, wsgi, workers, asgiserve, wsgiserve, and py and both
+  asgi modes with the fusion on; 7-139 s each). So no test hangs every time: the
+  tier's py run hung in two of four attempts with no Go timeout output, though
+  `-test.timeout 15m` would print one while the process can still exit, and its aio run
+  hung once on the wineserver assertion. Round 20's py changes run on 3.13 as
+  `TestMainUTF8Mode` (subprocesses of the test binary) and `gocfg.echo`. Not settled:
+  whether round 20 makes the Wine hang more likely; a comparison would run the round 19
+  binaries' py tests under Wine as often.
+- **User decisions (2026-12-04):** keep the LoopThread poll barrier as landed (250 µs),
+  the 3.13 64 KiB req/s cost accepted; fix next: the Func registry leak, `ExecIn(src,
+  nil)`, and the `py.Main` atexit hook for `owned_delete`; py API P1 now, P2 and P3
+  later.

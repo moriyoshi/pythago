@@ -130,10 +130,12 @@ func extensionShimHook(cfg Config) error {
 // error. ctypes behaves as without the shim, as CPython does for a missing name: a lookup
 // of the C API raises AttributeError (so hasattr is False), ValueError (in_dll) or
 // OSError (dlsym), and a dlopen of a library that binds it fails in dyld with OSError;
-// where the exception passes through a wrapper (CDLL.__getitem__, _ctypes.dlopen), its
-// __cause__ is an OSError with the load's error. Once the shim is loaded the wrappers put
-// the originals back; a reference taken before (ctypes._dlopen) keeps a wrapper that only
-// checks a flag.
+// where the exception passes through a wrapper (CDLL.__getitem__ for a C API name,
+// _ctypes.dlopen, and _ctypes.dlsym for a C API name), its __cause__ is an OSError with
+// the load's error. _ctypes.dlsym is wrapped for that alone, until the load: a module
+// function, unlike in_dll and CFuncPtr's constructor (immutable types), whose errors keep
+// no cause. Once the shim is loaded the wrappers put the originals back; a reference taken
+// before (ctypes._dlopen) keeps a wrapper that only checks a flag.
 const extensionShimHookSrc = `
 def _install(load):
     import sys, _imp, _thread, posix
@@ -291,6 +293,18 @@ def _install(load):
                 blame(e)
                 raise
         wrap(mod, "dlopen", dlopen_, dlopen)
+
+        dlsym = mod.dlsym
+        def dlsym_(*args):
+            # Only to blame a failed load: the getter of a CDLL's _handle, read before
+            # the call, makes the load. The stdlib never calls _ctypes.dlsym.
+            try:
+                return dlsym(*args)
+            except OSError as e:
+                if len(args) > 1 and isinstance(args[1], str) and api_name(args[1]):
+                    blame(e)
+                raise
+        wrap(mod, "dlsym", dlsym_, dlsym)
 
     def wrap_interpreters(mod):
         create = mod.create

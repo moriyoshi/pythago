@@ -239,6 +239,10 @@ func IsPythonCommand() bool {
 // Main runs the python command line argv (argv[0] is the program) as CPython's own
 // `python` would (-c, -m, -I, a script path, ...), with cfg's configuration, and returns
 // its exit status. The interpreter is finalized when it returns.
+//
+// From CPython 3.15 the command line also decides UTF-8 mode (-X utf8=0 turns it off) and
+// the LC_CTYPE locale comes from the environment, as in python -I; before 3.15 UTF-8 mode
+// is always on and the locale stays "C", as with [Init].
 func Main(cfg Config, argv []string) int {
 	initMu.Lock()
 	errc, rcc, err := start(cfg, argv)
@@ -471,6 +475,11 @@ func initialize(cfg Config, argv []string) error {
 	config := call2(cConfigNew, uintptr(len(cargv)), uintptr(unsafe.Pointer(unsafe.SliceData(cargv))))
 	runtime.KeepAlive(cargv)
 	if config == 0 {
+		if cConfigNewError != 0 {
+			if msg := goString((*byte)(cptr(call0(cConfigNewError)))); msg != "" {
+				return errors.New("py: preinitialization: " + msg) // an invalid -X utf8 value (3.15)
+			}
+		}
 		return errors.New("py: cannot allocate PyConfig")
 	}
 	defer call1(cConfigFree, config)

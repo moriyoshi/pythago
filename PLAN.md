@@ -273,7 +273,7 @@ servers.
 | Setting | Default | Why | Override |
 |---|---|---|---|
 | Isolated configuration | on | no `PYTHON*` env vars, no user site-packages: reproducible | later: `Config.Isolated` |
-| UTF-8 mode | on | isolated config never sets the locale; `open()` would default to ASCII | none needed (3.15 default) |
+| UTF-8 mode | on | isolated config never sets the locale; `open()` would default to ASCII | `py.Main` on 3.15+: `-X utf8=0`, as `python -I` (LC_CTYPE then from the environment) |
 | Signal handlers | Go's | Go runtime needs its handlers | `Config.PythonSignals` |
 | `sys.executable` | the program | re-execution (§6) | none |
 | Stdlib | embedded (dist package), else `Config.Home` / PYTHONHOME | single binary | `Config.Stdlib`, `Config.Home`, PYTHONHOME |

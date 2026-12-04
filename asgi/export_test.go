@@ -223,3 +223,14 @@ func SetKeepQuiet(d time.Duration) (restore func()) {
 	old := keepQuiet.Swap(int64(d))
 	return func() { keepQuiet.Store(old) }
 }
+
+// OnPoll makes f run on a loop thread of s each time it has waited for a network poll
+// (LoopThread: awaitPoll, from respond and body). Call it before s serves.
+func OnPoll(s *Server, f func()) { s.onPoll = f }
+
+// SetPollEvery sets how long a loop thread runs respond and body between two waits for
+// a network poll; restore puts the old value back.
+func SetPollEvery(d time.Duration) (restore func()) {
+	old := pollEvery.Swap(int64(d))
+	return func() { pollEvery.Store(old) }
+}

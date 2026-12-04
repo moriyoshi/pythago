@@ -347,6 +347,10 @@ Open items, moved from the "Open items" section of `JOURNAL.md` on 2026-11-17. R
   own race, on every platform, fixed 2026-12-01; journal). Log:
   `.agents-workspace/tmp/r12-dup/wineaio/hang-wineserver-assert.log`. A Wine defect; a
   report to WineHQ would need a reproducer outside pythago.
+  Round 20 gate (2026-12-04, gil): the tier hung three times, twice silently in py's
+  tests and once on this assertion in aio's; every package passed when run one at a time
+  from the same binaries (journal). Compare against round 19's binaries before blaming
+  Wine alone.
 - [ ] **Wine 11.22 arm64 regression zeroes V16-V31 on SetThreadContext without
   CONTEXT_FLOATING_POINT (reported 2026-11-20):** Wine commit `5484caec5e` (MR !12587), still at
   master 2026-11-18; 11.21 is clean and a one-hunk revert fixes it (journal 2026-11-19).
@@ -390,20 +394,18 @@ Added by good-sleep on 2026-11-17 (journal Work summary, 2026-11-14 to 11-17):
   2026-12-04). Not done, by decision: a
   memoryview request body (ASGI requires `bytes`, and the prototype was no faster).
   — *source: journal 2026-11-20, OwnedBuffer leases*
-- [ ] **LoopThread tails at GOMAXPROCS=1: connection goroutines that only sysmon's
-  netpoll finds wait up to 60 ms in the global run queue (2026-12-04).** One P busy
-  with the hand-offs between connection goroutines and the loop thread's locked
-  goroutine never runs out of local work, so it does not poll the network itself.
-  sysmon polls every 10 ms and puts what it finds on the global queue. The P takes
-  from that queue once per 61 schedticks, and hand-offs that inherit the time slice
-  don't count. Trace: those goroutines wait p50 22 ms, max 58 ms; the ones the P's own
-  netpoll finds wait at most 2.3 ms. 100 B uploads: p999 18-54 ms, inline 2.4-4.5 ms.
-  Fewer Go GC cycles make it worse: GOGC=40 brings p999 from 24-29 to 7-8 ms. A second
-  P avoids it on gil (GOMAXPROCS=2 on two cores: p999 6.7 ms, max 9.6 ms, 0.87 of the
-  req/s). Not attempted: a loop-thread wake that is not a Go channel send (aio), or
-  anything in asgi; it is the Go scheduler's fairness at GOMAXPROCS=1. Affects only
-  single-P deployments of `Options.LoopThread`. — *source: journal 2026-12-04,
-  LoopThread first chunk*
+- [x] **LoopThread tails at GOMAXPROCS=1: fixed in asgi (2026-12-04).** The loop
+  thread, in `respond` and `body`, waits for a network poll at most every 250 µs
+  (`asgi/netpoll.go`: a pipe whose reader goroutine waits in the network poller).
+  Without the loop goroutine to hand off to, the P runs out of work of its own and
+  polls. 100 B uploads, one core: p999 24-29 ms → 2.4-2.5 ms, req/s +22%, p99 2.2-2.3
+  → 2.1 ms; GOMAXPROCS=2 ft p99 9.2 → 2.6 ms; inline unchanged. Cost: CPython 3.13
+  64 KiB uploads on one core lose 4-8% req/s (median; bimodal, some rounds gain), as
+  the P reads more bodies before the loop copies them (L2 refills ×3.8); their p99
+  halves and p999 falls from 21-26 to 3.5-3.9 ms. Windows: no barrier (its pipes are
+  not in the poller), so the old tails remain there. — *source: journal 2026-12-04,
+  LoopThread waits for a network poll*
+- [ ] **Stale numbers after the LoopThread poll barrier (2026-12-04):** README's FusedBytes claim (LoopThread 64 KiB p99 about 6 → 2.4 ms with the fusion) compared against the starved LoopThread (now about 3 ms without the fusion); `asgi.Options.LoopThread`'s doc quotes 46.5k against 58.5k inline on 3.13. Re-measure both with their own workloads and update. — *source: journal 2026-12-04, LoopThread waits for a network poll*
 - [x] **Go-owned `bytes` (the fusion): landed as an opt-in, `py.Config.FusedBytes`
   (2026-11-20).** Allocator `internal/fusion` (per-chunk Go allocations, released when
   idle), glue hook and reader check, `asgi` bodies; `.agents/docs/arena-design.md`
@@ -589,9 +591,10 @@ Added by good-sleep on 2026-11-17 (journal Work summary, 2026-11-14 to 11-17):
   - (done 2026-12-04: darwin, `ci/darwin.sh gil315|ft315` pass on arm64, no Intel Mac for amd64; the ctypes hook's `TestExtensionShim*` pass on both);
   - (done 2026-12-04: Windows, `internal/layout` has 3.15 and 3.15t Windows definitions, equal to 3.14.10's; `ci/windows.sh gil315|ft315` (amd64, native) and `ci/windows-wine.sh gil315|ft315` (arm64, Wine) pass; an abi3t extension loads on both builds through the image's adjacent `python3t.dll`, as PBS has no `abi3t-compat` directory; checked by hand);
   - (done 2026-12-04, round 19: `py`'s `TestAbi3tExtension` imports bcrypt 5.1.0's `cp315-abi3.abi3t` wheel (PyModExport only; on Windows it imports `python3t.dll`) on 3.15 and 3.15t in every tier: Linux arm64 and amd64, Wine, native Windows, darwin/arm64. Left: darwin/amd64 skips, as no abi3t wheel on PyPI has a macOS x86_64 build (bcrypt and cryptography dropped Intel macOS); recheck when one appears, or compile a tiny abi3t extension there with Xcode (user decision); journal 2026-12-04, abi3t regression test);
-  - `py.Main` ignores `-X utf8=0` (the glue forces UTF-8 mode; stock 3.15 honours it, as it is already the default there): leave it, or let the glue keep -1 on 3.15 when it parses argv (user decision);
-  - optional: PEP 788's finalization-safe attach could replace the hand-made guard in `owned_delete`;
-  - the stdlib compile now spawns a worker per module (about 1.4 s more per image build on 20 cores); measure on CI runners.
+  - (done 2026-12-04, round 20: `py.Main` on 3.15 and 3.15t preinitializes as stock `python -I`: `-X utf8=0` turns UTF-8 mode off, the LC_CTYPE locale comes from the environment and a C locale is coerced (PEP 538); `PYTHONUTF8` stays ignored, as in `python -I`. 3.13, 3.14t and `py.Init` unchanged. `TestMainUTF8Mode`; journal 2026-12-04, py.Main honours -X utf8=0);
+  - (audited 2026-12-04, r20p: PEP 788 not adopted. `owned_delete`'s guard is sound under `py.Finalize` (the `alive`/`deleting` handshake), but under `py.Main` nothing clears `alive`, and `Py_IsInitialized() && !Py_IsFinalizing()` is check-then-act. A Do thread's OS thread exiting while `Py_RunMain` finalizes (a goroutine that locks its thread, calls Do and returns still locked; pythago's own code never does this) hangs forever in the key destructor, on 3.13, 3.14t and 3.15t alike. A PEP 788 guard fixes it on 3.15+ only (12 prebuilt objects); a Go-only atexit hook in `setup` for `py.Main` that runs `pythago_py_stopping` detached fixes it on every version. Land the hook: user decision 2026-12-04, fix next. Revisit the guard when 3.15 is the floor, where it could replace `alive`/`deleting`. Journal 2026-12-04, owned_delete races Py_RunMain);
+  - (done 2026-12-04: the stdlib compile's cost per module, measured on GitHub's 4-core runners at 3-4 s (3.13), 13-17 s (3.14t) and 7-13 s (3.15) per image, was the pool replacing a worker per module one at a time; compileall's workers now fork a child per module instead: 2.3, 3.0 and 3.0 s on 4 pinned cores, same bytes; journal 2026-12-04, stdlib compile forks).
+- [ ] **(user decision) `py.Main` before 3.15 keeps LC_CTYPE "C" and forces UTF-8 mode**, unlike stock `python -I`, which sets LC_CTYPE from the environment and honours `-X utf8=0`; it also accepts an invalid `-X utf8=x` that stock rejects (`Fatal Python error: preconfig_init_utf8_mode: invalid -X utf8 option value`). 3.15's change could be applied to 3.13 and 3.14t too, but there UTF-8 mode is off by default under a UTF-8 locale (stock 3.14t `LC_ALL=C.UTF-8 python3.14t -I` reports `utf8_mode 0`), which changes `sys.flags.utf8_mode` for every `py.Main` child. — *source: journal 2026-12-04, py.Main honours -X utf8=0*
 - [ ] **macOS extension shim, after the lazy load (2026-11-18):** the shim loads at the
   first extension import, dlopen of a library not loaded yet, C API lookup through ctypes,
   subinterpreter creation or fork (pyrun empty script and `import ctypes` 0.043 s, were
@@ -608,14 +611,17 @@ Added by good-sleep on 2026-11-17 (journal Work summary, 2026-11-14 to 11-17):
   through `in_dll`, `_FuncPtr`, prototypes and `_ctypes.dlsym` still load it, by design:
   the getter cannot see the name, ctypes's types and metaclasses are immutable, and the
   only hook that sees the name first (the `ctypes.dlsym` audit event) is a permanent audit
-  hook (+54-72 ns per ctypes call on 3.14, +57-64 ns per `sys._getframe`). Left: the cause
-  is attached only on attribute/item paths; first fork pays the load; Go/purego loading
+  hook (+54-72 ns per ctypes call on 3.14, +57-64 ns per `sys._getframe`). Done 2026-12-04: an OSError from `_ctypes.dlsym` for a C API name carries the load's
+  error as its cause too (a wrapper installed with `_ctypes`, put back at the load;
+  +17-50 ns per call only while the shim is not loaded). Left: errors from `in_dll`,
+  `_FuncPtr` and prototypes have no cause (immutable types, see above); first fork pays
+  the load; Go/purego loading
   of a Py*-binding library must trigger the load itself (needs an exported `py` function:
   the user's API call); no lib-dynload. Option B (persistent cache, about 3.5 ms) would
   retire all of these at once. The hook relies on ctypes's
   `CDLL.__getitem__`, `_handle` and `CDLL._load_library`: re-check on each CPython bump.
   Executable exports would need Go linker or bao work. — *source: journal 2026-11-18,
-  macOS shim loads lazily; journal 2026-11-19, macOS shim failed load*
+  macOS shim loads lazily; journal 2026-11-19, macOS shim failed load; journal 2026-12-04, macOS shim: _ctypes.dlsym's OSError carries the cause*
 - [ ] **Subinterpreters, leftovers (done 2026-11-19 via a frozen `encodings` stub):** on
   Windows a subinterpreter's sys.path entries become absolute (`Z:\pythago-fs\...`), imports
   still work; files of 2 GiB or more and non-UTF-8 paths are left out of the
@@ -762,7 +768,11 @@ Added by good-sleep on 2026-11-17 (journal Work summary, 2026-11-14 to 11-17):
   (`darwin-glue`'s SDK comes from Xcode, the prebuilt's from the Command Line Tools).
   — *source: journal 2026-11-18, darwin tiers get GitHub Actions jobs*
 - [ ] **AOT-translated small extensions** (only if pursued): ask the bao agent for .so delinking with per-component namespaces, deferred constructors and C++ unwinding. — *source: "Spike conclusions" / Dependencies on bao*
-- [ ] **`py` API growth:** iteration, contexts, types (buffers are done); possibly stale. — *source: "Spike conclusions" / Next milestones*
+- [ ] **`py`: release Go functions when Python frees them (bug; user decision 2026-12-04: fix next).** `NewFunc` (and `From` of a `py.Func`) appends to `funcs` and `PyMem_RawCalloc`s a `PyMethodDef`, never freed; nothing learns when the function object dies (the glue's self is a `PyLong` index). 200 closed Funcs capturing 1 MiB each kept 200 MiB (journal 2026-12-04, py API audit). `aio/channel.go` converts one per Go channel. Glue-free fix: `weakref.finalize(fn, released.append, idx)` drained on `Do` entry, plus a free list; or a GoBuffer-style dealloc token (ABI bump). Prerequisite for any per-object Go callback API. — *source: journal 2026-12-04, py API audit*
+- [ ] **`py.ExecIn(src, nil)` panics (user decision 2026-12-04: fix next)** (nil pointer at `py/run.go:55`); return an error or treat nil as a fresh dict. — *source: journal 2026-12-04, py API audit*
+- [ ] **`py` API growth, P1 (user decision 2026-12-04: do it; no glue change, C API 3.13+):** iteration from Go (`Object.Iter`, `Iterator` with `Next`/`Item` borrowed/`Err`/`Close`/`Each`, `Object.ForEach`; `PyIter_Next`, not `__next__`); raising and matching exceptions (`Builtin`, `NewError`, `Raise`, `OSError(err)`, `NewException`, `Error.Matches`); non-raising lookups (`HasAttr`, `LookupAttr`, `LookupItem`, `DelAttr`, `DelItem`, `Contains`). Sketches: journal 2026-12-04, py API audit. — *source: "Spike conclusions" / Next milestones; journal 2026-12-04*
+- [ ] **`py` API growth, P2 (user decision 2026-12-04: later):** `Object.Type`/`TypeName`/`IsInstance`/`IsSubclass`; `Object.With(fn)` (context managers, PEP 343 semantics); `DoContext(ctx, fn)` for the admission wait only (PLAN's "context-aware DoContext"; `wsgi` could pass `r.Context()`). — *source: as above*
+- [ ] **`py` API growth, P3 (after the Func fix; user decision 2026-12-04: later):** Go to Python iterators (`NewIterator`, `FromSeq` over `iter.Pull`); `NewMethod`/`NewClass` (`PyInstanceMethod_New`, `type()`); `CallMethodArgs` and keyword `Arg`s; set and ordered-dict builders; `Uint64`/`BigInt`/complex; `EvalIn` and a filename for executed code; a lazy `Error.Traceback` (breaking); `aio` `Loop.Await`. Heap types with Go slots: not planned. — *source: as above*
 - [ ] **Embedded wheels extracted to a cache directory** as an extension site source; deferred in PLAN M3 until there is demand. — *source: "Spike conclusions" / Decided*
 - [ ] **`py` thread start+join gap:** about 25–45 µs over stock on 3.13, noisy on 3.14t with blocked threads; explicitly not chased further. Low priority. — *source: "`py` thread start/join handshake moved to C, plus spare threads"*
 - [ ] **Only if VTs are revived**, in addition to the list above: SimpleQueue's single oldest-first wake to a pinned getter; finalizers in pool-mode `tstate_free` running carrier-blocking; "fast" pinned versus "safe" forwarded Go callbacks. — *source: "PyMutex handoff audit", "deferred-VT lock residual"*

@@ -10,7 +10,7 @@ Third-party packages reach a pythago program through an on-disk, venv-like envir
 - **Large native stacks stay on the dlopen-through-shim path.** Translating 5 GB of C++/CUDA libraries ahead of time with bao, with their own `dlopen`s, RPATH layouts and JIT-compiled extensions, is not a realistic target; embedding them in a Go binary is impractical too.
 - **Programs must handle the "python command" case first.** `py.Run` does it (`IsPythonCommand()` → `os.Exit(Main(cfg, os.Args))`); programs that call `py.Init` directly must call `py.IsPythonCommand()` / `py.Main(cfg, os.Args)` first in `main`, or multiprocessing and `sys.executable` break.
 - **Signal-installing code runs on Python's main thread** (`py.Main`, or `py.OnMain(fn)` from a running program), not inside `py.Do`.
-- **UTF-8 mode is always on** (PEP 540), as it is by default from 3.15 (PEP 686).
+- **UTF-8 mode is always on** (PEP 540) in `py.Init`, and in `py.Main` before 3.15; from 3.15 `py.Main` preinitializes as `python -I` (`-X utf8=0`, LC_CTYPE from the environment, C locale coercion; journal 2026-12-04).
 - **vLLM is GIL-build only:** it ships only abi3 wheels, which free-threaded 3.14 cannot load (abi3t arrives in 3.15).
 - Verified on an NVIDIA GB10 (compute capability 12.1, driver 580 / CUDA 13.0, arm64), cp313 and cp314t.
 
