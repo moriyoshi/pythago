@@ -20,16 +20,29 @@ typedef DWORD pthread_t;
 #define PTHREAD_ONCE_INIT INIT_ONCE_STATIC_INIT
 #define PTHREAD_MUTEX_INITIALIZER SRWLOCK_INIT
 
+#if !defined(Py_GIL_DISABLED)
+/* GIL builds: the glue's one key (owned_key, its values thread states) is created by
+ * pythago_owned_key_create, at the end of pythago_py.c, whose slot callback does not run
+ * dtor on the exiting thread but hands the thread state to a reaper thread. Defined
+ * there, after all other code, so that the line numbers of the rest of pythago_py.c
+ * (which header asserts embed) and the other platforms' objects stay as they are. */
+static int pythago_owned_key_create(pthread_key_t *key, void (*dtor)(void *));
+#endif
+
 /* A fiber-local slot: its callback runs at thread exit with the slot's value, as a
  * pthread key destructor does (and not for NULL). */
 static inline int pthread_key_create(pthread_key_t *key, void (*dtor)(void *))
 {
+#if !defined(Py_GIL_DISABLED)
+    return pythago_owned_key_create(key, dtor);
+#else
     DWORD k = FlsAlloc((PFLS_CALLBACK_FUNCTION)dtor);
     if (k == FLS_OUT_OF_INDEXES) {
         return EAGAIN;
     }
     *key = k;
     return 0;
+#endif
 }
 
 static inline int pthread_setspecific(pthread_key_t key, const void *value)

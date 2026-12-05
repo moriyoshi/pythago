@@ -133,8 +133,8 @@ type Options struct {
 	// awaits anything the event loop must deliver continues on the loop thread. Inline,
 	// application code runs on whichever thread served it, so threading.local and thread
 	// identity are per batch, not per request (contextvars are unaffected); LoopThread
-	// gives each worker's requests one thread, at a cost (on one core, CPython 3.13:
-	// 46.5k req/s against 58.5k inline). WebSockets always go through the loop thread.
+	// gives each worker's requests one thread, at a small cost (on one core, CPython 3.13:
+	// 56.3k req/s against 58.9k inline). WebSockets always go through the loop thread.
 	LoopThread bool
 	// ShutdownGrace is how long Shutdown lets the tasks of running requests and WebSockets
 	// return on their own before it cancels them, as uvicorn's

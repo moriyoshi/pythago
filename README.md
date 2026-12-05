@@ -101,6 +101,8 @@ they serve a different purpose from the callback trampoline and the pthread wrap
 When a goroutine enters Python through `py.Do`, Pythago locks it to an OS thread and
 attaches a CPython thread state. `py.Release` temporarily detaches that state around
 blocking Go work. The runtime keeps at most one Python thread state per OS thread.
+On Windows GIL builds, the thread state of an OS thread that exits is deleted on a
+reaper thread, where its thread-local objects' finalizers run.
 `Config.Slots` bounds concurrent Go entries, `Config.MaxThreads` limits live Python
 threads, and `Config.SpareThreads` controls the pool of threads ready for new Python
 threads. `py.Do` can be nested, including from Go callbacks invoked by Python.
@@ -550,7 +552,7 @@ goroutine that serves it, as an eager task on its worker's event loop, and reque
 arrive meanwhile run in the same batch; a request that awaits real I/O continues on the
 worker's loop thread. Application code therefore runs on whichever thread served the
 batch, so rely on contextvars rather than `threading.local`, or set `Options.LoopThread`
-to run every request on the loop thread (slower: 46.5k against 58.5k req/s on one core). To use
+to run every request on the loop thread (slightly slower: 56.3k against 58.9k req/s on one core). To use
 several cores with the GIL, serve from several processes with the `workers` package:
 `workers.Spawn` listens once and supervises copies of the executable that inherit the
 listener (`workers.InheritedListener`, called before `py.Init`) and shut down when
@@ -581,10 +583,11 @@ asgi.Configure(&cfg)
 ```
 
 - **When it helps:** bodies of 16 KiB and more. On one core (linux/arm64, `asgiserve`
-  with `GOMAXPROCS=1`, 64 connections), 16 KiB uploads gain 5-10% req/s and 64 KiB
-  uploads 12-16%, on both CPython 3.13 and 3.14t; on the loop thread (`Options.LoopThread`)
-  p99 latency for 64 KiB falls from about 6 ms to 2.4 ms. Bodies of 100 bytes and plain
-  GETs are at parity. Bodies over 64 KiB per chunk (`asgi.Options.BodyChunk`), and bodies
+  with `GOMAXPROCS=1`, 64 connections), 16 KiB uploads gain 4-7% req/s and 64 KiB
+  uploads 11-14%, on both CPython 3.13 and 3.14t. On the loop thread (`Options.LoopThread`)
+  the gain is larger, 8-14% for 16 KiB and 22-53% for 64 KiB (it depends on the cores),
+  and p99 latency for 64 KiB falls from 3.0-4.3 ms to 2.6-3.1 ms. Bodies of 100 bytes and
+  plain GETs are at parity. Bodies over 64 KiB per chunk (`asgi.Options.BodyChunk`), and bodies
   that find no room, are copied as before.
 - **What it costs:**
   - It wraps Python's object allocator: every `PyObject_Free` pays a bounds check,

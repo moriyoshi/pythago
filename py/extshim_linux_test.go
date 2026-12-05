@@ -162,8 +162,8 @@ print("attach", os.getpid(), *shim, flush=True)
 if mode == "self":
     time.sleep(120)
     sys.exit()
-# A forked child of a pythago program must not finalize the interpreter (it would wait for
-# Go forever) or hold the test's pipes once the child has exited.
+# The forked process must not hold the test's pipes once the process that forked it has
+# exited.
 null = os.open(os.devnull, os.O_WRONLY)
 os.dup2(null, 1)
 os.dup2(null, 2)

@@ -2042,6 +2042,9 @@ Setup:
 
 - These are section 13's gains: +5 to 10% for 16 KiB, +12 to 16% for 64 KiB, and the
   LoopThread p99 down by more than half.
+- Superseded for LoopThread by the 2026-12-04 poll barrier: re-measured 2026-12-05
+  (journal, round 22, r22b), LoopThread 64 KiB p99 3.0-4.3 → 2.6-3.1 ms and req/s
+  +22-53% depending on the cores; inline 16 KiB +4-7%, 64 KiB +11-14%.
 - 16 and 64 MiB give the same numbers: no load here needed more than 6 chunks.
 - Off against base is within the round ranges. The lowest medians (ft inline 64 KiB
   0.957, LoopThread 100 B 0.978 and 0.980) have ranges reaching 0.99 to 1.03. The more

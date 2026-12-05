@@ -1444,3 +1444,139 @@ PyObject *pythago_bytes_adopt(void *p, Py_ssize_t n)
     op->ob_sval[n] = '\0';
     return (PyObject *)op;
 }
+
+#if defined(_WIN32) && !defined(Py_GIL_DISABLED)
+/*
+ * Windows, GIL builds: owned_key's slot callback must not wait for the GIL. Wine runs an
+ * exiting thread's FLS callbacks holding its process-wide fls_section
+ * (RtlProcessFlsData), which every new thread's loader init takes while holding the
+ * loader lock; a GIL holder that then needs the loader lock (_beginthreadex pins its
+ * module with GetModuleHandleExW; LoadLibrary, GetProcAddress) deadlocks the three, and
+ * a callback that runs Python can need the loader lock itself (ctypes). Native Windows
+ * takes no such lock, but the same code runs there. So the callback (owned_defer) only
+ * queues the thread state, and a reaper thread clears and deletes it on a thread state
+ * of its own, as finalization does with other threads' states: an exited thread's
+ * __del__ runs on the reaper. owned_dtor is not used. deleting counts queued thread
+ * states, so that pythago_py_stopping waits for them too.
+ *
+ * At ExitProcess, Windows (and Wine) end every other thread, the reaper included, before
+ * running the exiting thread's FLS callbacks: the callback still queues and returns, the
+ * thread state is never deleted, and deleting stays raised, which nothing waits for then.
+ * Free-threaded builds keep the blocking callback: there is no GIL to wait for (only a
+ * stop-the-world), and the objects a thread owns are keyed on its OS thread.
+ */
+typedef struct orphan {
+    PyThreadState *ts;
+    struct orphan *next;
+} orphan;
+static SRWLOCK orphans_mu = SRWLOCK_INIT;
+static orphan *orphans;
+static HANDLE reaper_wake;
+static INIT_ONCE reaper_once = INIT_ONCE_STATIC_INIT;
+
+static DWORD WINAPI reaper_main(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        WaitForSingleObject(reaper_wake, INFINITE);
+        AcquireSRWLockExclusive(&orphans_mu);
+        orphan *o = orphans;
+        orphans = NULL;
+        ReleaseSRWLockExclusive(&orphans_mu);
+        if (o == NULL) {
+            continue;
+        }
+        /* owned_defer checked alive when it queued (as owned_delete does), and
+         * pythago_py_stopping, which clears alive, waits detached until deleting drops:
+         * alive is not checked again here, or a batch queued just before stopping would
+         * be dropped. But Py_RunMain can finalize without pythago_py_stopping (the atexit
+         * hook removed, as by atexit._clear()), and attaching then hangs: such a batch is
+         * left to finalization (leaked), as owned_delete leaves its thread state. */
+        PyThreadState *self = NULL;
+        if (Py_IsInitialized() && !Py_IsFinalizing()) {
+            self = PyThreadState_New(PyInterpreterState_Main());
+        }
+        if (self != NULL) {
+            PyEval_RestoreThread(self);
+            /* Clear all (their __del__ runs here, with this thread's GILState slot set),
+             * then delete all: deleting a thread state bound to its own OS thread's
+             * GILState slot clears the calling thread's slot (CPython's
+             * unbind_gilstate_tstate), after which PyGILState_Check would fail and
+             * PyGILState_Ensure abort. No Python code runs after the first deletion. */
+            for (orphan *c = o; c != NULL; c = c->next) {
+                PyThreadState_Clear(c->ts);
+            }
+            PyThreadState_Clear(self);
+        }
+        while (o != NULL) {
+            orphan *next = o->next;
+            if (self != NULL) {
+                PyThreadState_Delete(o->ts);
+                atomic_fetch_add(&owned_deleted, 1);
+            }
+            free(o);
+            atomic_fetch_sub(&deleting, 1);
+            o = next;
+        }
+        if (self != NULL) {
+            PyThreadState_DeleteCurrent();
+        }
+    }
+    return 0;
+}
+
+static BOOL CALLBACK reaper_start(PINIT_ONCE once, PVOID p, PVOID *ctx)
+{
+    (void)once;
+    (void)p;
+    (void)ctx;
+    reaper_wake = CreateEventW(NULL, FALSE, FALSE, NULL);
+    if (reaper_wake != NULL) {
+        HANDLE h = CreateThread(NULL, 0, reaper_main, NULL, 0, NULL);
+        if (h == NULL) {
+            CloseHandle(reaper_wake);
+            reaper_wake = NULL;
+        } else {
+            CloseHandle(h);
+        }
+    }
+    return TRUE;
+}
+
+/* owned_key's slot callback: queue the thread state for the reaper. Without a reaper, or
+ * once stopping, the thread state is left to finalization (leaked), as owned_delete
+ * leaves it. */
+static void WINAPI owned_defer(void *p)
+{
+    if (p == NULL) {
+        return;
+    }
+    atomic_fetch_add(&deleting, 1);
+    orphan *o = NULL;
+    if (atomic_load(&alive) && reaper_wake != NULL) {
+        o = malloc(sizeof *o);
+    }
+    if (o == NULL) {
+        atomic_fetch_sub(&deleting, 1);
+        return;
+    }
+    o->ts = p;
+    AcquireSRWLockExclusive(&orphans_mu);
+    o->next = orphans;
+    orphans = o;
+    ReleaseSRWLockExclusive(&orphans_mu);
+    SetEvent(reaper_wake);
+}
+
+static int pythago_owned_key_create(pthread_key_t *key, void (*dtor)(void *))
+{
+    (void)dtor; /* owned_dtor: the reaper does its work */
+    InitOnceExecuteOnce(&reaper_once, reaper_start, NULL, NULL);
+    DWORD k = FlsAlloc(owned_defer);
+    if (k == FLS_OUT_OF_INDEXES) {
+        return EAGAIN;
+    }
+    *key = k;
+    return 0;
+}
+#endif

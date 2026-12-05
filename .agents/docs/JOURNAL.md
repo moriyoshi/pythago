@@ -8862,3 +8862,294 @@ instead of turning the analyzer off, each conversion goes through one helper.
     off.
   - Not settled: what in the tier's sequence makes the hang likelier. Next time it hangs,
     `.agents-workspace/tmp/r21-winecatch.sh` captures the processes.
+
+## 2026-12-05: CI for round 21 (8a967f7)
+
+- Run 47468863706: all 44 jobs passed on the first try.
+
+## 2026-12-05: a py.Main child forked by the command line exits from C after Py_RunMain finalizes it (round 22, r22k)
+
+- **Context:** TODO "A forked child of a `py.Main` process that finalizes hangs forever
+  (2026-12-04)". 8a967f7 plus round 22's changes, go1.26.11, PBS 20261110 (3.13.18,
+  3.14.10t, 3.15.2t), linux/arm64 (shared mode), linux/amd64 under qemu-user, darwin/arm64.
+- **Audit (3.15t, gdb on a hung child):** the child's finalization completes (stdout
+  flushed, atexit ran); then its only thread, the parent's m0 (`mainTID` = the parent's
+  pid), sits in `runtime.futex <- notesleep(&m0.park) <- mPark <- mexit <- mstart0`.
+  `mainThread` (locked) returned from `call0(cRunMain)`, sent rc on `rcc`, which made the
+  main goroutine (blocked in Main's `<-rcc` at fork time; goid 1 `_Grunnable` in
+  `allp[0].runnext`) runnable, and exited locked: mexit on m0 parks forever. The M for the
+  main goroutine is a `newmHandoff.newm` request (non-nil) for the template thread, which
+  exists only in the parent. When Main's thread is not m0 (py.Main called from init, the
+  main goroutine holding m0), the last thread exits and the child exits 0 whatever its
+  status. sys.exit(N) goes the same way (Py_RunMain returns it); KeyboardInterrupt
+  already worked (exit_sigint kills from C). Stock 3.13 / 3.14t / 3.15t: statuses 0, 3,
+  1 (sys.exit("bye")), 1 (uncaught exception), output flushed, atexit run.
+- **Fix:** `runMain` (py/mainfork.go) runs Py_RunMain through a new assembly thunk
+  (py/mainfork_{arm64,amd64}.s, `pythago_mainthunk`) with a package-level cframe:
+  Py_RunMain, then getpid (libc, purego.Dlsym RTLD_DEFAULT) compared with the pid Main
+  recorded; in a forked child it calls libc exit(status), as stock main does, and never
+  returns into Go. Rejected: a Go pid check after call0, which runs exitsyscall in the
+  child and needs an idle P (a P held by a running parent goroutine at fork time, or a
+  pending stop-the-world, would park the child the same way, e.g. GOMAXPROCS=1); a glue
+  change (ABI bump, 12 prebuilt objects) is not needed. Windows: plain call0.
+- **Why nothing caught it:** fork tests under py.Main end their children with os._exit
+  (extshim_linux_test.go said so in a comment; TestMainAtexitHookNotInForkedChild too).
+- **Test:** `TestMainForkedChildFinalizes` (py/mainfork_test.go, Linux and darwin): modes
+  return / exit3 / exitstr / raise, each from "main" (sys.executable: TestMain calls Main,
+  m0) and "init" (dispatched from init); stdout and stderr compared exactly with stock's;
+  the parent kills a child that has not exited in 30 s ("status hung"); 90 s bound.
+- **Controls (scratch copies, runMain() replaced by call0(cRunMain)):** 3.13 linux/arm64
+  and 3.15t darwin/arm64 alike: main/* FAIL "the forked child did not exit in 30 s after
+  finalizing (hung, killed)"; init/exit3, exitstr, raise FAIL with "status 0"; init/return
+  passes (0 is right).
+- **With the fix:** 20x (160/160 subtests) on gil, ft, ft315 linux/arm64, plain and fusion
+  on; 20x plain and 5x fusion on linux/amd64 under qemu (gil, ft315); 20x plain and fusion
+  on darwin/arm64 (ft315); full `go test ./py` (plain and fusion) on all three Linux
+  variants; ci/darwin.sh gil and ft315 (arm64) pass.
+- **Found, not fixed:**
+  - A child forked from a Python thread under py.Main whose thread function returns hangs
+    in C in pythago_py_thread_main's futex wait for a join that never comes (stock: the
+    thread exits, exit 0, no finalization). Needs a glue change (exit after fn in a forked
+    child). The child's comm is the thread's name ("Thread-1 (run)"): pgrep -x by the
+    binary's name misses it.
+  - Under py.Init a forked child never finalizes Python on its own (only py.Finalize, Go,
+    does); one that returns from Python into Go runs Go in a broken runtime (an experiment
+    printed a test FAIL from the child, then hung). Such children must end with os._exit.
+  - os.fork in a pythago process prints "DeprecationWarning: This process (pid=N) is
+    multi-threaded, use of fork() may lead to deadlocks in the child." (Go's threads);
+    stock, single-threaded, does not.
+- **Lead check (lto):** the lead ran `TestMainForkedChildFinalizes` and `TestMainAtexit*` against a `-mode lto` 3.13 image (scratch `.agents-workspace/tmp/r22lto`; the binary is still dynamically linked, so `purego.Dlsym` finds getpid and exit): 3 of 3 passed, all 8 subtests.
+- **Carry:** a C call that a forked child can return from must not return into Go: end the
+  child in C (as pythago_mainthunk does) or in the glue.
+
+## 2026-12-05: py.Main's atexit hook is needed on darwin and Windows too; TestMainAtexitWaitsForOwnedDelete runs everywhere
+
+- **Context:** TODO "TestMainAtexitWaitsForOwnedDelete is Linux-only" (round 22, r22x). The
+  test skipped off Linux because nobody had checked that Go exits a locked thread and runs
+  the glue's key destructor there. go1.26.11, PBS 20261110, 8a967f7.
+- **Audit (Go 1.26.11):** gdestroy (`runtime/proc.go:4554-4562`) sends a goroutine that
+  exits locked back to mstart. On darwin and windows `mStackIsSystemAllocated` is true
+  (`proc.go:1841`), so mexit returns (`proc.go:2085-2092`) instead of calling exitThread:
+  darwin's pthread start routine `mstart_stub` (`sys_darwin_arm64.s:352-374`) and
+  Windows' CreateThread procedure `tstart_stdcall` (`sys_windows_amd64.s:187-192`) return,
+  and the OS ends the thread normally: pthread key destructors on darwin, FLS callbacks on
+  Windows. Only m0 is wedged instead (`proc.go:1984`), and m0 is the py.Main caller. The
+  glue's Windows key is `FlsAlloc(owned_dtor)` (`glue/pythago_win32.h:25-33`), so
+  `owned_delete` and its check-then-act race are the same code on all three OSes.
+- **Change:** `py/mainatexit_test.go` drops the Linux-only skip. No product change.
+- **Results:** with the hook, darwin/arm64 and native windows/amd64 passed 20 of 20 on
+  gil, ft, gil315 and ft315, and the whole py binary passed on each. Fusion on: darwin
+  gil315 10/10, Windows gil and ft315 10/10. Wine windows/arm64 gil passed 3/3.
+- **Control:** a scratch copy with `installMainStop` not called failed every run on darwin
+  and Windows (all four variants, 2/2 each, and with the fusion on): "py.Main returned
+  with 4 of 4 Do threads still inside owned_delete (their OS threads exited during the
+  atexit phase; the runtime finalized under them)". Under Wine: 2 runs "1 of 4", 1 run
+  hung for 90 s.
+- **Wine serializes FLS callbacks:** Wine's `RtlProcessFlsData` (dlls/ntdll/thread.c)
+  calls them while holding the process-wide `fls_section`, which a thread's first
+  `RtlFlsSetValue` also takes; native Windows does not serialize them. With the hook the
+  test takes 4.1 s under Wine (four 1 s `__del__` calls in series) and 1.03 s natively.
+  An `owned_delete` waiting to attach under Wine blocks every other thread's exit and
+  every thread's first FlsSetValue. Passed to r22w as a lead for the Wine gil hang.
+- **Carry:** a thread-exit path in the glue behaves the same on Linux, darwin and Windows
+  in Go (locked goroutine, OS thread exit, key destructor or FLS callback), but under Wine
+  those destructors run one at a time under a global lock.
+
+## 2026-12-05: after the LoopThread poll barrier, LoopThread is 4% behind inline on one core (56.3k against 58.9k req/s, CPython 3.13), and the fusion's LoopThread 64 KiB gain is p99 3.0-4.3 → 2.6-3.1 ms with +22-53% req/s (round 22, r22b)
+
+- **Context:** tackle-todos round 22, agent r22b. TODO item "Stale numbers after the
+  LoopThread poll barrier (2026-12-04)": README and `asgi.Options.LoopThread`'s doc quoted
+  46.5k against 58.5k req/s, and README's FusedBytes bullet a LoopThread 64 KiB p99 of
+  about 6 → 2.4 ms. Both predate the barrier (journal 2026-12-04, "LoopThread: the loop
+  thread now waits for a network poll every 250 µs"). Re-measure each with its own method.
+- **Methods (recovered):** the 46.5k entry is gone from the journal; LTM
+  bao-tls-and-uvicorn-parity.md and `bench/uvicorn/run.sh` give it: asgiserve on core 5
+  (GOMAXPROCS=1), httpload GOMAXPROCS=5 on cores 15-19, `-c 64 -d 8s -w 2s`, `GET /`. The
+  fusion numbers: arena-design.md section 15 (`r5/land/load19.sh`): core 5, httpload
+  GOMAXPROCS=2 on cores 6,16, `-c 64 -d 5s -w 2s`, `-fused-bytes 16777216` against 0.
+- **Setup:** go1.26.11, linux/arm64 (Cortex-X925), PBS 20261110 (3.13.18, 3.14.10t), bao
+  v0.0.8. Images made in a scratch copy of 8a967f7 (`.agents-workspace/tmp/r22b/genimg.sh`,
+  ci/lib.sh gen_image); the shared .work untouched. `bench/uvicorn/app.py`; r18c's
+  httpload (p999 and max). `r22b/bench.sh`: interleaved, order rotated each round and
+  reversed every other; server-core foreign time from /proc/schedstat minus the server's
+  threads, runs over 5% dropped; load-core foreign time recorded. Results
+  `r22b/results/*.txt`, analysis `sum.py`, `pair.py`. The host was busy (other agents'
+  Wine and qemu work, load average 4-38).
+- **Hello, inline against LoopThread (core 5, load 15-19):**
+  - A3, 10 rounds, load average 7-10, none dropped: gil inline 58.9k (57.7-59.4k), LT
+    56.3k (56.0-57.5k), paired ratio 0.958 (0.950-0.971); p99 2.34 against 2.51 ms,
+    p999 4.00 against 3.01. ft inline 54.6k, LT 54.0k, ratio 0.985 (0.935-1.007).
+  - A2, load average 12-22 and 30-60% foreign time on the load cores: ratio 0.916 (gil),
+    0.955 (ft). On a busy host LoopThread loses more.
+  - Inline's 58.9k reproduces the original 58.5k, so the method matches.
+  - Command: `OUT=results/A3-hello.txt ROUNDS=10 DUR=8s SCPU=5 LCPUS=15-19 LPROCS=5
+    BODIES=0 CFGS="gil-inline:gil:inline:0 gil-lt:gil:lt:0 ft-inline:ft:inline:0
+    ft-lt:ft:lt:0" ./bench.sh`.
+- **Fusion on against off (B: core 5, load 6,16, 8 rounds; 8 runs dropped, all round 1 at
+  64 KiB and two round-2 16 KiB LoopThread runs):** paired req/s ratios; p99 off → on.
+  - inline: 16 KiB gil 1.037, ft 1.069; 64 KiB gil 1.112 (3.11 → 2.74 ms), ft 1.138.
+  - LoopThread: 16 KiB gil 1.097, ft 1.083; 64 KiB gil 1.528 (26.7k → 41.2k, p99
+    4.34 → 3.12, p999 5.21 → 3.74), ft 1.343 (29.5k → 39.8k, p99 3.94 → 3.04).
+  - C2, r20l's placement (core 17, load 18,19), 6 rounds, none dropped: LoopThread 16 KiB
+    gil 1.141, ft 1.085; 64 KiB gil 1.394 (34.7k → 48.8k, p99 3.33 → 2.77), ft 1.217
+    (38.4k → 46.9k, p99 2.97 → 2.64).
+  - Server-bound throughout: the server core 96-100% busy, httpload 0.4-0.6 of 2 cores.
+  - Command (B): `OUT=results/B-fused.txt ROUNDS=8 DUR=5s SCPU=5 LCPUS=6,16 LPROCS=2
+    BODIES="16384 65536" CFGS="<gil|ft>-<lt|in>-<off|on>:...:0|16777216" ./bench.sh`; C2
+    the same with `SCPU=17 LCPUS=18,19`, LoopThread only, 6 rounds.
+- **Findings:**
+  - The barrier removed most of LoopThread's per-core cost on hello (0.79 → 0.96 of
+    inline, gil).
+  - The fusion gains much more on LoopThread 64 KiB than at landing (+16%); the barrier
+    made the copy path L2-miss bound (journal 2026-12-04) and the fusion skips the copy.
+  - **Placement matters at 64 KiB:** core 5 with the load on 6,16 does 26.7k (LoopThread
+    off) and 43.7k (inline) where core 17 with the load on 18,19 does 35.4k and 50.9k.
+    Not investigated; a guess is that load core 6 shares cache with core 5.
+- **Controls (series C, core 17, 4 rounds, gil 64 KiB LoopThread off):** r20l's pre-barrier
+  binary (`r20l/bin/asgiserve-tree-gil`) still shows the starved tail (p999 9.85 ms, max
+  33 ms) against 4.01 ms for the current tree, so the measured build has the barrier.
+  r20l's landed binary does 33.5k against the current tree's 35.4k, so round 21 did not
+  slow LoopThread.
+- **Changed:** README (LoopThread 56.3k against 58.9k; the FusedBytes "When it helps"
+  bullet: inline 16 KiB +4-7%, 64 KiB +11-14%; LoopThread 16 KiB +8-14%, 64 KiB
+  +22-53%, p99 3.0-4.3 → 2.6-3.1 ms), `asgi.Options.LoopThread`'s doc, and a note under
+  arena-design.md section 15's network table (lead). Not re-measured: 100 B and plain GETs
+  with the fusion ("at parity" kept). LTM asgi-inline-and-flat-combining.md keeps the
+  historical 46.5k (pre-barrier).
+- **Carry:**
+  - Quote a 64 KiB number with its core placement; the same build differs by 30% between
+    core 5 (load 6,16) and core 17 (load 18,19).
+  - On this host record the load cores' foreign time too: it moved LoopThread's hello
+    ratio from 0.96 to 0.92 while the server core stayed clean.
+
+## 2026-12-05: the Wine gil hang is a lock cycle through Wine's FLS callbacks (round 22, r22w)
+
+- **Context:** tackle-todos round 22, r22w: find why `ci/windows-wine.sh gil` hung in
+  3 of 5 runs (rounds 20, 21), silently or after a `-test.timeout` panic that never
+  exited. Wine 11.21 (`pythago-wine:11.21-1`), windows/arm64, 3.13.18 and 3.15.2, 8a967f7.
+- **Cause:** a three-thread cycle.
+  - A: an exiting OS thread that ran Do. Wine's `RtlProcessFlsData` runs its FLS
+    callback (the glue's `owned_dtor` -> `owned_delete`) holding the process-wide
+    `fls_section`; the callback waits for the GIL.
+  - C: a thread being created (a Go M or a Python thread). `loader_init` holds
+    `loader_section` and waits for `fls_section` (`fls_alloc_data`).
+  - B: the GIL holder needs `loader_section`. Here: `_thread.start_new_thread` -> ucrtbase
+    `_beginthreadex` -> `GetModuleHandleExW(FROM_ADDRESS)`; LoadLibrary and GetProcAddress
+    (ctypes) take the same lock.
+  - New Go threads stop in loader init, so the Go runtime cannot run the timeout alarm
+    (the silent hangs). `ExitProcess` enters `loader_section` first, so a timeout panic
+    could not exit (gate r20c).
+  - Native Windows does not hold a lock around FLS callbacks (r22x: four 1-second
+    `__del__` calls in 1.03 s natively, 4.1 s under Wine).
+  - Every hang caught was in `TestDoThreadsAreNotDaemon`: `fresh` exits a thread that owns
+    a thread state while the PyGILState thread runs `_daemons()`.
+  - Sources: Wine 11.22 (`.agents-workspace/tmp/win/wine-11.22`): `dlls/ntdll/thread.c`
+    `RtlProcessFlsData`; `dlls/ntdll/loader.c:4539` and `RtlExitUserProcess`;
+    `dlls/msvcrt/thread.c:231`.
+- **Evidence (`WINEDEBUG=-all,err+sync`, `.agents-workspace/tmp/r22w/out/`):** after 60 s
+  Wine names the cycle: `RtlProcessFlsData` on the exiting thread; "dlls/ntdll/thread.c:
+  fls_section wait timed out in thread 0120, blocked by 00d8" (the exiter); "dlls/ntdll/
+  loader.c: loader_section wait timed out in thread 00f4 (the GIL holder), blocked by
+  0120". Natural hangs show the same pattern. winedbg cannot attach (its break-in thread
+  needs `loader_section`). A goroutine dump of a natural hang (as gate r20c) has a
+  goroutine `[syscall, locked to thread]` in `daemons()` (`dothread_internal_test.go:112`).
+- **Rates (prebuilt glue):** full py runs, 4 in parallel with `-test.v`: 2 of 100; one
+  at a time: 3 of 9. `-test.run '^TestDoThreadsAreNotDaemon$' -test.count 500`: 11 of
+  12. The tier is not special; the rate depends on timing and load (the earlier 12 of 12
+  standalone passes were a small sample).
+- **Why the tests did not catch it:** nothing exits a Do thread while another thread
+  holds the GIL and loads, except `TestDoThreadsAreNotDaemon`, by accident and rarely;
+  the tier's `WINEDEBUG=-all` hid Wine's critical-section timeout messages.
+- **CI:** `ci/windows-wine.sh` runs the tests with `WINEDEBUG=-all,err+sync`, so a hang
+  names the lock and its owner after 60 s; passing runs print nothing (4 full tiers).
+- **Not explained by this:** the aio `set_fd_events` wineserver assertion (separate).
+
+## 2026-12-05: Windows GIL builds delete an exited thread's thread state on a reaper thread (round 22, r22w)
+
+- **Context:** follows the previous entry. Landed from r22w's scratch tree
+  (`.agents-workspace/tmp/r22w/land/`) after the lead's review.
+- **Fix (glue, Windows GIL builds: 3.13, 3.15):**
+  - `pythago_win32.h`: `pthread_key_create` (only `owned_key` uses it) calls
+    `pythago_owned_key_create`. Free-threaded builds keep `FlsAlloc(dtor)`.
+  - The end of `pythago_py.c` holds `pythago_owned_key_create`, which starts the reaper
+    once (InitOnceExecuteOnce) and allocates the slot with `owned_defer`, and the reaper.
+  - `owned_defer` raises `deleting`, checks `alive` (as `owned_delete` does), queues the
+    thread state on an SRWLOCK list and signals the reaper. It never takes the GIL.
+  - The reaper attaches a thread state of its own when `Py_IsInitialized()` and not
+    `Py_IsFinalizing()` (Py_RunMain can finalize without `pythago_py_stopping`, e.g.
+    after `atexit._clear()`). It clears every queued thread state, then its own, then
+    deletes them all, then drops `deleting`. A failed check or a failed
+    `PyThreadState_New` leaks the batch, as `owned_delete` does, but still frees the
+    nodes and drops `deleting`.
+  - It does not check `alive` again: `pythago_py_stopping` clears `alive` and then waits
+    for `deleting`, so a batch queued just before stopping must still be deleted.
+  - Clear-all-then-delete: deleting a bound, non-current thread state clears the
+    calling thread's GILState slot (CPython `unbind_gilstate_tstate`, 3.13.18
+    `pystate.c:338`, the same in 3.15.2). With clear and delete interleaved, 78 of 160
+    `__del__` calls saw `PyGILState_Check() == 0`, and `PyGILState_Ensure` would abort.
+  - ExitProcess: every other thread, the reaper included, is gone before the exiting
+    thread's FLS callbacks run. The thread state is never deleted and `deleting` stays
+    raised, which nothing waits for then.
+  - Free-threaded builds keep the blocking callback: no GIL to wait for, only a
+    stop-the-world; not observed to hang (3.14t: the new test passed 5 of 5).
+- **Placement:** asserts expanded from Python header macros embed the glue's
+  `__LINE__`. One blank line at line 80 changed every Linux and Windows object; a
+  trailing one changed none. The code therefore sits at the end of `pythago_py.c` and in
+  the Windows header. Only the four Windows GIL DLLs changed (cp313 and cp315, amd64 and
+  arm64); the Linux and ft objects are byte-identical, and darwin's source tokens are
+  unchanged. `PYTHAGO_PY_ABI` stays 6. `ci/glue.sh` reproduces the new `SHA256SUMS`.
+- **Test:** `py/flsreaper_windows_test.go`.
+  - `TestFlsReaperNoDeadlock` re-runs the test binary as `TestFlsReaperChild`
+    (`PYTHAGO_PYTHON_EXECUTABLE` stripped) and kills it after 75 s with a "deadlock:"
+    failure. A deadlock wedges the child's Go timers, so only the parent can fail it. It
+    also requires the child's `--- PASS` line, so a skipped child cannot pass.
+  - The child runs 20 rounds: a Do runs `_thread.start_new_thread` 200 times while
+    16 locked goroutines each set a `_Probe` in a context variable and exit.
+  - Every `_Probe.__del__` must see `PyGILState_Check() == 1` and call
+    `PyGILState_Ensure`/`Release`; all 320 must be released within 20 s.
+- **Controls (Wine 11.21, arm64, 3.13, same test source, only the glue DLL differs):**
+  - old callback: 4 of 4 failed with the deadlock message (75-77 s), with the `err:sync`
+    `fls_section` and `loader_section` lines;
+  - interleaved clear and delete: 4 of 4 failed, 181-185 of 320 `__del__` calls without
+    the GILState slot;
+  - fix: 11 of 11 passed (about 1 s).
+  - Earlier, with r22w's stress test: 15 of 15 hung without the fix and passed with it
+    (3.15: 3 and 3); `TestDoThreadsAreNotDaemon -count 500` 11 of 12 hung, 12 of 12
+    passed.
+  - `ci/windows-wine.sh gil` and `gil315` from the scratch tree with the rebuilt prebuilt
+    objects passed (666 s and 665 s, no `err:` lines); earlier versions of the fix passed
+    the gil tier 4 of 4.
+- **Behaviour change:** on Windows GIL builds, the finalizers of an exited Do thread's
+  context variables and `threading.local` values run on the glue's reaper thread, not on
+  the exiting thread.
+- **Carry:**
+  - Under Wine, an FLS callback (a pthread key destructor in the glue) runs holding a
+    process-wide lock that thread creation and LoadLibrary depend on. Never block or load
+    there; hand the work off.
+  - Deleting a thread state from another thread clears the caller's GILState slot.
+  - A change near the top of `glue/pythago_py.c` rebuilds every prebuilt object, darwin's
+    included (assert `__LINE__`). Put platform-only code where it does not shift the lines
+    of other platforms' code.
+
+## 2026-12-05: Round 22 gate; the FLS reaper test deadlocks on free-threaded builds under Wine
+
+- **Tree:** 8a967f7 plus round 22 (r22k, r22x, r22b, r22w's glue fix copied in after
+  part 1 had started; the native Windows tiers ran after the copy, so on the new DLLs).
+- **Part 1 (`.agents-workspace/tmp/gate-r22.sh`):** `ci/unit.sh` gil, ft, gil315, ft315
+  passed (1653-1702 s each, under the bench and Wine load of the round); `ci/windows.sh`
+  (native, amd64) gil, ft, gil315, ft315 passed (375-422 s); `ci/darwin.sh` (arm64) gil,
+  ft, gil315, ft315 passed (331-346 s).
+- **Part 2 (`gate-r22w.sh`):** `ci/windows-wine.sh` gil and gil315 passed (667, 657 s);
+  ft and ft315 failed: `TestFlsReaperNoDeadlock` hit its 75 s "deadlock:" failure, with
+  Wine's `err:sync` lines naming `fls_section` held by an exiting thread and
+  `loader_section` held by the thread waiting for it, the same cycle as on GIL builds.
+  Free-threaded builds keep the blocking FLS callback (r22w had seen 3.14t pass 5 of 5);
+  under the stress test the exiter's attach presumably waits for a stop-the-world that
+  the attached thread blocked on the loader lock never parks for. `ci/darwin.sh glue`
+  and `ci/glue.sh` (Linux and Windows) reproduce `glue/prebuilt/SHA256SUMS`.
+- **Change:** `TestFlsReaperNoDeadlock` skips on free-threaded builds under Wine only
+  (`sysconfig` `Py_GIL_DISABLED`, and ntdll's `wine_get_version`); native Windows runs it
+  on every build. Checked under Wine: ft skips, gil passes (0.92 s). TODO "Windows FLS
+  reaper, follow-ups" holds the ft fix.
+- **Rerun (`gate-r22b.sh`):** `ci/windows-wine.sh` ft and ft315 passed (783, 814 s), no
+  `err:` lines.

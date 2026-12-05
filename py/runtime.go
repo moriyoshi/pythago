@@ -19,7 +19,10 @@
 // pauses) are not held up.
 //
 // Python thread states are never shared: an OS thread has at most one, as CPython
-// assumes.
+// assumes. When an OS thread that ran Do exits (a goroutine that locked its thread and
+// returned still locked), its thread state is deleted. On Windows with the GIL (3.13,
+// 3.15) a thread of py's own does that, so the finalizers of that thread's context
+// variables and threading.local values run there, not on the exiting thread.
 //
 // # Objects
 //
@@ -259,6 +262,10 @@ func IsPythonCommand() bool {
 // bookkeeping as [Finalize] does: OS threads that ran Do and exit from then on leave their
 // thread state to finalization.
 //
+// A child the command line forks (os.fork) that finalizes, rather than ending with
+// os._exit, exits from C with the status Py_RunMain returned, as python's would; it
+// never returns into Go, which cannot run in a forked child.
+//
 // From CPython 3.15 the command line also decides UTF-8 mode (-X utf8=0 turns it off) and
 // the LC_CTYPE locale comes from the environment, as in python -I; before 3.15 UTF-8 mode
 // is always on and the locale stays "C", as with [Init].
@@ -367,7 +374,7 @@ func mainThread(cfg Config, spares int, argv []string, errc chan<- error, rcc ch
 		mainBusy.Store(true) // the command line holds the main thread
 		state.Store(stateRunning)
 		errc <- nil
-		rc := int(int32(call0(cRunMain))) // runs the command line, then finalizes
+		rc := runMain() // runs the command line, then finalizes; a forked child exits there
 		state.Store(stateFinalized)
 		rcc <- rc
 		return

@@ -51,13 +51,15 @@ case $cmd in
     dir=$CACHE/windows-$cmd
     "$ROOT/ci/windows-build.sh" "$cmd" arm64 "$dir" # with the prebuilt glue, as users get it
     # :1 runs asgi on the loop thread; +f with the fusion on (py.Config.FusedBytes).
+    # err+sync: Wine reports a critical section waited on for 60 s, with its name and
+    # owner thread (loader_section, fls_section), which a hung run otherwise does not show.
     for run in py aio asgi asgi:1 wsgi workers asgiserve wsgiserve py+f asgi+f asgi:1+f; do
       fusion=0
       case $run in *+f) fusion=1 run=${run%+f} ;; esac
       pkg=${run%%:*} loop=0
       [ "$run" = asgi:1 ] && loop=1
       log "$pkg tests$([ $loop = 1 ] && echo ', loop thread (Options.LoopThread)')$([ $fusion = 1 ] && echo ', fusion on'), $cmd windows/arm64 under Wine"
-      docker run --rm -v "$dir/run:/w" -w /w -e PYTHAGO_ASGI_LOOP_THREAD=$loop -e PYTHAGO_TEST_FUSION=$fusion -e PYTHAGO_TEST_WHEELS=wheels "$IMAGE" wine "$pkg.test.exe" -test.timeout 15m
+      docker run --rm -v "$dir/run:/w" -w /w -e PYTHAGO_ASGI_LOOP_THREAD=$loop -e PYTHAGO_TEST_FUSION=$fusion -e PYTHAGO_TEST_WHEELS=wheels -e WINEDEBUG=-all,err+sync "$IMAGE" wine "$pkg.test.exe" -test.timeout 15m
     done
     log "windows tier ($cmd) passed: arm64 under Wine"
     ;;

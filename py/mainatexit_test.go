@@ -126,10 +126,13 @@ func mainAtexitMain() int {
 // finalizing: py's atexit hook (installMainStop) stops py's bookkeeping and waits for it,
 // as Finalize does. Without the hook the thread attaches after finalization began and
 // hangs forever (3.13, 3.14t, 3.15t).
+//
+// The path is the same on every OS: a goroutine that returns locked to its thread makes
+// the runtime end that thread (gdestroy, then mexit), which exits on Linux and, from its
+// pthread start routine (darwin) or CreateThread procedure (Windows) returning, on darwin
+// and Windows, and the thread's exit runs the glue's key destructor: a pthread key's on
+// Linux and darwin, a fiber-local slot's callback (FlsAlloc) on Windows.
 func TestMainAtexitWaitsForOwnedDelete(t *testing.T) {
-	if runtime.GOOS != "linux" {
-		t.Skip("verified on Linux only: thread-exit key destructors of Go's locked threads")
-	}
 	exe, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
