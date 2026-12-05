@@ -299,6 +299,17 @@ Go code. Python exceptions become Go errors, while errors and panics from Go cal
 become Python exceptions. See the package documentation for ownership and threading
 requirements.
 
+Iterate a Python object with `Object.ForEach(fn)`, or `Object.Iter` and an `Iterator`
+(`Next`, `Item`, `Err`, `Close`; `for item := range it.Each`). The items are borrowed
+like a `Func`'s arguments. `HasAttr`, `LookupAttr` and `LookupItem` report a missing
+attribute or key without raising and fetching an exception (about 100 ns rather than
+5-8 µs); `DelAttr`, `DelItem` and `Contains` are `del` and `in`. A `Func` raises a
+chosen Python exception by returning `py.NewError(cls, args...)`, `py.Raise(exc)` or
+`py.OSError(err)` (the OSError subclass for a Go error's errno); `py.Builtin("KeyError")`
+and `py.NewException("mod.Error", base)` give the classes, and `(*py.Error).Matches(cls)`
+tests a returned error as an except clause would. A `Func` is released, with what its
+closure captures, when Python frees the function object.
+
 `Object.Call` converts each argument, an `any`, with `py.From`. On a hot path,
 `Object.CallArgs(py.Obj(app), py.Int(id), py.Bytes(body))` takes tagged arguments
 instead (`py.Int`, `py.Float`, `py.Bool`, `py.Str`, `py.Bytes`, `py.Obj`, and `py.Any` for

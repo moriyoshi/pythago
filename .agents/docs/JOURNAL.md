@@ -8635,3 +8635,230 @@ instead of turning the analyzer off, each conversion goes through one helper.
   the 3.13 64 KiB req/s cost accepted; fix next: the Func registry leak, `ExecIn(src,
   nil)`, and the `py.Main` atexit hook for `owned_delete`; py API P1 now, P2 and P3
   later.
+
+## 2026-12-04: py: Go functions released when Python frees them (round 21, r21f)
+
+- **Problem (from the code):** `NewFunc` appended to `funcs`, `PyMem_RawCalloc`ed a
+  `PyMethodDef` and a name, and freed neither; its self was a plain int (`From(idx)`),
+  so nothing observed the function's death. `From(Func)` (`funcRaw`) goes the same way.
+  200 Funcs capturing 1 MiB each kept 200 MiB (py API audit).
+- **Fix (glue-free, no ABI bump, `py/func.go`):**
+  - Each function's self is a new `GoFuncHandle(int)` instance (`__slots__ = ()`, the
+    class made once with `ExecIn`, kept in an `atomic.Pointer`, CAS on first use). Its
+    `__del__` calls `releaseHandle`, a permanent Go function whose self is a plain int,
+    inside a bare `try/except`.
+  - `releaseHandle` looks the handle's address up in `funcHandles`, clears
+    `funcs[idx]`, puts `idx` on `funcFree` (reused by `newFunc`) and frees the def and
+    name, now one C block.
+- **Why not `weakref.finalize(fn)`:** builtin functions are weakref-able, but
+  `meth_dealloc` runs the weakref callbacks first and then reads `m_ml->ml_flags`
+  (`PyCFunction_GET_CLASS`): freeing the def from the callback, or from a drain it
+  enables (a GIL switch, another thread on free-threaded builds), is a use after free.
+  `m_self` is dropped after the last `m_ml` read (CPython's comment: "PyMethodDef m_ml,
+  which could be kept alive by m_self"). Stock 3.12, 3.13.18 and 3.14.10t: the weakref
+  callback runs before `__self__`'s `__del__`; int subclasses are not weakref-able, hence
+  `__del__`.
+- **Soundness:**
+  - `funcsMu` is never held across a Python call (any call can free a handle): no
+    self-deadlock or GIL inversion; on free-threaded builds `__del__` may run on any
+    thread and takes only `funcsMu`.
+  - Keyed by address: other instances of the class (`copy`, `deepcopy`, `type(h)(n)`,
+    `int.__new__`) free nothing; a slot is released once. An entry left by a failed
+    `__del__` is released when a new handle lands at the same address.
+  - A call in flight cannot see its slot reused: the caller holds the function, which
+    holds the handle, and `dispatch` reads the Func first.
+  - Forked child: release raises, `__del__` swallows it. `Py_FinalizeEx`: the callback
+    works (tested). Go functions exist in the main interpreter only.
+  - Not guarded: Python code calling a live handle's `__del__` itself.
+- **Cost:** NewFunc+Close 697 → 976 ns (3.13, arm64, core 15, `-benchtime 20000x`,
+  three interleaved runs); the new figure includes the release.
+- **Tests (`py/funcrelease_internal_test.go`):** `TestFuncReleasedWhenFreed` (200 Funcs
+  capturing 1 MiB: slots and arrays released after the list dies, a second batch reuses
+  the slots), `TestFuncReleaseCycleAndHandle`, `TestFuncForgedHandleReleasesNothing`,
+  `TestFuncReleaseConcurrent` (8 goroutines × 20 rounds × 16 functions, half freed on a
+  Python thread), `TestFuncFreedInForkedChild`, `TestFuncReleasedAtFinalization` (a
+  `py.Main` child).
+- **Controls (scratch copy `.agents-workspace/tmp/r21f`, 3.13, `control.sh`), each
+  failing with the intended diagnostic:** pre-fix plain-int self ("200 of 200 slots not
+  released", "200 of 200 captured arrays (1 MiB each) still live", "funcs grew from 212
+  to 412"); a no-op release; release by value ("a forged handle's death released a live
+  function's slot"); no try/except in `__del__` (fork child exit 1); no reuse ("funcs
+  grew"); release at registration ("unknown Go function"); a release returning an error
+  ("release failed" at finalization).
+- **Gate (agent):** gofmt and vet clean; `go test ./py ./aio` on ft315 (shared image),
+  3.13 and 3.14t (scratch images); `./asgi ./wsgi` on ft315 and 3.13; the new tests ×30
+  on ft315 and ×20 on 3.14t. darwin and Windows not run (the shim and fusion call
+  `NewFunc` during setup there too): the round's gate covers them.
+
+## 2026-12-04: py.Main stops py in an atexit hook before Py_RunMain finalizes; ExecIn(src, nil) returns ErrNoGlobals (round 21, r21m)
+
+- **Context:** user-approved fixes from "owned_delete races Py_RunMain" and the py API
+  audit (both 2026-12-04). 17144d5, go1.26.11, PBS 20261110 (3.13.18, 3.14.10t,
+  3.15.2t), linux/arm64, shared mode.
+- **What the code did:** only `py.Finalize`'s path ran `pythago_py_stopping` (detached).
+  `py.Main` ran `Py_RunMain`, whose `Py_FinalizeEx` joins non-daemon threads, runs
+  atexit (LIFO; 3.14+ calls from a copy, no lock), stops the world, marks the runtime
+  finalizing and frees the other thread states, with `alive` still 1. `stopping` does not
+  affect Do (`enter` never reads `alive`); after it, new Python threads still start (no
+  spares) and exiting Do threads leave their thread state to finalization.
+  `ExecIn(src, nil)` dereferenced nil (`run.go:55`); a closed globals passed NULL to
+  `PyEval_EvalCode`: SIGSEGV.
+- **Fix:**
+  - `setup` for Main calls `installMainStop` first, before `startFusion`, the signal
+    shim, Environment, Modules, the start method and `Config.Setup`. It registers the
+    builtin `_pythago_stop` (`Release(pythago_py_stopping)`) with atexit, so it runs
+    after Setup's and the command line's callbacks, and unregisters it in forked
+    children (`os.register_at_fork(after_in_child=...)`; without that, a forked child's
+    atexit printed "Exception ignored in atexit callback ... Go functions are not
+    available in a forked child process").
+  - `ExecIn` returns the new `ErrNoGlobals` for a nil or closed globals and runs
+    nothing: no py function takes a nil `*Object` as a default; `Exec` covers
+    `__main__` and `From(map[string]any{})` gives a fresh dict.
+- **Tests:**
+  - `py/mainatexit_test.go`: `TestMainAtexitWaitsForOwnedDelete` (Linux) runs a
+    `py.Main` child, dispatched from the test file's `init`. 4 locked goroutines each run
+    one Do that puts a `Slow` object in its context; the script's atexit callback
+    releases them and waits until every `Slow.__del__` (run by `owned_delete`'s Clear)
+    has started, each then sleeping 1 s. The child requires `ThreadStatesDeleted` to have
+    risen by 4 when Main returns. Deterministic, about 1 s, bounded by 90 s.
+    `TestMainAtexitHookNotInForkedChild`: a forked grandchild's
+    `atexit._run_exitfuncs()` prints nothing.
+  - `py/execin_test.go`: `TestExecInGlobals`.
+- **Controls (scratch `.agents-workspace/tmp/r21m/tree-*`):** hook not registered: FAIL
+  on 3.13, 3.14t and 3.15t ("py.Main returned with 4 of 4 Do threads still inside
+  owned_delete", exit 3); with a 5 s linger after Main, still 0 of 4 deleted (hung, no
+  crash). at-fork unregister disabled (3.13): the "Exception ignored" message. HEAD's
+  run.go: nil panics (3.13), closed SIGSEGV (3.13, 3.15t).
+- **With the fixes:** the new tests pass 20 of 20 per variant and 5 of 5 with the
+  fusion on; `go test ./py` (also fusion on) and `./aio ./workers ./wsgi ./asgi` pass on
+  all three; on the shared tree (3.15t) `go vet ./py` and `go test ./py` pass. The lead
+  ran r21f's and r21m's tests together on the shared tree (`-run
+  'TestFunc|TestMainAtexit|TestExecIn|TestMainUTF8|TestDispatch' -count=3`): ok. The
+  hook's Go function is one of r21f's handles; atexit keeps it alive.
+- **Caveats:** callbacks registered during site import run after the hook; `os._exit`
+  skips it; `atexit._clear()` removes it; on 3.15 it may run twice (harmless).
+- **Found:** a forked child of a `py.Main` process that finalizes (falls off its script)
+  hangs forever, at 17144d5 too; stock python returns (TODO).
+- **Carry:** anything that finalizes outside `py.Finalize` needs its own stop point
+  before the runtime is marked finalizing. Revisit PEP 788's guard when 3.15 is the
+  floor.
+
+## 2026-12-04: py API P1: iteration, exceptions, lookups that don't raise (round 21, r21a)
+
+- **Context:** user decision 2026-12-04 (no glue change, C API 3.13+); sketch in "py
+  API audit". go1.26.11, PBS 20261110 (3.13.18, 3.14.10t, 3.15.2, 3.15.2t),
+  linux/arm64, 17144d5 plus the round's changes.
+- **Iteration (`py/iter.go`):**
+  - `Object.Iter` (`PyObject_GetIter`). `Iterator.Next` uses `PyIter_Next`, never
+    `__next__`; it releases the previous item, and releases the iterator once the
+    iteration ends or raises.
+  - `Item` is borrowed, valid until the next Next or Close: one reused slot, 0
+    allocations per item. With `CheckBorrows` each item has its own `*Object`, poisoned
+    at the next Next.
+  - `Err`, `Close` (the released item panics with errReleased), `Each` (range over func;
+    a break leaves the Iterator open), `Object.ForEach` (fn's error stops it). A GC
+    cleanup releases an unclosed Iterator's references through the pending queue.
+- **Exceptions (`py/raise.go`, `py/errors.go`, `py/oserror*.go`):**
+  - `Builtin` reads `sys.modules["builtins"]`. `NewError(typ, args...)` and `Raise(exc)`
+    follow ceval's `do_raise`: a class is called, and a non-exception is a TypeError
+    with stock's messages. `NewException(name, base)` is `PyErr_NewException`.
+    `Error.Matches` is `PyErr_GivenExceptionMatches`.
+  - Errors these make are "fresh": `raise()` sets them with `PyErr_SetObject`, so
+    `__context__` chains as with Python's raise. A fetched exception passing through Go
+    keeps `PyErr_SetRaisedException`, so its context is not rewritten.
+  - `OSError(err)`:
+    - the errno comes from the `syscall.Errno` in err's chain. On Unix it is the C errno
+      and strerror is `os.strerror`. On Windows, ERROR_*/WSAE* codes go in as winerror,
+      with Go's FormatMessage text minus the trailing period; Go's invented errnos are
+      mapped by name through the errno module;
+    - the sentinels fs.ErrNotExist, ErrExist, ErrPermission, ErrInvalid, ErrClosed and
+      os.ErrDeadlineExceeded map to ENOENT, EEXIST, EACCES, EINVAL, EBADF and ETIMEDOUT;
+    - filename and filename2 come from PathError/LinkError. filename2 is set after
+      construction: OSError's 5th argument needs a 4th (winerror), and on Windows even
+      None makes str() read "[WinError None]".
+- **Lookups (`py/lookup.go`):** `HasAttr` (`PyObject_HasAttrStringWithError`, hasattr's
+  semantics), `LookupAttr` (`PyObject_GetOptionalAttrString`), `LookupItem`
+  (`PyMapping_GetOptionalItem`: KeyError only, so a sequence's IndexError propagates),
+  `DelAttr`, `DelItem` and `Contains` (`PySequence_Contains`).
+- **C API:** 15 symbols added to `capi.go`. All are present in every PBS 20261110
+  libpython and Windows DLL, 3.13 to 3.15t (`llvm-readobj --coff-exports`).
+  `PyIter_NextItem` (3.14+) is not used.
+- **Tests:** `py/protocol_test.go`, `lookup_test.go`, `oserror_test.go`,
+  `oserror_windows_test.go`, `protocol_internal_test.go`. Lookups, del, in, isinstance,
+  raise and the OSError fields (type, errno, strerror, filename, filename2, winerror,
+  str) are compared with stock in the same interpreter.
+- **Controls (scratch copy, 3.13, `.agents-workspace/tmp/r21a/ctl`):** 16 patches, each
+  caught:
+  - Err dropped; Close keeping the iterator; the end keeping it (missed at first, since
+    a generator's finally runs at exhaustion anyway; now checked by weakref); no
+    CheckBorrows items; ForEach ignoring fn's error;
+  - no context chaining; a class not called; exact-type Matches;
+  - `PyObject_HasAttrString`; LookupAttr swallowing everything; an exception left set;
+    `PyObject_GetItem` for LookupItem; Contains swallowing;
+  - OSError without errno; Go's strerror; filename2 as the 5th argument (caught under
+    Wine only).
+- **Results:** `go test ./py` passes on 3.13, 3.14t, 3.15 (scratch) and 3.15t (shared
+  `.work`), and windows/arm64 3.13's whole `py.test.exe` passes under Wine. Builds for
+  windows and darwin, amd64 and arm64.
+- **Costs (3.13, core 5, ns/op):**
+  - LookupAttr miss 85, against 8300 for Attr's miss.
+  - LookupItem miss 117, against 5100 for Item's miss.
+  - ForEach 76 ns per item.
+  - NewError 1480.
+- **Lead's follow-up (`returnValue`, py/func.go):**
+  - r21a found that a Func returning a released `*Object` returned NULL. That is either
+    an Iterator item after a deferred Close, or a closed object (p 0; `fromRaw`'s
+    `incRef(0)` is a no-op). Python then raised "SystemError: ... returned NULL without
+    setting an exception".
+  - Fix: `returnValue` calls `live()`, so dispatch recovers the errReleased panic as a
+    RuntimeError, and returns `errReturnedClosed` for a closed object.
+  - `TestFuncReturnsReleasedObject` (`py/funcreturn_test.go`). Control: without the two
+    checks, in a scratch copy on ft315, both cases fail with the SystemError above. With
+    them, `go test ./py` passes on ft315 (15.3 s).
+- **Not done:** an `ErrorMatches(err, typ)` helper (use `errors.As` and `Matches`).
+  Windows messages are US English, while CPython uses the user's language.
+- **Note:** r21a once ran the pinned `gofmt -w` on all of `py/*.go`, including files
+  that r21f and r21m were editing. gofmt only rewrites files that are not formatted; the
+  three agents' gates and the lead's combined runs passed afterwards.
+- **Carry:** an exception made in Go must be raised with `PyErr_SetObject` to get
+  `__context__` as `raise` does; one passing through must not be. OSError's winerror
+  argument changes str() on Windows even when None.
+
+## 2026-12-04: CI for round 20 (17144d5)
+
+- Run 47339453212: every job passed but `darwin (amd64, gil)`, whose aio step failed
+  to download `golang.org/x/sys@v0.49.0` from proxy.golang.org ("stream error: stream ID
+  1; INTERNAL_ERROR; received from peer"), a network failure before any test ran. Its
+  rerun (`gh run rerun --failed`) passed: the run is green, 44 jobs.
+
+## 2026-12-05: Round 21 gate; OSError messages in the user's language on Windows
+
+- **Gate (the whole round 21 tree, `.agents-workspace/tmp/gate-r21*.log`):**
+  `ci/unit.sh` gil, ft, gil315 and ft315 (1713-1816 s), `ci/darwin.sh` (arm64) on all four
+  (338-359 s), and `ci/windows-wine.sh` ft, gil315 and ft315 (647-799 s) passed, with no
+  failing test. `ci/windows.sh` failed on all four variants, each on `TestOSErrorStock`
+  and `TestOSErrorFromFunc`. `ci/windows-wine.sh` gil: the watchdog stopped py's run
+  with the fusion on after 1845 s; everything before it passed.
+- **Cause (`py.OSError` on Windows):** the Windows host runs a Japanese locale. Go's
+  `syscall.Errno.Error` asks FormatMessage for US English ("The system cannot find the
+  file specified"); CPython's `PyErr_SetExcFromWindowsErr` asks in the user's language,
+  `MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT)` ("指定されたファイルが見つかりません。"). The
+  test compares with stock `os.stat`, so it caught the difference r21a had documented as
+  a limitation. Wine's locale is English, so Wine passed.
+- **Fix (`py/oserror_windows.go`):** `systemMessage` calls `syscall.FormatMessage` with
+  `FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS` and langid 0x0400, as
+  CPython does. It trims what CPython trims: trailing characters `<= ' '` and `.`, not
+  the ideographic full stop. It falls back to "Windows Error 0x%x", as CPython does
+  when FormatMessage fails. The buffer grows on ERROR_INSUFFICIENT_BUFFER.
+- **Rerun:** `ci/windows.sh` gil, ft, gil315 and ft315 passed (342, 366, 343, 387 s), no failing test. The failing gate run is
+  the control: the same tests with Go's English messages failed there.
+- **Wine gil hang, continued:**
+  - In five runs of `ci/windows-wine.sh gil` (rounds 20 and 21), three hung silently in
+    a py run and one in aio on the wineserver assertion. The fifth run passed in full;
+    it was made under a catcher that dumps a container's processes after 300 s, and
+    nothing was dumped.
+  - Standalone, the same py binary passed 12 of 12 runs (17-25 s each): six with
+    `-test.v` and six exactly as the tier runs it, each alternating the fusion on and
+    off.
+  - Not settled: what in the tier's sequence makes the hang likelier. Next time it hangs,
+    `.agents-workspace/tmp/r21-winecatch.sh` captures the processes.

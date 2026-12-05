@@ -34,6 +34,21 @@
 // [Object.Call]. [Object.CallArgs] takes [Arg] values instead ([Int], [Str], [Bytes],
 // [Obj], ...), converted by the same rules without an interface each, so that a call on a
 // hot path allocates nothing in Go but its result.
+//
+// # Exceptions
+//
+// A Python exception becomes an [*Error]; [Error.Matches] tests it against a class as an
+// except clause would. A [Func] raises one by returning an error: [NewError], [Raise] and
+// [OSError] make the exception (raised as Python's raise statement raises it, with
+// __context__ set), an [*Error] from a failed call propagates unchanged, and any other
+// error becomes RuntimeError. [Builtin] and [NewException] give the classes. A Go
+// function is released when Python frees the function object.
+//
+// # Iteration and lookups
+//
+// [Object.Iter] and [Object.ForEach] iterate as a for loop does (PyIter_Next); the items
+// are borrowed. [Object.HasAttr], [Object.LookupAttr] and [Object.LookupItem] report a
+// missing attribute or key as false rather than an error.
 package py
 
 import (
@@ -238,7 +253,11 @@ func IsPythonCommand() bool {
 
 // Main runs the python command line argv (argv[0] is the program) as CPython's own
 // `python` would (-c, -m, -I, a script path, ...), with cfg's configuration, and returns
-// its exit status. The interpreter is finalized when it returns.
+// its exit status. The interpreter is finalized when it returns. Before Py_RunMain
+// finalizes, an atexit callback of py's own, registered before Config.Setup runs and so
+// called after the callbacks Setup and the command line register, stops py's thread
+// bookkeeping as [Finalize] does: OS threads that ran Do and exit from then on leave their
+// thread state to finalization.
 //
 // From CPython 3.15 the command line also decides UTF-8 mode (-X utf8=0 turns it off) and
 // the LC_CTYPE locale comes from the environment, as in python -I; before 3.15 UTF-8 mode
@@ -400,10 +419,16 @@ del _install
 // Python's view and the C environment change), installs the signal shim, activates the
 // environment, creates Config.Modules, sets the multiprocessing start method, makes Do
 // threads non-daemon (embedded: not when the process runs a Python command line), and
-// runs Config.Setup.
+// runs Config.Setup. For a command line (Main) it first registers the atexit hook that
+// stops py before Py_RunMain finalizes (installMainStop).
 func setup(cfg Config, embedded bool) error {
 	if int32(call0(cPyInstallModule)) != 0 {
 		return fetchError()
+	}
+	if !embedded {
+		if err := installMainStop(); err != nil {
+			return err
+		}
 	}
 	if err := startFusion(); err != nil {
 		return err
@@ -615,6 +640,49 @@ def _fix():
 _fix()
 del _fix
 `
+
+// mainStopSrc registers stop with atexit, and unregisters it in a forked child, which
+// runs no Go (a Go function raises there) and has no Do threads.
+const mainStopSrc = `
+import atexit, os
+atexit.register(stop)
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=lambda: atexit.unregister(stop))
+`
+
+// installMainStop registers, for Main, an atexit callback that runs pythago_py_stopping
+// as Finalize does before Py_FinalizeEx. Py_RunMain finalizes on its own: without it,
+// an OS thread that ran Do and exits during finalization (a goroutine that locked its
+// thread, called Do and returned still locked) could pass owned_delete's checks just
+// before the runtime is marked finalizing, then attach and hang forever. After
+// pythago_py_stopping, such a thread leaves its thread state to finalization, and
+// stopping waits for threads already deleting theirs; it waits detached (Release), as
+// Finalize's does, so that they can attach and finish. Do keeps working afterwards.
+//
+// atexit runs its callbacks last registered first, after joining non-daemon threads and
+// before the runtime is marked finalizing; registered before Config.Setup and the
+// command line, this one runs after theirs. Callbacks registered while site was
+// imported run after it. os._exit skips it, as it skips finalization. On 3.15 the atexit
+// phase repeats while callbacks are registered again: stopping twice is harmless.
+func installMainStop() error {
+	stop, err := NewFunc("_pythago_stop", func([]*Object, Kwargs) (any, error) {
+		Release(func() { call0(cPyStopping) })
+		return nil, nil
+	})
+	if err != nil {
+		return err
+	}
+	defer stop.Close()
+	g, err := result(call0(cDictNew))
+	if err != nil {
+		return err
+	}
+	defer g.Close()
+	if err := g.SetItem("stop", stop); err != nil {
+		return err
+	}
+	return ExecIn(mainStopSrc, g)
+}
 
 // installDoThreads adds _pythago_thread (do_thread: whether the calling OS thread is a Do
 // thread, pythago_py_do_thread) and runs doThreadsSrc.

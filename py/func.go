@@ -3,6 +3,7 @@ package py
 import (
 	"errors"
 	"sync"
+	"sync/atomic"
 	"unsafe"
 )
 
@@ -71,31 +72,193 @@ func (k Kwargs) Map() map[string]*Object {
 	return m
 }
 
+// The registry of Go functions. The C glue gives a function's self, an int, to dispatch
+// as the index of its Func in funcs. A NewFunc function's self is an instance of the
+// handle class (handleSrc), an int subclass, one instance per function, whose __del__ calls
+// releaseHandle, which frees the slot: funcs[index] is cleared and the index reused, and
+// the PyMethodDef is freed. So the Func, and whatever it captures, lives as long as the
+// handle, which lives at least as long as the function object (its m_self).
+//
+// Why the handle and not a weak reference to the function: a builtin function is
+// weakly referenceable, but CPython calls the weak reference callbacks first thing in
+// its dealloc (meth_dealloc), which reads the PyMethodDef after them (its flags, for
+// the defining class), so freeing the PyMethodDef there, or from another thread once
+// the callback ran, would be a use after free. meth_dealloc releases m_self after its
+// last read of the PyMethodDef (CPython's comment there: "PyMethodDef m_ml, which could
+// be kept alive by m_self"), so the handle's death is when the slot is free. Nothing in
+// CPython reads the PyMethodDef of a function after the function is gone.
+//
+// A slot is keyed by its handle's address (funcHandles): releaseHandle frees only the
+// slot of the handle registered at that address, so another instance of the class
+// (copy.copy of a handle, a pickle) dying frees nothing, and a slot is freed once. A
+// call in flight cannot see its slot reused: its caller holds the function, which holds
+// the handle, and dispatch has read the Func before calling it. (Python code that calls
+// a live handle's __del__ itself frees its slot early; nothing guards against that.)
+//
+// Lock order: funcsMu is never held across a call into Python, since any Python call
+// can free a handle and so call releaseHandle, on this goroutine or another thread.
 var (
-	funcsMu sync.RWMutex
-	funcs   []Func
+	funcsMu     sync.RWMutex
+	funcs       []Func          // by index; nil once released
+	funcDefs    []uintptr       // by index: the PyMethodDef and its name (one C block)
+	funcFree    []int           // released indices, which newFunc reuses
+	funcHandles map[uintptr]int // a live handle's address → its index
+	handleClass atomic.Pointer[Object]
 )
 
-// NewFunc returns a Python builtin function named name that calls fn.
+// handleSrc defines the class of the self of every NewFunc function. Its __del__ runs
+// when the handle is freed, on whichever thread frees it, and also in a forked child,
+// where Go functions raise, and late in finalization: it must never raise, so it swallows
+// everything (a bare except, which looks up no name).
+const handleSrc = `
+class GoFuncHandle(int):
+    """The self of a Go function (py.NewFunc): its index in py's table of functions.
+    The function's Go value is released when this is freed."""
+    __slots__ = ()
+
+    def __del__(self, _release=_release):
+        try:
+            _release(self)
+        except:
+            pass
+
+del _release
+`
+
+// NewFunc returns a Python builtin function named name that calls fn. fn is released
+// when Python frees the function object (when nothing refers to it or to its __self__,
+// a handle that holds its index), so a closure and what it captures are not kept past
+// the function. Like every object py makes, the function belongs to the main
+// interpreter.
 func NewFunc(name string, fn Func) (*Object, error) {
-	const methFastcallKeywords = 0x80 | 0x02
-	funcsMu.Lock()
-	idx := len(funcs)
-	funcs = append(funcs, fn)
-	funcsMu.Unlock()
-	// The PyMethodDef must outlive the function object; it and its name live in C memory
-	// for the life of the process.
-	cname := call2(cMemRawCalloc, uintptr(len(name)+1), 1)
-	copy(unsafe.Slice((*byte)(cptr(cname)), len(name)), name)
-	def := call2(cMemRawCalloc, 1, 4*unsafe.Sizeof(uintptr(0)))
-	d := (*[4]uintptr)(cptr(def))
-	d[0], d[1], d[2] = cname, cPyFastcall, methFastcallKeywords
-	self, err := From(idx)
+	cls, err := handles()
 	if err != nil {
 		return nil, err
 	}
-	defer self.Close()
-	return result(call4(cCMethodNew, def, self.p, 0, 0))
+	return newFunc(name, fn, cls)
+}
+
+// handles returns the handle class, which it makes on first use. Two goroutines may both
+// make one (free-threaded, or the GIL switching inside the class statement); the first
+// stored is kept. No lock is held while Python runs (see funcsMu).
+func handles() (*Object, error) {
+	if c := handleClass.Load(); c != nil {
+		return c, nil
+	}
+	rel, err := newFunc("release", releaseHandle, nil)
+	if err != nil {
+		return nil, err
+	}
+	g, err := From(map[string]any{"__name__": "pythago", "_release": rel})
+	rel.Close()
+	if err != nil {
+		return nil, err
+	}
+	defer g.Close()
+	if err := ExecIn(handleSrc, g); err != nil {
+		return nil, err
+	}
+	c, err := g.Item("GoFuncHandle")
+	if err != nil {
+		return nil, err
+	}
+	if !handleClass.CompareAndSwap(nil, c) {
+		c.Close()
+		c = handleClass.Load()
+	}
+	return c, nil
+}
+
+// newFunc makes the function. Its self is an instance of cls, or with cls nil a plain
+// int, which is never released: releaseHandle's own function, whose death would call it.
+func newFunc(name string, fn Func, cls *Object) (*Object, error) {
+	const methFastcallKeywords = 0x80 | 0x02
+	// The PyMethodDef must outlive the function object: it and its name are one block of
+	// C memory, freed with the slot.
+	words := 4 * unsafe.Sizeof(uintptr(0))
+	def := call2(cMemRawCalloc, words+uintptr(len(name))+1, 1)
+	if def == 0 {
+		return nil, errors.New("py: out of memory for a Go function")
+	}
+	cname := def + words
+	copy(unsafe.Slice((*byte)(cptr(cname)), len(name)), name)
+	d := (*[4]uintptr)(cptr(def))
+	d[0], d[1], d[2] = cname, cPyFastcall, methFastcallKeywords
+	funcsMu.Lock()
+	var idx int
+	if n := len(funcFree); n > 0 {
+		idx, funcFree = funcFree[n-1], funcFree[:n-1]
+		funcs[idx], funcDefs[idx] = fn, def
+	} else {
+		idx = len(funcs)
+		funcs, funcDefs = append(funcs, fn), append(funcDefs, def)
+	}
+	funcsMu.Unlock()
+	var self *Object
+	var err error
+	if cls == nil {
+		self, err = From(idx)
+	} else {
+		self, err = cls.Call(idx)
+	}
+	if err != nil {
+		releaseIndex(idx)
+		return nil, err
+	}
+	if cls != nil {
+		registerHandle(self.p, idx)
+	}
+	f, err := result(call4(cCMethodNew, def, self.p, 0, 0))
+	if err != nil && cls == nil {
+		releaseIndex(idx)
+	}
+	// A handle's slot is released by its __del__, when this closes the last reference:
+	// at once if PyCMethod_New failed.
+	self.Close()
+	return f, err
+}
+
+// registerHandle records the live handle at address h as the owner of slot idx. An entry
+// already there is a handle that was freed without releasing its slot (its __del__
+// failed): that slot's function is gone, since h now holds another object, so it is
+// released.
+func registerHandle(h uintptr, idx int) {
+	funcsMu.Lock()
+	if funcHandles == nil {
+		funcHandles = map[uintptr]int{}
+	}
+	old, stale := funcHandles[h]
+	funcHandles[h] = idx
+	funcsMu.Unlock()
+	if stale {
+		releaseIndex(old)
+	}
+}
+
+// releaseHandle is the handle's __del__: it releases the slot of the handle it is passed,
+// if that handle is the one registered at its address (see funcHandles).
+func releaseHandle(a []*Object, _ Kwargs) (any, error) {
+	if len(a) != 1 {
+		return nil, nil
+	}
+	funcsMu.Lock()
+	idx, ok := funcHandles[a[0].p]
+	delete(funcHandles, a[0].p)
+	funcsMu.Unlock()
+	if ok {
+		releaseIndex(idx)
+	}
+	return nil, nil
+}
+
+// releaseIndex frees slot idx: its Func and its PyMethodDef.
+func releaseIndex(idx int) {
+	funcsMu.Lock()
+	def := funcDefs[idx]
+	funcs[idx], funcDefs[idx] = nil, 0
+	funcFree = append(funcFree, idx)
+	funcsMu.Unlock()
+	call1(cMemRawFree, def)
 }
 
 // callFrame is a call of a Func: pythago_py_fastcall's struct pythago_call.
@@ -187,6 +350,9 @@ func dispatch(c *callFrame) (ret, borrowed uintptr) {
 	return ret, borrowed
 }
 
+// errReturnedClosed is the RuntimeError of a Func that returned a closed *Object.
+var errReturnedClosed = errors.New("py: a Go function returned a closed *Object")
+
 // returnValue converts a Func's result for C: a new reference, or (borrowed = 1) one
 // that C takes a new reference to itself, which saves a C call for None, booleans and
 // returned arguments. A nil *Object returns None.
@@ -202,6 +368,10 @@ func returnValue(res any) (p, borrowed uintptr, err error) {
 	case *Object:
 		if v == nil {
 			return cNone, 1, nil
+		}
+		v.live() // a released argument or Iterator item: panics with errReleased
+		if v.p == 0 {
+			return 0, 0, errReturnedClosed
 		}
 		if v.borrowed {
 			return v.p, 1, nil

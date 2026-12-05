@@ -14,6 +14,7 @@ type Error struct {
 	Message   string // str(exception)
 	Traceback string // the traceback as Python prints it
 	exc       *Object
+	fresh     bool   // made by NewError, Raise or OSError: raise sets it as Python's raise statement does
 	exit      int    // SystemExit's status
 	isExit    bool   // the exception is a SystemExit, or of a subclass
 	exitPrint bool   // python prints exitMsg on exit
@@ -36,6 +37,18 @@ func (e *Error) Error() string {
 // Exception returns a new reference to the exception object.
 func (e *Error) Exception() *Object { return e.exc.NewRef() }
 
+// Matches reports whether the exception is an instance of typ, an exception class or a
+// tuple of them (recursively), as an except clause naming typ would catch it: subclasses
+// match. It is false for an Error that holds no exception (one not made by package py).
+// Like Object methods, it must be called inside Do or a Go function called from Python.
+func (e *Error) Matches(typ *Object) bool {
+	if e == nil || e.exc == nil || e.exc.p == 0 || typ == nil {
+		return false
+	}
+	typ.live()
+	return call2(cErrGivenExceptionMatches, e.exc.p, typ.p) != 0
+}
+
 // fetchError takes the raised exception, clearing Python's error indicator. Its
 // lookups hold raw references, released as soon as they are read (an owned *Object
 // costs 3 allocations: the Object and its cleanup), and pass their names as constant C
@@ -46,6 +59,13 @@ func fetchError() error {
 		return errors.New("py: C API call failed without setting an exception")
 	}
 	e := &Error{exc: own(p)}
+	e.describe(p)
+	e.Traceback = formatException(p)
+	return e
+}
+
+// describe sets e's Type, Message and SystemExit status from the exception p.
+func (e *Error) describe(p uintptr) {
 	if cls := quiet(call2(cObjectGetAttrString, p, cname("__class__\x00"))); cls != 0 {
 		e.Type = quietStr(call2(cObjectGetAttrString, cls, cname("__qualname__\x00")))
 		if mod := quiet(call2(cObjectGetAttrString, cls, cname("__module__\x00"))); mod != 0 {
@@ -60,8 +80,6 @@ func fetchError() error {
 	if call2(cErrGivenExceptionMatches, p, cExcSystemExit) != 0 {
 		e.setExit(p)
 	}
-	e.Traceback = formatException(p)
-	return e
 }
 
 // setExit sets the status python's command line exits with for the SystemExit p, and
@@ -167,10 +185,20 @@ func utf8View(p uintptr) []byte {
 }
 
 // raise sets err as the current Python exception: a Python exception is re-raised, any
-// other error becomes RuntimeError.
+// other error becomes RuntimeError. An exception that passed through Go (an Error from a
+// failed call) propagates unchanged, as through a Python frame; one made by NewError,
+// Raise or OSError is raised as Python's raise statement raises it, PyErr_SetObject
+// setting its __context__ to the exception being handled, if any, as PyErr_SetString
+// does for the RuntimeError.
 func raise(err error) {
 	var pe *Error
 	if errors.As(err, &pe) && pe.exc != nil && pe.exc.p != 0 {
+		if pe.fresh {
+			typ := call1(cObjectType, pe.exc.p)
+			call2(cErrSetObject, typ, pe.exc.p)
+			decRef(typ)
+			return
+		}
 		incRef(pe.exc.p)
 		call1(cErrSetRaised, pe.exc.p) // steals
 		return

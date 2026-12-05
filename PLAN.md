@@ -381,8 +381,14 @@ See `.agents/docs/arena-design.md` sections 13 to 15 and the README.
 rules without an interface each, so it allocates nothing in Go beyond its result. `wsgi`
 calls its `serve` with it.
 
+**Added 2026-12-04:** `Object.Iter`, `Iterator`, `Object.ForEach`; `Builtin`,
+`NewError`, `Raise`, `OSError`, `NewException`, `(*Error).Matches`; `Object.HasAttr`,
+`LookupAttr`, `LookupItem`, `DelAttr`, `DelItem`, `Contains`; `ErrNoGlobals`
+(`ExecIn` with a nil or closed globals). Go functions (`NewFunc`, `From(Func)`) are
+released when Python frees them.
+
 **Planned:**
-- **Later:** iteration, context-aware `DoContext`, type objects from Go, and DLPack for
+- **Later:** context-aware `DoContext`, type objects from Go, and DLPack for
   device (GPU) arrays; a public `FusedBytes` type, and fused `wsgi` bodies and `aio`
   channel messages.
 

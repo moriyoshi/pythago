@@ -1,9 +1,13 @@
 package py
 
 import (
+	"errors"
 	"runtime"
 	"unsafe"
 )
+
+// ErrNoGlobals is returned by [ExecIn] for a nil or closed globals.
+var ErrNoGlobals = errors.New("py: ExecIn: globals is nil or closed")
 
 // Start symbols for Py_CompileString.
 const (
@@ -33,8 +37,15 @@ func Eval(expr string) (*Object, error) {
 	return run(expr, evalInput, g)
 }
 
-// ExecIn runs Python statements with globals as their namespace (a dict).
+// ExecIn runs Python statements with globals as their namespace (a dict). A nil or closed
+// globals returns [ErrNoGlobals] without running src: no function of package py takes a
+// nil *Object as a default. [Exec] runs in __main__'s namespace; for a namespace of their
+// own, pass a new dict (From(map[string]any{})).
 func ExecIn(src string, globals *Object) error {
+	if globals == nil || globals.p == 0 {
+		return ErrNoGlobals
+	}
+	globals.live()
 	r, err := run(src, fileInput, globals)
 	r.Close()
 	return err

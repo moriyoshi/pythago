@@ -57,6 +57,14 @@ var (
 	cPyFastcall, cPyKind, cPyGILDisabled, cPyStats                 uintptr
 	cGILStateGetThisThreadState                                    uintptr
 
+	// The object protocol's iteration, non-raising lookups and exceptions (iter.go,
+	// lookup.go, raise.go).
+	cObjectGetIter, cIterNext, cErrSetObject, cErrNewException uintptr
+	cObjectType, cTypeGetFlags, cObjectGetOptionalAttrString   uintptr
+	cObjectHasAttrStringWithError, cMappingGetOptionalItem     uintptr
+	cObjectDelItem, cObjectDelAttrString, cSequenceContains    uintptr
+	cExcBaseException, cExcOSError, cExcTypeError              uintptr
+
 	cNone, cTrue, cFalse, cExcRuntimeError, cExcSystemExit uintptr
 
 	floatFromDouble func(float64) uintptr
@@ -146,9 +154,19 @@ func resolve(base uintptr) error {
 		{&cPyABI, "pythago_py_abi"}, {&cPyCall, "pythago_py_call"},
 		{&cMemoryViewFromObject, "PyMemoryView_FromObject"},
 		{&cGILStateGetThisThreadState, "PyGILState_GetThisThreadState"},
+		{&cObjectGetIter, "PyObject_GetIter"}, {&cIterNext, "PyIter_Next"},
+		{&cErrSetObject, "PyErr_SetObject"}, {&cErrNewException, "PyErr_NewException"},
+		{&cObjectType, "PyObject_Type"}, {&cTypeGetFlags, "PyType_GetFlags"},
+		{&cObjectGetOptionalAttrString, "PyObject_GetOptionalAttrString"},   // 3.13
+		{&cObjectHasAttrStringWithError, "PyObject_HasAttrStringWithError"}, // 3.13
+		{&cMappingGetOptionalItem, "PyMapping_GetOptionalItem"},             // 3.13
+		{&cObjectDelItem, "PyObject_DelItem"}, {&cObjectDelAttrString, "PyObject_DelAttrString"},
+		{&cSequenceContains, "PySequence_Contains"},
 
 		{&cNone, "_Py_NoneStruct"}, {&cTrue, "_Py_TrueStruct"}, {&cFalse, "_Py_FalseStruct"},
 		{&cExcRuntimeError, "PyExc_RuntimeError"}, {&cExcSystemExit, "PyExc_SystemExit"},
+		{&cExcBaseException, "PyExc_BaseException"}, {&cExcOSError, "PyExc_OSError"},
+		{&cExcTypeError, "PyExc_TypeError"},
 	} {
 		a, ok := lookupSymbol(syms, s.name)
 		if !ok {
@@ -169,6 +187,9 @@ func resolve(base uintptr) error {
 
 	cExcRuntimeError = *(*uintptr)(cptr(cExcRuntimeError)) // a PyObject* cell
 	cExcSystemExit = *(*uintptr)(cptr(cExcSystemExit))
+	cExcBaseException = *(*uintptr)(cptr(cExcBaseException))
+	cExcOSError = *(*uintptr)(cptr(cExcOSError))
+	cExcTypeError = *(*uintptr)(cptr(cExcTypeError))
 	initSingletons()
 	goBufReleased = (*atomic.Int64)(cptr(call0(cGoBufReleased)))
 	symbols = syms
