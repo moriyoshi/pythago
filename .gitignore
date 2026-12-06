@@ -1,0 +1,7 @@
+# Generated native images (pythago-dist): large, rebuilt locally, never distributed.
+/.work/
+# The test packages' imports of the test image, written by ci/testimage-imports.sh.
+zz_testimage_test.go
+__pycache__
+*.pyo
+*.pyc

@@ -1,0 +1,231 @@
+{
+  "release": "20261110",
+  "targets": {
+    "3.13-freethreaded-darwin-amd64": {
+      "asset": "cpython-3.13.18+20261110-x86_64-apple-darwin-freethreaded+pgo+lto-full.tar.zst",
+      "digest": "sha256:19dee0727995cbdd90be1b31646262c21e3c0c5ee2a8c71415606a7c1eebf84c",
+      "set": "a108013126b4"
+    },
+    "3.13-freethreaded-darwin-arm64": {
+      "asset": "cpython-3.13.18+20261110-aarch64-apple-darwin-freethreaded+pgo+lto-full.tar.zst",
+      "digest": "sha256:4386bbf02c8f29c78a769d5074d7fc9d85bab627f6a4abaf6f53338f453ea744",
+      "set": "a108013126b4"
+    },
+    "3.13-freethreaded-linux-amd64": {
+      "asset": "cpython-3.13.18+20261110-x86_64-unknown-linux-gnu-freethreaded+pgo+lto-full.tar.zst",
+      "digest": "sha256:e0eb367293ac9471d776e615ac5c23331b5548549178eeef0fd9c9456d2619a0",
+      "set": "a108013126b4"
+    },
+    "3.13-freethreaded-linux-arm64": {
+      "asset": "cpython-3.13.18+20261110-aarch64-unknown-linux-gnu-freethreaded+pgo+lto-full.tar.zst",
+      "digest": "sha256:044f87c6890eabc200b17714fe2b7418f292eca3d93127b81dede14caa7cfe82",
+      "set": "a108013126b4"
+    },
+    "3.13-freethreaded-windows-amd64": {
+      "asset": "cpython-3.13.18+20261110-x86_64-pc-windows-msvc-freethreaded+pgo-full.tar.zst",
+      "digest": "sha256:84f6fc1bc6b76e753a390e38f2388891d1332a353a5a458f224d44f188b049f1",
+      "set": "a891bd57d9de"
+    },
+    "3.13-freethreaded-windows-arm64": {
+      "asset": "cpython-3.13.18+20261110-aarch64-pc-windows-msvc-freethreaded+pgo-full.tar.zst",
+      "digest": "sha256:724ff2246ef202dfd0220839a899be2647a4d48700d083bef3b5458d1b5285dd",
+      "set": "a891bd57d9de"
+    },
+    "3.13-gil-darwin-amd64": {
+      "asset": "cpython-3.13.18+20261110-x86_64-apple-darwin-pgo+lto-full.tar.zst",
+      "digest": "sha256:a942bf40b7c1219bd05f57b5d449eff5c79fb5cadb781f3d08a8fa27a170e436",
+      "set": "a108013126b4"
+    },
+    "3.13-gil-darwin-arm64": {
+      "asset": "cpython-3.13.18+20261110-aarch64-apple-darwin-pgo+lto-full.tar.zst",
+      "digest": "sha256:11c316dfa24e1184e91de3c1434ed1d3e986c30b2d7a0273257067efe611a677",
+      "set": "a108013126b4"
+    },
+    "3.13-gil-linux-amd64": {
+      "asset": "cpython-3.13.18+20261110-x86_64-unknown-linux-gnu-pgo+lto-full.tar.zst",
+      "digest": "sha256:dec4f6d23031233beddfe91b99751977ef96e90642109836b1f9ad80b0019a68",
+      "set": "a108013126b4"
+    },
+    "3.13-gil-linux-arm64": {
+      "asset": "cpython-3.13.18+20261110-aarch64-unknown-linux-gnu-pgo+lto-full.tar.zst",
+      "digest": "sha256:160b0ca941266cd8f0e0dda7fd355ce1089df50d15853ea8cd99f4599067db39",
+      "set": "a108013126b4"
+    },
+    "3.13-gil-windows-amd64": {
+      "asset": "cpython-3.13.18+20261110-x86_64-pc-windows-msvc-pgo-full.tar.zst",
+      "digest": "sha256:1ec789d7dd44b9551673b6abea4194ae0b0a77a66a18a96faf2aca3f0ce61757",
+      "set": "a891bd57d9de"
+    },
+    "3.13-gil-windows-arm64": {
+      "asset": "cpython-3.13.18+20261110-aarch64-pc-windows-msvc-pgo-full.tar.zst",
+      "digest": "sha256:7aa9655f81eb54286ca97c72ec4db259432247d7dd164d2ef5d24a1844132700",
+      "set": "a891bd57d9de"
+    },
+    "3.14-freethreaded-darwin-amd64": {
+      "asset": "cpython-3.14.10+20261110-x86_64-apple-darwin-freethreaded+pgo+lto-full.tar.zst",
+      "digest": "sha256:7486dacafe3031acf2be384505cd4ce5fcac16518200f7c83a758e9d7a179a6f",
+      "set": "a108013126b4"
+    },
+    "3.14-freethreaded-darwin-arm64": {
+      "asset": "cpython-3.14.10+20261110-aarch64-apple-darwin-freethreaded+pgo+lto-full.tar.zst",
+      "digest": "sha256:6c4749f805ff2448b78af83fb10fd110924ac8d277e271517e551384e2418999",
+      "set": "a108013126b4"
+    },
+    "3.14-freethreaded-linux-amd64": {
+      "asset": "cpython-3.14.10+20261110-x86_64-unknown-linux-gnu-freethreaded+pgo+lto-full.tar.zst",
+      "digest": "sha256:5b2993595a7461c9bfe535e82b8233987407acef61aa0bd60c5901badb14a667",
+      "set": "a108013126b4"
+    },
+    "3.14-freethreaded-linux-arm64": {
+      "asset": "cpython-3.14.10+20261110-aarch64-unknown-linux-gnu-freethreaded+pgo+lto-full.tar.zst",
+      "digest": "sha256:4474b725cf54d52e45f5894591f3d4fecfe3468d8480a944896ab83d139bcb07",
+      "set": "a108013126b4"
+    },
+    "3.14-freethreaded-windows-amd64": {
+      "asset": "cpython-3.14.10+20261110-x86_64-pc-windows-msvc-freethreaded+pgo-full.tar.zst",
+      "digest": "sha256:21da9cacbad4e8a2bd929d11541ffa2e298841a6802d457fa60e47f14edce2e3",
+      "set": "a891bd57d9de"
+    },
+    "3.14-freethreaded-windows-arm64": {
+      "asset": "cpython-3.14.10+20261110-aarch64-pc-windows-msvc-freethreaded+pgo-full.tar.zst",
+      "digest": "sha256:906b76e7703f44d594ef1f0301f64d8e9ba46ffbda4e27a9821855a9f1b003d5",
+      "set": "a891bd57d9de"
+    },
+    "3.14-gil-darwin-amd64": {
+      "asset": "cpython-3.14.10+20261110-x86_64-apple-darwin-pgo+lto-full.tar.zst",
+      "digest": "sha256:d03fefb70eca64498bf045da3e7b81c531dfa94524ba25fda8ccca5c8d536d04",
+      "set": "a108013126b4"
+    },
+    "3.14-gil-darwin-arm64": {
+      "asset": "cpython-3.14.10+20261110-aarch64-apple-darwin-pgo+lto-full.tar.zst",
+      "digest": "sha256:d14291578918474f3b02d2530c90dcba30efa7ccc0e3b01ae1bfeebbbbcd9f6a",
+      "set": "a108013126b4"
+    },
+    "3.14-gil-linux-amd64": {
+      "asset": "cpython-3.14.10+20261110-x86_64-unknown-linux-gnu-pgo+lto-full.tar.zst",
+      "digest": "sha256:4730c0dc79e7eecbe54a323d587fdeaab621094fe09b5827167d69045115fcbc",
+      "set": "a108013126b4"
+    },
+    "3.14-gil-linux-arm64": {
+      "asset": "cpython-3.14.10+20261110-aarch64-unknown-linux-gnu-pgo+lto-full.tar.zst",
+      "digest": "sha256:7e6b0d554a93c15186993ee0254c54a590a1dcc8aaf0564f3ada3d76a1d331da",
+      "set": "a108013126b4"
+    },
+    "3.14-gil-windows-amd64": {
+      "asset": "cpython-3.14.10+20261110-x86_64-pc-windows-msvc-pgo-full.tar.zst",
+      "digest": "sha256:362018de5d1db9567072c6672a211d9c7e024cf8c42fc11183079c773dd0956a",
+      "set": "a891bd57d9de"
+    },
+    "3.14-gil-windows-arm64": {
+      "asset": "cpython-3.14.10+20261110-aarch64-pc-windows-msvc-pgo-full.tar.zst",
+      "digest": "sha256:072dc48949ff93c408a21759cd6661020d76412aeeffa0d6c09dc95052c7096b",
+      "set": "a891bd57d9de"
+    },
+    "3.15-freethreaded-darwin-amd64": {
+      "asset": "cpython-3.15.2+20261110-x86_64-apple-darwin-freethreaded+pgo+lto-full.tar.zst",
+      "digest": "sha256:1b3adf18086c8f6b1288cb650659e56510cd547ce322f67045640c84e1325127",
+      "set": "a108013126b4"
+    },
+    "3.15-freethreaded-darwin-arm64": {
+      "asset": "cpython-3.15.2+20261110-aarch64-apple-darwin-freethreaded+pgo+lto-full.tar.zst",
+      "digest": "sha256:15f6854163d50e2c628de06f22c39a4c1e1f24c56bf9f0dda03482cf72254883",
+      "set": "a108013126b4"
+    },
+    "3.15-freethreaded-linux-amd64": {
+      "asset": "cpython-3.15.2+20261110-x86_64-unknown-linux-gnu-freethreaded+pgo+lto-full.tar.zst",
+      "digest": "sha256:d317da8ce2bc3ccdd70a8fd4e266d1556c32757337034c6dc68380c1bfeeaaee",
+      "set": "a108013126b4"
+    },
+    "3.15-freethreaded-linux-arm64": {
+      "asset": "cpython-3.15.2+20261110-aarch64-unknown-linux-gnu-freethreaded+pgo+lto-full.tar.zst",
+      "digest": "sha256:c353633696c74d330643cdfe5e7951a0ee5e29c674f7a5e4b0a1472e6fe5675c",
+      "set": "a108013126b4"
+    },
+    "3.15-freethreaded-windows-amd64": {
+      "asset": "cpython-3.15.2+20261110-x86_64-pc-windows-msvc-freethreaded+pgo-full.tar.zst",
+      "digest": "sha256:2b986aafbf1db306000267f5fdac9cae6047e0e2a3592c420318bf8dde3a4933",
+      "set": "a891bd57d9de"
+    },
+    "3.15-freethreaded-windows-arm64": {
+      "asset": "cpython-3.15.2+20261110-aarch64-pc-windows-msvc-freethreaded+pgo-full.tar.zst",
+      "digest": "sha256:dd27f6c9808379758089933f07e93b75ad9278e4d87c274c6c968b5cef3b6bd7",
+      "set": "a891bd57d9de"
+    },
+    "3.15-gil-darwin-amd64": {
+      "asset": "cpython-3.15.2+20261110-x86_64-apple-darwin-pgo+lto-full.tar.zst",
+      "digest": "sha256:15807b2f364aa77636ff87760ab60e12f3fb547022232d54d0334bbf9b3eb2d3",
+      "set": "a108013126b4"
+    },
+    "3.15-gil-darwin-arm64": {
+      "asset": "cpython-3.15.2+20261110-aarch64-apple-darwin-pgo+lto-full.tar.zst",
+      "digest": "sha256:53af18af034de253bac9b08d95c861d5b08a6d46a87ec5c9d8b34577fe48b4ad",
+      "set": "a108013126b4"
+    },
+    "3.15-gil-linux-amd64": {
+      "asset": "cpython-3.15.2+20261110-x86_64-unknown-linux-gnu-pgo+lto-full.tar.zst",
+      "digest": "sha256:a61124f187ea3b379d6b78806ac06edd43db524eef411925eca05fb9357589d5",
+      "set": "a108013126b4"
+    },
+    "3.15-gil-linux-arm64": {
+      "asset": "cpython-3.15.2+20261110-aarch64-unknown-linux-gnu-pgo+lto-full.tar.zst",
+      "digest": "sha256:56246cc19968bbfc32a92a2c7887fa2fd4ba1917976dccb2d0ee3e43468b1b3d",
+      "set": "a108013126b4"
+    },
+    "3.15-gil-windows-amd64": {
+      "asset": "cpython-3.15.2+20261110-x86_64-pc-windows-msvc-pgo-full.tar.zst",
+      "digest": "sha256:92d13fdcf8ca8a8c635723397f2824e5c758831f96b7a6a8966d7c2a8a0fe769",
+      "set": "a891bd57d9de"
+    },
+    "3.15-gil-windows-arm64": {
+      "asset": "cpython-3.15.2+20261110-aarch64-pc-windows-msvc-pgo-full.tar.zst",
+      "digest": "sha256:81ea0c8aeb72595b604ef95d57337261c3ccbc0f112c6b774e46bce5f644b89b",
+      "set": "a891bd57d9de"
+    }
+  },
+  "sets": {
+    "a108013126b4": {
+      "LICENSE.bdb.txt": "3bdff06e69991c94-LICENSE.bdb.txt",
+      "LICENSE.bzip2.txt": "1f38bbc7caacafd6-LICENSE.bzip2.txt",
+      "LICENSE.cpython.txt": "86e61415828a8b5b-LICENSE.cpython.txt",
+      "LICENSE.expat.txt": "122f2c27000472a2-LICENSE.expat.txt",
+      "LICENSE.libX11.txt": "2daec087a88e7c9b-LICENSE.libX11.txt",
+      "LICENSE.libXau.txt": "56abe29bb1d9806a-LICENSE.libXau.txt",
+      "LICENSE.libedit.txt": "29cea33c32bbc978-LICENSE.libedit.txt",
+      "LICENSE.libffi.txt": "deaf3a42effb551a-LICENSE.libffi.txt",
+      "LICENSE.liblzma.txt": "9a4062de0a2c388a-LICENSE.liblzma.txt",
+      "LICENSE.libuuid.txt": "122ee1f7e258f2c3-LICENSE.libuuid.txt",
+      "LICENSE.libxcb.txt": "c5ffbfeaa501071c-LICENSE.libxcb.txt",
+      "LICENSE.mpdecimal.txt": "669512af7219f58b-LICENSE.mpdecimal.txt",
+      "LICENSE.ncurses.txt": "87a4c4442337b896-LICENSE.ncurses.txt",
+      "LICENSE.openssl-3.txt": "7d5450cb2d142651-LICENSE.openssl-3.txt",
+      "LICENSE.sqlite.txt": "38bef3d28b24f145-LICENSE.sqlite.txt",
+      "LICENSE.tcl.txt": "c0a69a2bfd757361-LICENSE.tcl.txt",
+      "LICENSE.tix.txt": "3ac5cdd0bef6c43c-LICENSE.tix.txt",
+      "LICENSE.zlib-ng.txt": "6c9f0d975b41afaa-LICENSE.zlib-ng.txt",
+      "LICENSE.zlib.txt": "e32ff4e00d9d9493-LICENSE.zlib.txt",
+      "LICENSE.zstd.txt": "7055266497633c90-LICENSE.zstd.txt"
+    },
+    "a891bd57d9de": {
+      "LICENSE.bdb.txt": "8f2d533ab3489949-LICENSE.bdb.txt",
+      "LICENSE.bzip2.txt": "bd5628cc76fb0ebf-LICENSE.bzip2.txt",
+      "LICENSE.cpython.txt": "8fe98bf9822926d8-LICENSE.cpython.txt",
+      "LICENSE.expat.txt": "8a9cfe4b5924f4b2-LICENSE.expat.txt",
+      "LICENSE.libX11.txt": "f353accfe2976df3-LICENSE.libX11.txt",
+      "LICENSE.libXau.txt": "cec808cd2163fccd-LICENSE.libXau.txt",
+      "LICENSE.libedit.txt": "d9932ccdd42eccf6-LICENSE.libedit.txt",
+      "LICENSE.libffi.txt": "9afb8970cd29fc10-LICENSE.libffi.txt",
+      "LICENSE.liblzma.txt": "d87d218dd908b324-LICENSE.liblzma.txt",
+      "LICENSE.libuuid.txt": "cbccaa3efe07a9a6-LICENSE.libuuid.txt",
+      "LICENSE.libxcb.txt": "29a9539190e6de1a-LICENSE.libxcb.txt",
+      "LICENSE.mpdecimal.txt": "f094277cd46e1f6e-LICENSE.mpdecimal.txt",
+      "LICENSE.ncurses.txt": "4f571cad3ea6c888-LICENSE.ncurses.txt",
+      "LICENSE.openssl-3.txt": "ed72ce2b51ee58f1-LICENSE.openssl-3.txt",
+      "LICENSE.sqlite.txt": "d8eb9aba7ef6b5ed-LICENSE.sqlite.txt",
+      "LICENSE.tcl.txt": "41613eabfc08921a-LICENSE.tcl.txt",
+      "LICENSE.tix.txt": "8cdff3addb9e9eb1-LICENSE.tix.txt",
+      "LICENSE.zlib-ng.txt": "608fa5505ed17a53-LICENSE.zlib-ng.txt",
+      "LICENSE.zlib.txt": "439c75ab12b340c5-LICENSE.zlib.txt",
+      "LICENSE.zstd.txt": "d3baadc2e1dd7a7e-LICENSE.zstd.txt"
+    }
+  }
+}
